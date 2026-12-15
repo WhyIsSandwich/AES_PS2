@@ -1,0 +1,1308 @@
+//! GPU renderer tests: the GPU against the software renderer (pixel for
+//! pixel at 1x, native memory at every scale), upscaled detail, PCRTC
+//! output and the presentation filters against their CPU references.
+//! Without a usable adapter they print a note and pass.
+
+use super::present::{self, Crtc, Deinterlace, Pic, Post, PresentOpts};
+use super::record::{Pages, Recorder, rect_pages};
+use super::*;
+use crate::gs::prim::DrawCtx;
+use crate::gs::regs::*;
+
+fn gpu() -> Option<GsGpu> {
+    match GsGpu::open() {
+        Ok(g) => Some(g),
+        Err(e) if e.contains("adapter") || e.contains("64-bit") || e.contains("forced") => {
+            eprintln!("gs gpu tests skipped: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) as u32
+    }
+    fn below(&mut self, n: u32) -> u32 {
+        self.next() % n.max(1)
+    }
+    fn range(&mut self, a: i32, b: i32) -> i32 {
+        a + self.below((b - a + 1) as u32) as i32
+    }
+    fn chance(&mut self, pct: u32) -> bool {
+        self.below(100) < pct
+    }
+    fn pick<T: Copy>(&mut self, v: &[T]) -> T {
+        v[self.below(v.len() as u32) as usize]
+    }
+}
+
+fn pack_pixels(bits: u32, px: &[u32]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let (mut acc, mut n) = (0u128, 0u32);
+    for &p in px {
+        acc |= ((p as u128) & ((1u128 << bits) - 1)) << n;
+        n += bits;
+        while n >= 64 {
+            out.push(acc as u64);
+            acc >>= 64;
+            n -= 64;
+        }
+    }
+    if n > 0 {
+        out.push(acc as u64);
+    }
+    out
+}
+
+/// A software GS that records events and a GPU that mirrors it.
+struct Pair {
+    gs: Gs,
+    gpu: GsGpu,
+}
+
+impl Pair {
+    fn new(seed: u64, random_mem: bool) -> Option<Pair> {
+        let mut gpu = gpu()?;
+        let mut gs = Gs::new();
+        if random_mem {
+            let mut r = Rng(seed ^ 0x9E37_79B9);
+            for w in gs.mem.chunks_exact_mut(4) {
+                w.copy_from_slice(&r.next().to_le_bytes());
+            }
+            for c in gs.clut.iter_mut() {
+                *c = r.next() as u16;
+            }
+        }
+        gpu.upload_all(&gs);
+        gs.events = Some(Vec::new());
+        Some(Pair { gs, gpu })
+    }
+
+    fn flush(&mut self) {
+        let ev = self.gs.events.replace(Vec::new()).unwrap_or_default();
+        self.gpu.submit(&ev);
+        if let Some(e) = self.gpu.error() {
+            panic!("GPU error: {e}");
+        }
+    }
+
+    /// Native memory and CLUT equal the software renderer's.
+    fn check(&mut self, what: &str) {
+        self.flush();
+        let mem = self.gpu.read_back();
+        let clut = self.gpu.read_clut();
+        if mem != self.gs.mem {
+            let diffs: Vec<usize> = (0..mem.len() / 4)
+                .filter(|&i| mem[i * 4..i * 4 + 4] != self.gs.mem[i * 4..i * 4 + 4])
+                .collect();
+            let i = diffs[0];
+            let w =
+                |m: &[u8]| u32::from_le_bytes([m[i * 4], m[i * 4 + 1], m[i * 4 + 2], m[i * 4 + 3]]);
+            panic!(
+                "{what}: {} words differ; first at word {i:#x} (page {}): gpu {:#010x} soft {:#010x}",
+                diffs.len(),
+                i / 2048,
+                w(&mem),
+                w(&self.gs.mem)
+            );
+        }
+        assert!(clut == self.gs.clut, "{what}: CLUT differs");
+    }
+}
+
+// ------------------------------------------------------------ soft f64
+
+fn f64_cases() -> Vec<(u64, u64)> {
+    let specials: [f64; 16] = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        3.0,
+        1e-300,
+        1e300,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        2.0f64.powi(53),
+        1.0 + f64::EPSILON,
+        16384.0,
+        1.401298464324817e-45,
+        3.4028234663852886e38,
+    ];
+    let mut v = Vec::new();
+    for &a in &specials {
+        for &b in &specials {
+            v.push((a.to_bits(), b.to_bits()));
+        }
+    }
+    let mut r = Rng(7);
+    let f = |r: &mut Rng| -> u64 {
+        match r.below(4) {
+            0 => (r.next() as f32 * 1e-3) as f64 * if r.chance(50) { -1.0 } else { 1.0 },
+            1 => f32::from_bits((r.next() & 0x7F7F_FFFF) | (r.next() & 0x8000_0000)) as f64,
+            2 => (r.next() as i64 - (1 << 31)) as f64 * (r.below(64) as f64 + 0.25),
+            _ => {
+                let e = 1023 - 150 + r.below(300) as u64;
+                let m = ((r.next() as u64) << 20 | r.next() as u64 & 0xFFFFF) & 0xF_FFFF_FFFF_FFFF;
+                return (e << 52) | m | (r.below(2) as u64) << 63;
+            }
+        }
+        .to_bits()
+    };
+    for _ in 0..20000 {
+        let a = f(&mut r);
+        let b = f(&mut r);
+        v.push((a, b));
+    }
+    // Low words as f32 subnormals, infinities and NaN.
+    for b in [
+        1u32,
+        0x7F_FFFF,
+        0x8000_0001,
+        0x7F80_0000,
+        0xFF80_0000,
+        0x7FC0_0001,
+    ] {
+        v.push((b as u64, 1.0f64.to_bits()));
+    }
+    v
+}
+
+#[test]
+fn soft_f64_rounds_like_the_host() {
+    let Some(g) = gpu() else { return };
+    let core = g.core.clone();
+    let dev = &core.device;
+    let cases = f64_cases();
+    let n = cases.len();
+    let mut input = Vec::with_capacity(n * 4);
+    for (a, b) in &cases {
+        input.extend_from_slice(&[*a as u32, (*a >> 32) as u32, *b as u32, (*b >> 32) as u32]);
+    }
+    let pipe = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("f64test"),
+        layout: Some(&core.draw_layout),
+        module: &core.draw_module,
+        entry_point: Some("f64test"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let mk = |size: u64, usage: wgpu::BufferUsages| {
+        dev.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let st = STORAGE;
+    let inb = mk(input.len() as u64 * 4, st);
+    let outb = mk(n as u64 * 48, st);
+    let small = mk(256, st);
+    let small_ro = mk(256, st);
+    let par = mk(
+        256,
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    );
+    let rb = mk(
+        n as u64 * 48,
+        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+    );
+    core.queue.write_buffer(&inb, 0, bytes(&input));
+    core.queue
+        .write_buffer(&par, 0, bytes(&[n as u32, 0, 0, 0]));
+    fn e(b: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+        wgpu::BindGroupEntry {
+            binding: b,
+            resource: buf.as_entire_binding(),
+        }
+    }
+    let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &core.draw_bgl,
+        entries: &[
+            e(0, &small),
+            e(1, &small),
+            e(2, &core.tabs),
+            e(3, &small_ro),
+            e(4, &small_ro),
+            e(5, &inb),
+            e(6, &outb),
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &par,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(64),
+                }),
+            },
+        ],
+    });
+    let mut enc = dev.create_command_encoder(&Default::default());
+    {
+        let mut p = enc.begin_compute_pass(&Default::default());
+        p.set_pipeline(&pipe);
+        p.set_bind_group(0, &bind, &[0]);
+        p.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&outb, 0, &rb, 0, n as u64 * 48);
+    core.queue.submit([enc.finish()]);
+    rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+    let out: Vec<u32> = rb
+        .slice(..)
+        .get_mapped_range()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert!(g.error().is_none(), "{:?}", g.error());
+    let mut bad = 0;
+    for (i, (a, b)) in cases.iter().enumerate() {
+        let (x, y) = (f64::from_bits(*a), f64::from_bits(*b));
+        let o = &out[i * 12..];
+        let got = |n: usize| o[n * 2] as u64 | (o[n * 2 + 1] as u64) << 32;
+        let want = [x + y, x * y, x / y, x - y];
+        for (n, w) in want.iter().enumerate() {
+            // Outside the emulation's domain (see f64.wgsl).
+            if x.is_subnormal() || y.is_subnormal() || w.is_subnormal() {
+                continue;
+            }
+            let g = f64::from_bits(got(n));
+            // NaN payloads of commutative operations depend on the operand
+            // order the compiler picked; NaN-ness must match.
+            let ok = if w.is_nan() {
+                g.is_nan()
+            } else {
+                got(n) == w.to_bits()
+            };
+            if !ok {
+                bad += 1;
+                if bad < 10 {
+                    eprintln!(
+                        "op {n}: {x:e} ? {y:e} = {w:e} ({:#x}), gpu {g:e} ({:#x})",
+                        w.to_bits(),
+                        got(n)
+                    );
+                }
+            }
+        }
+        let a32 = f32::from_bits(*a as u32);
+        let w64 = a32 as f64;
+        if !(w64.is_nan() && f64::from_bits(got(4)).is_nan()) && got(4) != w64.to_bits() {
+            bad += 1;
+            eprintln!("f32to64 {a32:e}: {:#x} vs {:#x}", got(4), w64.to_bits());
+        }
+        let w32 = x as f32;
+        if !(w32.is_nan() && f32::from_bits(o[10]).is_nan()) && o[10] != w32.to_bits() {
+            bad += 1;
+            eprintln!("f64to32 {x:e}: {:#x} vs {:#x}", o[10], w32.to_bits());
+        }
+        let wf = x
+            .floor()
+            .clamp(i32::MIN as f64 / 2.0, i32::MAX as f64 / 2.0) as i32;
+        if o[11] as i32 != wf {
+            bad += 1;
+            eprintln!("floor {x:e}: {} vs {wf}", o[11] as i32);
+        }
+    }
+    assert_eq!(bad, 0, "{bad} soft-float mismatches");
+}
+
+// ------------------------------------------------------- random streams
+
+const PSMS_FRAME: [u32; 8] = [
+    PSMCT32, PSMCT24, PSMCT16, PSMCT16S, PSMZ32, PSMZ24, PSMZ16, PSMZ16S,
+];
+const PSMS_Z: [u32; 4] = [0, 1, 2, 10];
+const PSMS_TEX: [u32; 13] = [
+    PSMCT32, PSMCT24, PSMCT16, PSMCT16S, PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH, PSMZ32, PSMZ24,
+    PSMZ16, PSMZ16S,
+];
+/// Region slots: 256 KiB each; frame / Z / texture of one primitive take
+/// different slots, so later primitives read what earlier ones drew
+/// (frame buffers as textures) without one reading its own target.
+const SLOT_BLOCKS: u32 = 1024;
+
+fn special_f32(r: &mut Rng, q: bool) -> f32 {
+    match r.below(20) {
+        0 => 0.0,
+        1 => -0.0,
+        2 => f32::INFINITY,
+        3 => f32::from_bits(r.below(0x80_0000)),
+        4 if !q => f32::NAN,
+        5 => 1e30,
+        6 => -1e-30,
+        _ => {
+            let v = (r.next() as f32 / u32::MAX as f32) * 2.5 - 0.25;
+            if q { v + 0.05 } else { v }
+        }
+    }
+}
+
+struct Gen {
+    r: Rng,
+    /// Allowed primitive kinds.
+    kinds: Vec<u32>,
+    /// Drawing area (pixels).
+    area: i32,
+    /// Chance (%) of special float values.
+    specials: u32,
+    /// Only features whose result at a native sample position does not
+    /// depend on the resolution (see `sample_plane_0_is_the_native_picture`).
+    exact_hi: bool,
+}
+
+impl Gen {
+    fn new(seed: u64) -> Gen {
+        Gen {
+            r: Rng(seed),
+            kinds: (0..7).collect(),
+            area: 48,
+            specials: 8,
+            exact_hi: false,
+        }
+    }
+
+    fn xyz(&mut self, ofx: i32, ofy: i32) -> u64 {
+        let a = self.area;
+        let x = (self.r.range(-6 * 16, (a + 6) * 16) + ofx) as u64 & 0xFFFF;
+        let y = (self.r.range(-6 * 16, (a + 6) * 16) + ofy) as u64 & 0xFFFF;
+        let z = if self.r.chance(10) {
+            self.r.pick(&[0, u32::MAX, 0xFF_FFFF, 0xFFFF, 0x1_0000])
+        } else {
+            self.r.next()
+        };
+        x | y << 16 | (z as u64) << 32
+    }
+
+    /// Context registers with random values; texture, frame and Z never
+    /// share a page within one primitive.
+    fn context(&mut self, g: &mut Gs, ctxt: usize) {
+        let r = &mut self.r;
+        let c = ctxt as u8;
+        for _ in 0..50 {
+            let mut slots: Vec<u32> = (0..16).collect();
+            for i in (1..slots.len()).rev() {
+                let j = r.below(i as u32 + 1) as usize;
+                slots.swap(i, j);
+            }
+            let (mut fs, mut zs, mut ts) = (slots[0], slots[1], slots[2]);
+            if self.exact_hi {
+                // Frames and Z in slots 0..8, textures in 8..16.
+                (fs, zs, ts) = (
+                    slots[0] % 8,
+                    (slots[0] + 1 + slots[1] % 7) % 8,
+                    8 + slots[2] % 8,
+                );
+            }
+            let fpsm = r.pick(&PSMS_FRAME);
+            let fbw = r.range(1, 2) as u64;
+            let msk = if r.chance(20) { r.next() } else { 0 };
+            let frame = (fs * SLOT_BLOCKS / 32) as u64
+                | fbw << 16
+                | (fpsm as u64) << 24
+                | (msk as u64) << 32;
+            let zb = (zs * SLOT_BLOCKS / 32) as u64
+                | (r.pick(&PSMS_Z) as u64) << 24
+                | (r.chance(20) as u64) << 32;
+            let tpsm = r.pick(&PSMS_TEX);
+            let tw = r.range(0, 7) as u64;
+            let th = r.range(0, 7) as u64;
+            let tbp = (ts * SLOT_BLOCKS + r.pick(&[0, 0, 32, 4])) as u64;
+            let tbw = r.range(1, 3) as u64;
+            let cpsm = r.pick(&[PSMCT32, PSMCT16, PSMCT16S, PSMCT24]) as u64;
+            let tex0 = tbp
+                | tbw << 14
+                | (tpsm as u64) << 20
+                | tw << 26
+                | th << 30
+                | (r.chance(60) as u64) << 34
+                | (r.below(4) as u64) << 35
+                | cpsm << 51
+                | (r.below(32) as u64) << 56;
+            g.write_reg(FRAME_1 + c, frame);
+            g.write_reg(ZBUF_1 + c, zb);
+            g.write_reg(TEX0_1 + c, tex0);
+            let clamp = r.below(4) as u64
+                | (r.below(4) as u64) << 2
+                | (r.below(64) as u64) << 4
+                | (r.below(64) as u64) << 14
+                | (r.below(64) as u64) << 24
+                | (r.below(64) as u64) << 34;
+            g.write_reg(CLAMP_1 + c, clamp);
+            let (mmag, mmin) = if self.exact_hi {
+                (0, r.pick(&[0u64, 2, 3, 6]))
+            } else {
+                (r.chance(50) as u64, r.below(8) as u64)
+            };
+            let tex1 = r.chance(40) as u64
+                | (r.below(4) as u64) << 2
+                | mmag << 5
+                | mmin << 6
+                | (r.chance(40) as u64) << 9
+                | (r.below(4) as u64) << 19
+                | ((r.range(-64, 64) as u64) & 0xFFF) << 32;
+            g.write_reg(TEX1_1 + c, tex1);
+            let mip = |r: &mut Rng| {
+                let mut v = 0u64;
+                for i in 0..3 {
+                    let bp = (ts * SLOT_BLOCKS + 256 + r.below(512)) as u64;
+                    v |= (bp | (r.range(1, 2) as u64) << 14) << (20 * i);
+                }
+                v
+            };
+            let (m1, m2) = (mip(r), mip(r));
+            g.write_reg(MIPTBP1_1 + c, m1);
+            g.write_reg(MIPTBP2_1 + c, m2);
+            let a = self.area as u64 - 1;
+            let sc = r.below(4) as u64
+                | (a - r.below(4) as u64) << 16
+                | (r.below(4) as u64) << 32
+                | (a - r.below(4) as u64) << 48;
+            g.write_reg(SCISSOR_1 + c, sc);
+            let alpha = r.below(4) as u64
+                | (r.below(4) as u64) << 2
+                | (r.below(3) as u64) << 4
+                | (r.below(4) as u64) << 6
+                | (r.below(256) as u64) << 32;
+            g.write_reg(ALPHA_1 + c, alpha);
+            let test = r.chance(50) as u64
+                | (r.below(8) as u64) << 1
+                | (r.below(256) as u64) << 4
+                | (r.below(4) as u64) << 12
+                | (r.chance(30) as u64) << 14
+                | (r.chance(50) as u64) << 15
+                | (r.chance(60) as u64) << 16
+                | (r.below(4) as u64) << 17;
+            g.write_reg(TEST_1 + c, test);
+            g.write_reg(FBA_1 + c, r.chance(20) as u64);
+            g.write_reg(
+                XYOFFSET_1 + c,
+                (r.below(64) as u64) | (r.below(64) as u64) << 32,
+            );
+            let ctx = DrawCtx::from_regs(&g.regs, PrimAttr::from(1 << 4 | (ctxt as u64) << 9));
+            let tp = Recorder::tex_pages(&ctx);
+            let f = &ctx.frame;
+            let mut fp = Pages::default();
+            rect_pages(&mut fp, f.fbp * 32, f.fbw, f.psm, 0, 0, 63, 63);
+            let mut zp = Pages::default();
+            rect_pages(
+                &mut zp,
+                ctx.zbuf.zbp * 32,
+                f.fbw,
+                ctx.zbuf.psm,
+                0,
+                0,
+                63,
+                63,
+            );
+            let mut low = Pages::default();
+            if self.exact_hi {
+                rect_pages(&mut low, 0, 64, PSMCT32, 0, 0, 2047, 127);
+            }
+            if !tp.hits(&fp) && !tp.hits(&zp) && !fp.hits(&zp) && !tp.hits(&low) {
+                return;
+            }
+        }
+        panic!("no valid context");
+    }
+
+    fn globals(&mut self, g: &mut Gs) {
+        let r = &mut self.r;
+        g.write_reg(
+            TEXA,
+            r.below(256) as u64 | (r.chance(50) as u64) << 15 | (r.below(256) as u64) << 32,
+        );
+        g.write_reg(FOGCOL, r.next() as u64 & 0xFF_FFFF);
+        g.write_reg(DIMX, (r.next() as u64) | (r.next() as u64) << 32);
+        g.write_reg(DTHE, (r.chance(50) && !self.exact_hi) as u64);
+        g.write_reg(COLCLAMP, r.chance(70) as u64);
+        g.write_reg(PABE, r.chance(20) as u64);
+        g.write_reg(SCANMSK, r.below(4) as u64);
+        g.write_reg(
+            TEXCLUT,
+            r.below(4) as u64 | (r.below(4) as u64) << 6 | (r.below(16) as u64) << 12,
+        );
+    }
+
+    /// A CLUT load: TEX0 with CLD 1..5.
+    fn clut_load(&mut self, g: &mut Gs, ctxt: usize) {
+        let r = &mut self.r;
+        let old = g.regs[TEX0_1 as usize + ctxt];
+        let cbp = (r.below(16) * SLOT_BLOCKS + r.below(64)) as u64;
+        let psm = r.pick(&[PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH]) as u64;
+        let cpsm = r.pick(&[PSMCT32, PSMCT16, PSMCT16S]) as u64;
+        let v = (old & !(0x3F << 20) & !(!0u64 << 37))
+            | psm << 20
+            | cbp << 37
+            | cpsm << 51
+            | (r.chance(30) as u64) << 55
+            | (r.below(32) as u64) << 56
+            | (r.range(1, 5) as u64) << 61;
+        g.write_reg(TEX0_1 + ctxt as u8, v);
+    }
+
+    fn prim(&mut self, g: &mut Gs) {
+        let ctxt = self.r.below(2) as usize;
+        let kinds = self.kinds.clone();
+        let kind = self.r.pick(&kinds) as u64;
+        let flags = (self.r.chance(50) as u64) << 3
+            | (self.r.chance(70) as u64) << 4
+            | (self.r.chance(30) as u64) << 5
+            | (self.r.chance(50) as u64) << 6
+            | (self.r.chance(50) as u64) << 8
+            | (ctxt as u64) << 9;
+        g.write_reg(PRIM, kind | flags);
+        let off = XyOffset::from(g.regs[XYOFFSET_1 as usize + ctxt]);
+        let n = match kind as u32 {
+            PRIM_POINT => 1,
+            PRIM_LINE | PRIM_SPRITE => 2,
+            PRIM_LINE_STRIP => self.r.range(2, 4),
+            PRIM_TRIANGLE => 3,
+            _ => self.r.range(3, 6),
+        };
+        let lcm = g.regs[TEX1_1 as usize + ctxt] & 1 != 0;
+        let sp = self.specials;
+        for _ in 0..n {
+            let r = &mut self.r;
+            let c = r.next() as u64;
+            let q = if r.chance(sp) {
+                special_f32(r, !lcm)
+            } else {
+                r.next() as f32 / u32::MAX as f32 * 2.0 + 0.1
+            };
+            g.write_reg(RGBAQ, (c & 0xFFFF_FFFF) | (q.to_bits() as u64) << 32);
+            let st = |r: &mut Rng| {
+                if r.chance(sp) {
+                    special_f32(r, false)
+                } else {
+                    (r.next() as f32 / u32::MAX as f32) * 1.5 - 0.2
+                }
+                .to_bits() as u64
+            };
+            let (s, t) = (st(r), st(r));
+            g.write_reg(ST, s | t << 32);
+            g.write_reg(UV, r.below(0x3FFF) as u64 | (r.below(0x3FFF) as u64) << 16);
+            g.write_reg(FOG, (r.below(256) as u64) << 56);
+            let fog = r.chance(20);
+            let f = r.below(256) as u64;
+            let mut d = self.xyz(off.ofx as i32, off.ofy as i32);
+            if fog {
+                d = (d & 0xFF_FFFF_FFFF_FFFF) | f << 56;
+                g.write_reg(XYZF2, d);
+            } else {
+                g.write_reg(XYZ2, d);
+            }
+        }
+    }
+
+    fn upload(&mut self, g: &mut Gs) -> Vec<u64> {
+        let r = &mut self.r;
+        let psm = r.pick(&PSMS_TEX);
+        let bp = r.below(16) * SLOT_BLOCKS + r.pick(&[0, 32, 7]);
+        let bw = r.range(1, 3) as u32;
+        let (w, h) = (r.range(1, 40) as u32, r.range(1, 24) as u32);
+        let (x, y) = (r.below(32), r.below(32));
+        g.write_reg(
+            BITBLTBUF,
+            (bp as u64) << 32 | (bw as u64) << 48 | (psm as u64) << 56,
+        );
+        g.write_reg(TRXPOS, (x as u64) << 32 | (y as u64) << 48);
+        g.write_reg(TRXREG, w as u64 | (h as u64) << 32);
+        g.write_reg(TRXDIR, 0);
+        let px: Vec<u32> = (0..w * h).map(|_| r.next()).collect();
+        pack_pixels(psm_bits(psm), &px)
+    }
+
+    fn copy(&mut self, g: &mut Gs) {
+        let r = &mut self.r;
+        let sp = r.pick(&PSMS_TEX);
+        let dp = if r.chance(60) { sp } else { r.pick(&PSMS_TEX) };
+        let lo = if self.exact_hi { 8 } else { 0 };
+        let sbp = (lo + r.below(16 - lo)) * SLOT_BLOCKS;
+        let dbp = if r.chance(30) {
+            sbp
+        } else {
+            (lo + r.below(16 - lo)) * SLOT_BLOCKS
+        };
+        let (sbw, dbw) = (r.range(1, 2) as u64, r.range(1, 2) as u64);
+        g.write_reg(
+            BITBLTBUF,
+            sbp as u64
+                | sbw << 16
+                | (sp as u64) << 24
+                | (dbp as u64) << 32
+                | dbw << 48
+                | (dp as u64) << 56,
+        );
+        let pos = r.below(40) as u64
+            | (r.below(40) as u64) << 16
+            | (r.below(40) as u64) << 32
+            | (r.below(40) as u64) << 48
+            | (r.below(4) as u64) << 59;
+        g.write_reg(TRXPOS, pos);
+        g.write_reg(
+            TRXREG,
+            r.range(1, 40) as u64 | (r.range(1, 30) as u64) << 32,
+        );
+        g.write_reg(TRXDIR, 2);
+    }
+}
+
+/// Runs a random stream on both renderers, submitting in random chunks
+/// (also in the middle of transfers), and compares along the way.
+fn random_stream(seed: u64, k: u32, steps: usize, cfg: impl Fn(&mut Gen)) {
+    let Some(mut p) = Pair::new(seed, true) else {
+        return;
+    };
+    p.gpu.set_scale(k);
+    let mut g = Gen::new(seed);
+    cfg(&mut g);
+    g.globals(&mut p.gs);
+    g.context(&mut p.gs, 0);
+    g.context(&mut p.gs, 1);
+    let mut pending: Vec<u64> = Vec::new();
+    for i in 0..steps {
+        if !pending.is_empty() {
+            let n = g.r.range(1, pending.len() as i32) as usize;
+            for d in pending.drain(..n) {
+                p.gs.write_reg(HWREG, d);
+            }
+        } else {
+            match g.r.below(40) {
+                0..=2 => {
+                    let c = g.r.below(2) as usize;
+                    g.context(&mut p.gs, c);
+                }
+                3 => g.globals(&mut p.gs),
+                4..=5 => {
+                    let c = g.r.below(2) as usize;
+                    g.clut_load(&mut p.gs, c);
+                }
+                6 => pending = g.upload(&mut p.gs),
+                7 => g.copy(&mut p.gs),
+                _ => g.prim(&mut p.gs),
+            }
+        }
+        if g.r.chance(3) {
+            p.flush();
+        }
+        if i % 97 == 96 {
+            p.check(&format!("seed {seed} k {k} step {i}"));
+        }
+    }
+    p.check(&format!("seed {seed} k {k} end"));
+}
+
+#[test]
+fn random_streams_match_software_at_1x() {
+    for seed in 1..=24 {
+        random_stream(seed, 1, 500, |_| {});
+    }
+}
+
+#[test]
+fn every_primitive_type_matches_software() {
+    for kind in 0..7u32 {
+        for seed in 0..4 {
+            random_stream(100 + seed * 7 + kind as u64, 1, 250, |g| {
+                g.kinds = vec![kind]
+            });
+        }
+    }
+}
+
+#[test]
+fn native_memory_at_2x_to_4x_equals_software() {
+    for k in [2, 3, 4] {
+        for seed in 0..3 {
+            random_stream(500 + seed + 10 * k as u64, k, 300, |_| {});
+        }
+    }
+}
+
+/// Triangles reaching thousands of pixels out (area above 2^31 in 12.4
+/// units) with Z near 2^32, and huge S / Q: the 64-bit paths, 1x and 4x.
+#[test]
+fn huge_triangles_and_coordinates_match_software() {
+    for k in [1, 4] {
+        let Some(mut p) = Pair::new(5, true) else {
+            return;
+        };
+        p.gpu.set_scale(k);
+        let g = &mut p.gs;
+        g.write_reg(FRAME_1, 64 | 1 << 16);
+        g.write_reg(ZBUF_1, 96);
+        g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+        g.write_reg(TEST_1, 1 << 16 | 2 << 17);
+        g.write_reg(
+            TEX0_1,
+            0x40 | 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35,
+        );
+        for (i, s) in [1e30f32, -3e38, 0.25].into_iter().enumerate() {
+            g.write_reg(PRIM, PRIM_TRIANGLE as u64 | 1 << 3 | 1 << 4);
+            let verts = [
+                (65000u64, 300u64, 0xFFFF_FFF0u64),
+                (20, 65400, 0xF000_0000),
+                (900, 60, 0x8000_0001),
+            ];
+            for (j, (x, y, z)) in verts.into_iter().enumerate() {
+                let q = (0.5f32 + i as f32).to_bits() as u64;
+                g.write_reg(RGBAQ, (0x8040_2010 + j as u64 * 0x10) | q << 32);
+                let st = (s * (j as f32 + 1.0)).to_bits() as u64;
+                g.write_reg(ST, st | (0.3f32.to_bits() as u64) << 32);
+                g.write_reg(XYZ2, x | y << 16 | z << 32);
+            }
+        }
+        p.check(&format!("huge triangles k {k}"));
+    }
+}
+
+/// Every frame / Z / texture storage mode and CLUT layout in turn.
+#[test]
+fn storage_mode_sweep_matches_software() {
+    let Some(mut p) = Pair::new(77, true) else {
+        return;
+    };
+    let mut r = Rng(5);
+    for (fi, &fpsm) in PSMS_FRAME.iter().enumerate() {
+        {
+            let g = &mut p.gs;
+            for (ti, &tpsm) in PSMS_TEX.iter().enumerate() {
+                let zpsm = PSMS_Z[(fi + ti) % 4];
+                g.write_reg(FRAME_1, 64 | 1 << 16 | (fpsm as u64) << 24);
+                g.write_reg(ZBUF_1, 96 | (zpsm as u64) << 24);
+                g.write_reg(SCISSOR_1, 31 << 16 | 31 << 48);
+                g.write_reg(TEST_1, 1 << 16 | 2 << 17 | (ti as u64 % 2) << 14);
+                g.write_reg(TEXCLUT, 1 | 1 << 6 | 2 << 12);
+                let cpsm = [PSMCT32, PSMCT16, PSMCT16S][ti % 3] as u64;
+                let csm = (ti % 4 == 3) as u64;
+                g.write_reg(
+                    TEX0_1,
+                    0x40 | 1 << 14
+                        | (tpsm as u64) << 20
+                        | 5 << 26
+                        | 5 << 30
+                        | 1 << 34
+                        | (ti as u64 % 4) << 35
+                        | 0x80u64 << 37
+                        | cpsm << 51
+                        | csm << 55
+                        | (ti as u64) << 56
+                        | 1 << 61,
+                );
+                g.write_reg(TEX1_1, (fi as u64 % 2) << 5);
+                g.write_reg(
+                    ALPHA_1,
+                    (ti as u64 % 3) | 1 << 2 | (fi as u64 % 3) << 4 | 0x40 << 32,
+                );
+                g.write_reg(
+                    PRIM,
+                    PRIM_TRIANGLE as u64 | 1 << 3 | 1 << 4 | 1 << 6 | 1 << 8,
+                );
+                for (x, y) in [(1, 2), (30, 5), (8, 29)] {
+                    g.write_reg(RGBAQ, r.next() as u64);
+                    g.write_reg(UV, r.below(512) as u64 | (r.below(512) as u64) << 16);
+                    g.write_reg(
+                        XYZ2,
+                        (x * 16 + 3) as u64 | ((y * 16 + 5) as u64) << 16 | (r.next() as u64) << 32,
+                    );
+                }
+                g.write_reg(PRIM, PRIM_SPRITE as u64 | 1 << 4 | 1 << 8);
+                g.write_reg(UV, 0);
+                g.write_reg(XYZ2, 16 | 16 << 16);
+                g.write_reg(UV, 300 | 200 << 16);
+                g.write_reg(XYZ2, (20 * 16) as u64 | ((14 * 16) as u64) << 16);
+            }
+        }
+        p.check(&format!("frame psm {fpsm:#x}"));
+    }
+}
+
+// ------------------------------------------------------------ upscaling
+
+/// Plane 0 of the k x memory is sampled at the native sample positions:
+/// with point sampling, no dithering, no lines and textures that are not
+/// upscaled render targets, it must equal native memory word for word
+/// (the k x rasterizer is the native one on a finer grid; k = 2 and 4
+/// keep the f64 interpolation exact under the k*k scaling).
+#[test]
+fn sample_plane_0_is_the_native_picture() {
+    for k in [2u32, 4] {
+        for seed in 0..6 {
+            let seed = 900 + seed + 10 * k as u64;
+            let Some(mut p) = Pair::new(seed, true) else {
+                return;
+            };
+            p.gpu.set_scale(k);
+            let mut g = Gen::new(seed);
+            g.exact_hi = true;
+            g.kinds = vec![0, 3, 4, 5, 6];
+            g.globals(&mut p.gs);
+            g.context(&mut p.gs, 0);
+            g.context(&mut p.gs, 1);
+            for _ in 0..300 {
+                match g.r.below(20) {
+                    0 => {
+                        let c = g.r.below(2) as usize;
+                        g.context(&mut p.gs, c);
+                    }
+                    1 => g.globals(&mut p.gs),
+                    2 => {
+                        let c = g.r.below(2) as usize;
+                        g.clut_load(&mut p.gs, c);
+                    }
+                    3 => g.copy(&mut p.gs),
+                    _ => g.prim(&mut p.gs),
+                }
+            }
+            p.check(&format!("seed {seed} k {k}"));
+            let nat = p.gpu.read_back();
+            let planes = p.gpu.read_planes();
+            let kk = (k * k) as usize;
+            let bad = (0..nat.len() / 4)
+                .filter(|&w| {
+                    let n = u32::from_le_bytes([
+                        nat[w * 4],
+                        nat[w * 4 + 1],
+                        nat[w * 4 + 2],
+                        nat[w * 4 + 3],
+                    ]);
+                    planes[w * kk] != n
+                })
+                .count();
+            assert_eq!(
+                bad, 0,
+                "seed {seed} k {k}: plane 0 differs from native in {bad} words"
+            );
+        }
+    }
+}
+
+fn tri_scene(g: &mut Gs) {
+    g.write_reg(FRAME_1, 1 << 16);
+    g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+    g.write_reg(PRIM, PRIM_TRIANGLE as u64);
+    g.write_reg(RGBAQ, 0x80FF_FFFF);
+    for (x, y) in [(2, 3), (60, 11), (13, 58)] {
+        g.write_reg(XYZ2, (x * 16) as u64 | ((y * 16) as u64) << 16);
+    }
+}
+
+fn crtc_64() -> Crtc {
+    Crtc {
+        pmode: 1 | 0xFF << 8 | 1 << 5,
+        dispfb1: 1 << 9,
+        display1: 63 << 32 | 63 << 44,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn upscaled_picture_has_real_edge_detail() {
+    for k in [2u32, 3, 4] {
+        let Some(mut p) = Pair::new(1, false) else {
+            return;
+        };
+        p.gpu.set_scale(k);
+        tri_scene(&mut p.gs);
+        p.check("triangle");
+        let c = crtc_64();
+        (p.gs.pmode, p.gs.dispfb1, p.gs.display1) = (c.pmode, c.dispfb1, c.display1);
+        assert!(p.gpu.present(&c, &PresentOpts::default()));
+        let pic = p.gpu.finish().unwrap();
+        assert_eq!((pic.w, pic.h), (64 * k as usize, 64 * k as usize));
+        let mut native = Vec::new();
+        assert_eq!(p.gs.output(&mut native), (64, 64));
+        // Sample (0, 0) of each k x k block is the native sample; blocks
+        // on the slanted edges are split (k x detail, not replicas).
+        let (mut split, mut agree) = (0, 0);
+        for by in 0..64u32 {
+            for bx in 0..64u32 {
+                let at = |i: u32| pic.pixels[((by * k + i / k) * 64 * k + bx * k + i % k) as usize];
+                assert_eq!(
+                    at(0),
+                    native[(by * 64 + bx) as usize],
+                    "k {k}: sample 0 differs"
+                );
+                if (0..k * k).any(|i| at(i) != at(0)) {
+                    split += 1;
+                } else {
+                    agree += 1;
+                }
+            }
+        }
+        assert!(split > 60, "k {k}: only {split} split edge blocks");
+        assert!(agree > 3000);
+    }
+}
+
+#[test]
+fn hi_res_pcrtc_matches_the_cpu_reference() {
+    let Some(mut p) = Pair::new(3, true) else {
+        return;
+    };
+    p.gpu.set_scale(2);
+    let mut g = Gen::new(3);
+    g.globals(&mut p.gs);
+    g.context(&mut p.gs, 0);
+    g.context(&mut p.gs, 1);
+    for _ in 0..60 {
+        g.prim(&mut p.gs);
+    }
+    p.flush();
+    let planes = p.gpu.read_planes();
+    let crtcs = [
+        crtc_64(),
+        Crtc {
+            pmode: 3 | 0x60 << 8,
+            dispfb1: 4 << 9 | 1 << 32,
+            display1: 10 | 5 << 12 | 1 << 23 | 59 << 32 | 40 << 44,
+            dispfb2: 1 << 9 | (PSMCT16 as u64) << 15 | 3 << 43,
+            display2: 2 << 23 | 1 << 27 | 90 << 32 | 50 << 44,
+            bgcolor: 0x12_3456,
+            ..Default::default()
+        },
+    ];
+    for c in &crtcs {
+        assert!(p.gpu.present(c, &PresentOpts::default()));
+        let pic = p.gpu.finish().unwrap();
+        let (want, w, h) = present::pcrtc(c, 2, &|wi, j| planes[wi * 4 + j as usize]);
+        assert_eq!((pic.w, pic.h), (w, h));
+        assert!(*pic.pixels == want, "hi-res PCRTC differs");
+    }
+}
+
+#[test]
+fn pcrtc_at_1x_matches_gs_output() {
+    let Some(mut p) = Pair::new(9, true) else {
+        return;
+    };
+    p.flush();
+    let mut r = Rng(11);
+    let mut shown = 0;
+    for _ in 0..40 {
+        let fb = |r: &mut Rng| {
+            (r.below(64) as u64)
+                | (r.range(1, 4) as u64) << 9
+                | (r.pick(&[0u32, 1, 2, 10]) as u64) << 15
+                | (r.below(20) as u64) << 32
+                | (r.below(20) as u64) << 43
+        };
+        let disp = |r: &mut Rng| {
+            r.below(40) as u64
+                | (r.below(40) as u64) << 12
+                | (r.below(4) as u64) << 23
+                | (r.below(4) as u64) << 27
+                | (r.range(20, 200) as u64) << 32
+                | (r.range(10, 100) as u64) << 44
+        };
+        p.gs.pmode = r.next() as u64 & 0xFFE3;
+        p.gs.dispfb1 = fb(&mut r);
+        p.gs.dispfb2 = fb(&mut r);
+        p.gs.display1 = disp(&mut r);
+        p.gs.display2 = disp(&mut r);
+        p.gs.bgcolor = r.next() as u64;
+        let c = Crtc::from_gs(&p.gs);
+        let mut want = Vec::new();
+        let (w, h) = p.gs.output(&mut want);
+        if !p.gpu.present(&c, &PresentOpts::default()) {
+            assert_eq!((w, h), (0, 0));
+            continue;
+        }
+        shown += 1;
+        let pic = p.gpu.finish().unwrap();
+        assert_eq!((pic.w, pic.h), (w, h));
+        assert!(*pic.pixels == want, "PCRTC differs from Gs::output");
+    }
+    assert!(shown > 20);
+}
+
+/// A frame buffer drawn at k x, copied 1:1 by a sprite (UV at texel
+/// centres or corners) or by a local copy: the copy's hi-res samples are
+/// the source's, unshifted.
+#[test]
+fn one_to_one_copies_keep_hi_res_samples() {
+    for k in [2u32, 3, 4] {
+        for (uofs, mode) in [(8u64, "sprite +8"), (0, "sprite +0"), (0, "transfer")] {
+            let Some(mut p) = Pair::new(1, false) else {
+                return;
+            };
+            p.gpu.set_scale(k);
+            tri_scene(&mut p.gs);
+            let g = &mut p.gs;
+            if mode == "transfer" {
+                g.write_reg(BITBLTBUF, 1 << 16 | 0x800u64 << 32 | 1 << 48);
+                g.write_reg(TRXPOS, 0);
+                g.write_reg(TRXREG, 64 | 64 << 32);
+                g.write_reg(TRXDIR, 2);
+            } else {
+                // Destination at block 0x800 (FBP 0x40); texture = frame 0.
+                g.write_reg(FRAME_1, 0x40 | 1 << 16);
+                g.write_reg(TEX0_1, 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35);
+                g.write_reg(PRIM, PRIM_SPRITE as u64 | 1 << 4 | 1 << 8);
+                g.write_reg(UV, uofs | uofs << 16);
+                g.write_reg(XYZ2, 0);
+                g.write_reg(UV, (64 * 16 + uofs) | (64 * 16 + uofs) << 16);
+                g.write_reg(XYZ2, (64 * 16) | (64 * 16) << 16);
+            }
+            p.check(mode);
+            let planes = p.gpu.read_planes();
+            let kk = (k * k) as usize;
+            let mut diff = 0;
+            for y in 0..64 {
+                for x in 0..64 {
+                    let a = crate::gs::swizzle::addr_psmct32(0, 1, x, y);
+                    let b = crate::gs::swizzle::addr_psmct32(0x800, 1, x, y);
+                    for j in 0..kk {
+                        diff += (planes[a * kk + j] != planes[b * kk + j]) as u32;
+                    }
+                }
+            }
+            assert_eq!(diff, 0, "k {k} {mode}: hi-res copy shifted");
+        }
+    }
+}
+
+#[test]
+fn two_renderers_agree() {
+    let run = || -> Option<Vec<u8>> {
+        let mut p = Pair::new(42, true)?;
+        p.gpu.set_scale(2);
+        let mut g = Gen::new(42);
+        g.globals(&mut p.gs);
+        g.context(&mut p.gs, 0);
+        g.context(&mut p.gs, 1);
+        for _ in 0..200 {
+            g.prim(&mut p.gs);
+        }
+        p.flush();
+        let mut v = p.gpu.read_back();
+        v.extend(p.gpu.read_planes().iter().flat_map(|w| w.to_le_bytes()));
+        Some(v)
+    };
+    let (Some(a), Some(b)) = (run(), run()) else {
+        return;
+    };
+    assert!(a == b);
+}
+
+// -------------------------------------------------------------- filters
+
+fn random_display(p: &mut Pair, seed: u64) {
+    let mut r = Rng(seed);
+    // Noise and smooth squares (the AA / motion thresholds see both).
+    let px: Vec<u32> = (0..64 * 48)
+        .map(|i| {
+            let v = r.next();
+            if (i / 64 / 8 + i % 64 / 8) % 2 == 0 {
+                v
+            } else {
+                0x40_6080 + (i as u32 % 7) * 3 + (seed as u32 & 15)
+            }
+        })
+        .collect();
+    let g = &mut p.gs;
+    g.write_reg(BITBLTBUF, 1u64 << 48);
+    g.write_reg(TRXPOS, 0);
+    g.write_reg(TRXREG, 64 | 48 << 32);
+    g.write_reg(TRXDIR, 0);
+    for d in pack_pixels(32, &px) {
+        g.write_reg(HWREG, d);
+    }
+    p.flush();
+}
+
+#[test]
+fn filters_match_their_cpu_references() {
+    let Some(mut p) = Pair::new(1, false) else {
+        return;
+    };
+    let modes = [
+        Deinterlace::Off,
+        Deinterlace::Weave,
+        Deinterlace::Bob,
+        Deinterlace::Blend,
+        Deinterlace::Adaptive,
+    ];
+    let word = |m: &[u8]| {
+        let m = m.to_vec();
+        move |w: usize, _j: u32| {
+            u32::from_le_bytes([m[w * 4], m[w * 4 + 1], m[w * 4 + 2], m[w * 4 + 3]])
+        }
+    };
+    let mut n = 0usize;
+    for &m in &modes {
+        for smode2 in [0u64, 1, 3] {
+            for odd in [false, true] {
+                for offset in [false, true] {
+                    let o = PresentOpts {
+                        deinterlace: m,
+                        field_offset: offset,
+                        smooth: n % 2 == 0,
+                        out_size: if n % 3 == 0 { Some((100, 77)) } else { None },
+                        post: [Post::None, Post::Aa, Post::Sharpen(150)][n % 3],
+                    };
+                    n += 1;
+                    let mut c = Crtc {
+                        pmode: 1 | 0xFF << 8 | 1 << 5,
+                        smode2,
+                        dispfb1: 1 << 9,
+                        display1: 63 << 32 | 47 << 44,
+                        odd: !odd,
+                        ..Default::default()
+                    };
+                    random_display(&mut p, 1000 + n as u64);
+                    let first = p.gs.mem.clone();
+                    assert!(p.gpu.present(&c, &o));
+                    let _ = p.gpu.finish();
+                    random_display(&mut p, 2000 + n as u64);
+                    c.odd = odd;
+                    assert!(p.gpu.present(&c, &o));
+                    let pic = p.gpu.finish().unwrap();
+                    let (pv, pw_, ph) = present::pcrtc(&c, 1, &word(&first));
+                    let (cv, cw_, ch) = present::pcrtc(&c, 1, &word(&p.gs.mem));
+                    let prev = Pic {
+                        px: pv,
+                        w: pw_,
+                        h: ph,
+                    };
+                    let cur = Pic {
+                        px: cv,
+                        w: cw_,
+                        h: ch,
+                    };
+                    let want = present::present_ref(&cur, Some(&prev), &c, &o);
+                    assert_eq!((pic.w, pic.h), (want.w, want.h), "{o:?} smode2 {smode2}");
+                    assert!(
+                        *pic.pixels == want.px,
+                        "{o:?} smode2 {smode2} odd {odd}: GPU filter differs"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cpu_filters_behave() {
+    // Bob without the half-line offset doubles field lines in place;
+    // with it, the odd field sits one output line lower.
+    let cur = Pic {
+        px: vec![10, 20, 30],
+        w: 1,
+        h: 3,
+    };
+    let c = Crtc {
+        smode2: 3,
+        odd: true,
+        ..Default::default()
+    };
+    let mut o = PresentOpts {
+        deinterlace: Deinterlace::Bob,
+        ..Default::default()
+    };
+    assert_eq!(
+        present::deinterlace(&cur, None, &c, &o).px,
+        vec![10, 10, 20, 20, 30, 30]
+    );
+    o.field_offset = true;
+    assert_eq!(
+        present::deinterlace(&cur, None, &c, &o).px,
+        vec![10, 10, 15, 20, 25, 30]
+    );
+    // Weave interleaves the previous field.
+    let prev = Pic {
+        px: vec![1, 2, 3],
+        w: 1,
+        h: 3,
+    };
+    o.deinterlace = Deinterlace::Weave;
+    assert_eq!(
+        present::deinterlace(&cur, Some(&prev), &c, &o).px,
+        vec![1, 10, 2, 20, 3, 30]
+    );
+    // Flat pictures stay flat through every filter.
+    let flat = Pic {
+        px: vec![0x10_2030; 16],
+        w: 4,
+        h: 4,
+    };
+    assert!(
+        present::resample(&flat, 7, 5, true)
+            .px
+            .iter()
+            .all(|&v| v == 0x10_2030)
+    );
+    assert_eq!(present::post(&flat, Post::Sharpen(255)).px, flat.px);
+    assert_eq!(present::post(&flat, Post::Aa).px, flat.px);
+}
+
+// ---------------------------------------------------------- measurement
+
+/// Synthetic load: `cargo test --release gs::gpu::tests::gpu_bench --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn gpu_bench() {
+    let Some(mut p) = Pair::new(1, true) else {
+        return;
+    };
+    let mut r = Rng(3);
+    let g = &mut p.gs;
+    g.write_reg(FRAME_1, 10 << 16);
+    g.write_reg(ZBUF_1, 150 | 1 << 24);
+    g.write_reg(SCISSOR_1, 639 << 16 | 447 << 48);
+    g.write_reg(TEST_1, 1 << 16 | 2 << 17);
+    g.write_reg(TEX0_1, 400 * 32 | 4 << 14 | 7 << 26 | 7 << 30 | 1 << 34);
+    g.write_reg(TEX1_1, 1 << 5 | 1 << 6);
+    let ntri = 20000;
+    for _ in 0..ntri {
+        g.write_reg(PRIM, PRIM_TRIANGLE as u64 | 1 << 3 | 1 << 4 | 1 << 8);
+        let (cx, cy) = (r.range(0, 620), r.range(0, 430));
+        for _ in 0..3 {
+            g.write_reg(RGBAQ, r.next() as u64);
+            g.write_reg(UV, r.below(2048) as u64 | (r.below(2048) as u64) << 16);
+            let x = (cx + r.range(-30, 30)) * 16;
+            let y = (cy + r.range(-30, 30)) * 16;
+            g.write_reg(
+                XYZ2,
+                (x as u64 & 0xFFFF) | (y as u64 & 0xFFFF) << 16 | (r.next() as u64) << 32,
+            );
+        }
+    }
+    let ev = g.events.take().unwrap();
+    let mut soft = Gs::new();
+    let t = std::time::Instant::now();
+    for e in &ev {
+        if let GsEvent::Prim(pr) = e {
+            crate::gs::raster::draw(pr, &soft.clut, &mut soft.mem);
+        }
+    }
+    let soft_ms = t.elapsed().as_secs_f64() * 1e3;
+    eprintln!("{}", p.gpu.name());
+    for k in [1, 2, 3, 4] {
+        p.gpu.set_scale(k);
+        let _ = p.gpu.read_back();
+        let t = std::time::Instant::now();
+        p.gpu.submit(&ev);
+        let rec_ms = t.elapsed().as_secs_f64() * 1e3;
+        let _ = p.gpu.read_back();
+        let all_ms = t.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "{ntri} textured gouraud triangles, 640x448: software {soft_ms:.1} ms; GPU {k}x: record+encode {rec_ms:.1} ms, total {all_ms:.1} ms (batches, prims, ops {:?})",
+            p.gpu.stats
+        );
+    }
+}

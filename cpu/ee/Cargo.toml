@@ -1,0 +1,11 @@
+[package]
+name = "aruanps2-ee"
+version = "0.1.0"
+edition = "2024"
+description = "Toshiba TX79 / R5900 (Emotion Engine core) interpreter with COP0, the COP1 FPU and the MMI instructions, written from the EE Core manuals"
+license = "MIT"
+
+[dependencies]
+aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+# PS2 float arithmetic shared with the vector units.
+aruanps2-vu = { path = "../vu" }

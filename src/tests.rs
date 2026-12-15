@@ -1,0 +1,2479 @@
+//! Machine-level tests: INTC, DMAC, timers, VIF, GIF arbitration, SIF,
+//! the COP2 wiring, video timing, savestates and determinism.
+
+use aruanps2_ee::EeBus;
+use aruanps2_iop::IopBus;
+use aruanps2_vu::Vu;
+
+use crate::bus::*;
+use crate::dmac::*;
+use crate::gs::{self, FOGCOL, Gs, SIGNAL};
+use crate::intc::*;
+use crate::iop_bus::*;
+use crate::machine::gif::*;
+use crate::machine::*;
+use crate::pad::Pad;
+use crate::sif::*;
+use crate::timer::*;
+use crate::vif::*;
+
+// ---- helpers -------------------------------------------------------------
+
+const NOPU: u32 = 0x0000_02FF;
+const NOPL: u32 = 0x8000_033C;
+const E_BIT: u32 = 1 << 30;
+
+fn spr() -> Vec<u8> {
+    vec![0u8; 16 * 1024]
+}
+
+fn put_qw(ram: &mut [u8], a: u32, q: [u32; 4]) {
+    for (i, w) in q.iter().enumerate() {
+        let o = a as usize + i * 4;
+        ram[o..o + 4].copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+fn get_qw(b: &[u8], a: u32) -> [u32; 4] {
+    std::array::from_fn(|i| {
+        let o = a as usize + i * 4;
+        u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    })
+}
+
+/// A DMAtag quadword (upper half `hi`).
+fn tag(id: u32, qwc: u32, addr: u32, irq: bool, hi: [u32; 2]) -> [u32; 4] {
+    [qwc | id << 28 | (irq as u32) << 31, addr, hi[0], hi[1]]
+}
+
+fn data(n: u32) -> [u32; 4] {
+    [n, n + 1, n + 2, n + 3]
+}
+
+fn dma_bus() -> Bus {
+    let mut b = Bus::new();
+    b.dmac.write(D_CTRL, CTRL_DMAE);
+    b
+}
+
+fn start(b: &mut Bus, c: usize, chcr: u32) {
+    b.dmac.write(CH_BASE[c] + CHCR, chcr | CHCR_STR);
+}
+
+fn run_dma(b: &mut Bus, s: &mut [u8]) -> u64 {
+    b.dma_run(s, 10_000)
+}
+
+fn gif_tag(nloop: u32, eop: bool, flg: u32, nreg: u32, regs: u64) -> [u32; 4] {
+    let lo = nloop as u64 | (eop as u64) << 15 | (flg as u64) << 58 | (nreg as u64 & 15) << 60;
+    [
+        lo as u32,
+        (lo >> 32) as u32,
+        regs as u32,
+        (regs >> 32) as u32,
+    ]
+}
+
+fn ad(reg: u8, v: u64) -> [u32; 4] {
+    [v as u32, (v >> 32) as u32, reg as u32, 0]
+}
+
+/// One-register A+D packet.
+fn ad_packet(reg: u8, v: u64) -> Vec<[u32; 4]> {
+    vec![gif_tag(1, true, 0, 1, 0xE), ad(reg, v)]
+}
+
+fn fogcol_writes(g: &Gs) -> Vec<u64> {
+    g.recent
+        .iter()
+        .filter(|(r, _)| *r == FOGCOL)
+        .map(|&(_, d)| d)
+        .collect()
+}
+
+fn vu1_with_end_program() -> Vu {
+    let mut vu = Vu::new(1);
+    for (i, (u, l)) in [(NOPU | E_BIT, NOPL), (NOPU, NOPL)].iter().enumerate() {
+        vu.micro[i * 8..i * 8 + 4].copy_from_slice(&l.to_le_bytes());
+        vu.micro[i * 8 + 4..i * 8 + 8].copy_from_slice(&u.to_le_bytes());
+    }
+    vu
+}
+
+struct VifRig {
+    vif: Vif,
+    vu: Vu,
+    p2: std::collections::VecDeque<[u32; 4]>,
+    p12_busy: bool,
+    gif_busy: bool,
+    p3_image: bool,
+}
+
+impl VifRig {
+    fn new(unit: u8) -> Self {
+        VifRig {
+            vif: Vif::new(unit),
+            vu: if unit == 0 { Vu::new(0) } else { Vu::new(1) },
+            p2: Default::default(),
+            p12_busy: false,
+            gif_busy: false,
+            p3_image: false,
+        }
+    }
+
+    fn feed(&mut self, words: &[u32]) -> bool {
+        self.vif.fifo.extend(words);
+        self.run()
+    }
+
+    fn run(&mut self) -> bool {
+        let unit = self.vif.unit;
+        let mut env = VifEnv {
+            vu: &mut self.vu,
+            path2: if unit == 1 { Some(&mut self.p2) } else { None },
+            path2_cap: PATH2_QUEUE_QW,
+            p12_busy: self.p12_busy,
+            gif_busy: self.gif_busy,
+            p3_image: self.p3_image,
+            micro_written: None,
+        };
+        self.vif.run(&mut env)
+    }
+
+    fn qw(&self, a: u32) -> [u32; 4] {
+        get_qw(&self.vu.data, a * 16)
+    }
+}
+
+fn vcode(cmd: u32, num: u32, imm: u32) -> u32 {
+    cmd << 24 | num << 16 | imm
+}
+
+// ---- EE assembler ----------------------------------------------------------
+
+struct Asm {
+    code: Vec<u32>,
+}
+
+const T0: u32 = 8;
+const T1: u32 = 9;
+const S0: u32 = 16;
+const S1: u32 = 17;
+const S2: u32 = 18;
+const T8: u32 = 24;
+const T9: u32 = 25;
+
+impl Asm {
+    fn new() -> Self {
+        Asm { code: Vec::new() }
+    }
+    fn i(&mut self, op: u32, rs: u32, rt: u32, imm: i32) {
+        self.code
+            .push(op << 26 | rs << 21 | rt << 16 | (imm as u32 & 0xFFFF));
+    }
+    fn li(&mut self, rt: u32, v: u32) {
+        self.i(0x0F, 0, rt, (v >> 16) as i32);
+        self.i(0x0D, rt, rt, (v & 0xFFFF) as i32);
+    }
+    fn sw(&mut self, rt: u32, base: u32, off: i32) {
+        self.i(0x2B, base, rt, off);
+    }
+    fn lw(&mut self, rt: u32, base: u32, off: i32) {
+        self.i(0x23, base, rt, off);
+    }
+    fn addiu(&mut self, rt: u32, rs: u32, imm: i32) {
+        self.i(0x09, rs, rt, imm);
+    }
+    fn andi(&mut self, rt: u32, rs: u32, imm: i32) {
+        self.i(0x0C, rs, rt, imm);
+    }
+    fn here(&self) -> usize {
+        self.code.len()
+    }
+    /// Branch to instruction index `to` (BEQ op 4 / BNE op 5) + delay
+    /// slot NOP.
+    fn br(&mut self, op: u32, rs: u32, rt: u32, to: usize) {
+        let off = to as i32 - (self.here() as i32 + 1);
+        self.i(op, rs, rt, off);
+        self.code.push(0);
+    }
+    fn load(&self, ram: &mut [u8], at: u32) {
+        for (k, w) in self.code.iter().enumerate() {
+            let o = at as usize + 4 * k;
+            ram[o..o + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+}
+
+const PROG: u32 = 0x0010_0000;
+const PACKET: u32 = 0x0020_0000;
+const SPRITE_RGBA: u32 = 0x0020_4080;
+
+/// GIF packet: frame / scissor / test setup and a 32 x 32 sprite at
+/// (100, 50). Returns (quadwords, address of the RGBAQ data word).
+fn sprite_packet() -> (Vec<[u32; 4]>, u32) {
+    let xyz = |x: u64, y: u64| (x * 16) | (y * 16) << 16;
+    let regs: Vec<(u8, u64)> = vec![
+        (gs::FRAME_1, 10 << 16),
+        (gs::SCISSOR_1, 639 << 16 | 447 << 48),
+        (gs::TEST_1, (1 << 16) | (1 << 17)),
+        (gs::ZBUF_1, 0x100 | 1 << 32),
+        (gs::XYOFFSET_1, 0),
+        (gs::PRIM, gs::PRIM_SPRITE as u64),
+        (
+            gs::RGBAQ,
+            0x8000_0000 | (0x80 << 16 | 0x40 << 8 | 0x20) as u64,
+        ),
+        (gs::XYZ2, xyz(100, 50)),
+        (gs::XYZ2, xyz(132, 82)),
+    ];
+    let mut q = vec![gif_tag(regs.len() as u32, true, 0, 1, 0xE)];
+    let mut color_at = 0;
+    for (i, &(r, v)) in regs.iter().enumerate() {
+        if r == gs::RGBAQ {
+            color_at = PACKET + 16 * (i as u32 + 1);
+        }
+        q.push(ad(r, v));
+    }
+    (q, color_at)
+}
+
+/// Loads the sprite packet and an EE program that sets up the display,
+/// then on every VBON redraws the sprite through GIF DMA (PATH3);
+/// `count_colour` makes the red channel count up every frame.
+fn sprite_machine(count_colour: bool) -> Ps2 {
+    let mut p = Ps2::new();
+    let (pk, color_at) = sprite_packet();
+    for (i, q) in pk.iter().enumerate() {
+        put_qw(&mut p.bus.ram, PACKET + 16 * i as u32, *q);
+    }
+    let mut a = Asm::new();
+    a.li(T9, 0xB000_A000); // GIF DMA channel
+    a.li(T8, 0xB000_F000); // INTC
+    a.li(S1, 0x8000_0000 | color_at);
+    a.li(S2, PACKET);
+    a.li(S0, 0x8080_4020);
+    a.li(T1, 0xB200_0000); // GS privileged registers
+    a.li(T0, 0xFF25);
+    a.sw(T0, T1, 0x00); // PMODE: EN1, CRTMD 1, MMOD, ALP 0xFF
+    a.li(T0, 10 << 9);
+    a.sw(T0, T1, 0x70); // DISPFB1: FBW 10
+    a.li(T0, 3 << 23);
+    a.sw(T0, T1, 0x80); // DISPLAY1 low: MAGH 3
+    a.li(T0, 2559 | 447 << 12);
+    a.sw(T0, T1, 0x84); // DISPLAY1 high: DW 2559, DH 447
+    a.li(T0, 0xB000_E000);
+    a.addiu(T1, 0, 1);
+    a.sw(T1, T0, 0); // D_CTRL.DMAE
+    let lp = a.here();
+    a.lw(T0, T8, 0);
+    a.andi(T0, T0, 1 << INT_VBON);
+    a.br(4, T0, 0, lp); // wait for VBON
+    a.sw(T0, T8, 0); // acknowledge
+    if count_colour {
+        a.addiu(S0, S0, 1);
+    }
+    a.sw(S0, S1, 0);
+    a.sw(S2, T9, 0x10); // MADR
+    a.addiu(T1, 0, pk.len() as i32);
+    a.sw(T1, T9, 0x20); // QWC
+    a.addiu(T1, 0, 0x101);
+    a.sw(T1, T9, 0x00); // CHCR: from memory, normal, STR
+    a.br(4, 0, 0, lp);
+    a.load(&mut p.bus.ram, PROG);
+    p.ee.jump(0x8000_0000 | PROG);
+    p
+}
+
+// ---- INTC ----------------------------------------------------------------
+
+#[test]
+fn intc_stat_writes_clear_and_mask_writes_toggle() {
+    let mut i = Intc::new();
+    i.raise(INT_VBON);
+    i.raise(INT_TIM0);
+    assert_eq!(i.read(I_STAT), 1 << 2 | 1 << 9);
+    assert!(!i.int0());
+    i.write(I_MASK, 1 << 9);
+    assert!(i.int0());
+    i.write(I_MASK, 1 << 9 | 1 << 2);
+    assert_eq!(i.read(I_MASK), 1 << 2);
+    i.write(I_STAT, 1 << 2);
+    assert_eq!(i.read(I_STAT), 1 << 9);
+    assert!(!i.int0());
+    i.write(I_STAT, 0);
+    assert_eq!(i.read(I_STAT), 1 << 9);
+    i.write(I_MASK, 0xFFFF_FFFF);
+    assert_eq!(i.read(I_MASK), LINES_MASK & !(1 << 2));
+}
+
+#[test]
+fn ee_sees_int0_and_int1() {
+    let mut b = Bus::new();
+    assert_eq!(b.interrupts(), (false, false));
+    b.intc.raise(INT_GS);
+    b.intc.write(I_MASK, 1);
+    assert_eq!(b.interrupts(), (true, false));
+    b.dmac.stat = 1 << CH_GIF;
+    assert!(!b.dmac.int1());
+    b.dmac.write(D_STAT, 1 << (16 + CH_GIF));
+    assert_eq!(b.interrupts(), (true, true));
+}
+
+// ---- DMAC registers --------------------------------------------------------
+
+#[test]
+fn d_stat_clears_status_and_toggles_masks() {
+    let mut d = Dmac::new();
+    d.stat = 0b11 | STAT_SIS | STAT_MEIS;
+    d.write(D_STAT, 1 | 1 << 16 | STAT_SIS);
+    assert_eq!(d.stat & STAT_CIS, 0b10);
+    assert_eq!(d.stat & STAT_SIS, 0);
+    assert_ne!(d.stat & STAT_MEIS, 0);
+    assert_ne!(d.stat & (1 << 16), 0);
+    d.write(D_STAT, 1 << 16 | STAT_MEIM);
+    assert_eq!(d.stat & (1 << 16), 0);
+    assert!(d.int1(), "MEIS with MEIM");
+    d.write(D_STAT, STAT_MEIS);
+    assert!(!d.int1());
+    d.stat |= STAT_BEIS;
+    assert!(d.int1(), "BEIS has no mask");
+}
+
+#[test]
+fn cpcond0_needs_every_selected_channel_done() {
+    let mut d = Dmac::new();
+    assert!(d.cpcond0(), "no channel selected");
+    d.write(D_PCR, 0b101);
+    d.stat = 0b001;
+    assert!(!d.cpcond0());
+    d.stat = 0b101;
+    assert!(d.cpcond0());
+    let mut b = Bus::new();
+    b.dmac = d;
+    assert!(b.cpcond0());
+}
+
+#[test]
+fn channel_registers_read_back_masked() {
+    let mut d = Dmac::new();
+    let base = CH_BASE[CH_SPR_TO];
+    d.write(base + MADR, 0x8000_1234);
+    d.write(base + QWC, 0x1_2345);
+    d.write(base + TADR, 0x0000_5678);
+    d.write(base + SADR, 0xFFFF);
+    d.write(base + ASR0, 0x123F);
+    assert_eq!(d.read(base + MADR), 0x8000_1230);
+    assert_eq!(d.read(base + QWC), 0x2345);
+    assert_eq!(d.read(base + TADR), 0x5670);
+    assert_eq!(d.read(base + SADR), 0x3FF0);
+    assert_eq!(d.read(base + ASR0), 0x1230);
+    assert_eq!(channel_of(0x1000_C400), Some(CH_SIF1));
+    assert_eq!(channel_of(0x1000_E000), None);
+    d.write(D_ENABLEW, ENABLE_CPND);
+    assert_eq!(d.read(D_ENABLER), ENABLE_CPND);
+}
+
+// ---- DMAC transfers --------------------------------------------------------
+
+#[test]
+fn normal_mode_moves_qwc_quadwords_and_sets_cis() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    for i in 0..3 {
+        put_qw(&mut b.ram, 0x1000 + 16 * i, data(10 * i));
+    }
+    b.dmac.write(CH_BASE[CH_SPR_TO] + MADR, 0x1000);
+    b.dmac.write(CH_BASE[CH_SPR_TO] + QWC, 3);
+    b.dmac.write(CH_BASE[CH_SPR_TO] + SADR, 0x100);
+    start(&mut b, CH_SPR_TO, 0);
+    assert_eq!(run_dma(&mut b, &mut s), 3);
+    for i in 0..3 {
+        assert_eq!(get_qw(&s, 0x100 + 16 * i), data(10 * i));
+    }
+    let ch = &b.dmac.ch[CH_SPR_TO];
+    assert_eq!((ch.qwc, ch.madr, ch.sadr), (0, 0x1030, 0x130));
+    assert!(!ch.running());
+    assert_eq!(b.dmac.stat & STAT_CIS, 1 << CH_SPR_TO);
+}
+
+#[test]
+fn transfers_wait_for_dmae_and_cpnd_and_pce() {
+    let mut b = Bus::new();
+    let mut s = spr();
+    b.dmac.write(CH_BASE[CH_SPR_TO] + QWC, 1);
+    start(&mut b, CH_SPR_TO, 0);
+    assert_eq!(run_dma(&mut b, &mut s), 0, "DMAE off");
+    b.dmac.write(D_CTRL, CTRL_DMAE);
+    b.dmac.write(D_ENABLEW, ENABLE_CPND);
+    assert_eq!(run_dma(&mut b, &mut s), 0, "CPND holds");
+    b.dmac.write(D_ENABLEW, 0);
+    b.dmac.write(D_PCR, PCR_PCE);
+    assert_eq!(run_dma(&mut b, &mut s), 0, "PCE without CDE");
+    b.dmac.write(D_PCR, PCR_PCE | 1 << (16 + CH_SPR_TO));
+    assert_eq!(run_dma(&mut b, &mut s), 1);
+}
+
+#[test]
+fn source_chain_follows_every_tag_id() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    let r = &mut b.ram;
+    put_qw(r, 0x1000, tag(TAG_CNT, 1, 0, false, [0, 0]));
+    put_qw(r, 0x1010, data(1));
+    put_qw(r, 0x1020, tag(TAG_NEXT, 1, 0x2000, false, [0, 0]));
+    put_qw(r, 0x1030, data(2));
+    put_qw(r, 0x2000, tag(TAG_REF, 1, 0x3000, false, [0, 0]));
+    put_qw(r, 0x3000, data(3));
+    put_qw(r, 0x2010, tag(TAG_CALL, 1, 0x4000, false, [0, 0]));
+    put_qw(r, 0x2020, data(4));
+    put_qw(r, 0x4000, tag(TAG_RET, 1, 0, false, [0, 0]));
+    put_qw(r, 0x4010, data(5));
+    put_qw(r, 0x2030, tag(TAG_REFS, 1, 0x3010, false, [0, 0]));
+    put_qw(r, 0x3010, data(6));
+    put_qw(r, 0x2040, tag(TAG_END, 1, 0, false, [0, 0]));
+    put_qw(r, 0x2050, data(7));
+    b.dmac.write(CH_BASE[CH_SPR_TO] + TADR, 0x1000);
+    start(&mut b, CH_SPR_TO, MOD_CHAIN << 2);
+    run_dma(&mut b, &mut s);
+    for i in 0..7 {
+        assert_eq!(get_qw(&s, 16 * i), data(i + 1), "block {i}");
+    }
+    let ch = &b.dmac.ch[CH_SPR_TO];
+    assert!(!ch.running());
+    assert_eq!((ch.chcr >> 28) & 7, TAG_END, "CHCR.TAG holds the last tag");
+    assert_eq!(ch.chcr & CHCR_ASP, 0, "call / ret balanced");
+    assert_eq!(ch.asr[0], 0x2030, "call pushed the address after its data");
+    assert_eq!(ch.sadr, 7 * 16);
+    assert_ne!(b.dmac.stat & (1 << CH_SPR_TO), 0);
+}
+
+#[test]
+fn to_spr_chain_with_tte_stores_each_tag_before_its_data() {
+    // Measured: Jak and Daxter starts toSPR in chain mode with TTE; with
+    // the tags stored its scratchpad loop stays inside the 16 KiB and the
+    // game runs on; without them the loop read past the scratchpad (TLB
+    // refill at 0x7000_4000).
+    let mut b = dma_bus();
+    let mut s = spr();
+    let t0 = tag(TAG_CNT, 2, 0, false, [0x11, 0x22]);
+    let t1 = tag(TAG_END, 1, 0, false, [0x33, 0x44]);
+    put_qw(&mut b.ram, 0x1000, t0);
+    put_qw(&mut b.ram, 0x1010, data(1));
+    put_qw(&mut b.ram, 0x1020, data(5));
+    put_qw(&mut b.ram, 0x1030, t1);
+    put_qw(&mut b.ram, 0x1040, data(9));
+    b.dmac.write(CH_BASE[CH_SPR_TO] + TADR, 0x1000);
+    b.dmac.write(CH_BASE[CH_SPR_TO] + SADR, 0x200);
+    start(&mut b, CH_SPR_TO, MOD_CHAIN << 2 | CHCR_TTE);
+    run_dma(&mut b, &mut s);
+    assert_eq!(get_qw(&s, 0x200), t0, "the whole tag quadword");
+    assert_eq!(get_qw(&s, 0x210), data(1));
+    assert_eq!(get_qw(&s, 0x220), data(5));
+    assert_eq!(get_qw(&s, 0x230), t1);
+    assert_eq!(get_qw(&s, 0x240), data(9));
+    assert_eq!(b.dmac.ch[CH_SPR_TO].sadr, 0x250);
+    assert!(!b.dmac.ch[CH_SPR_TO].running());
+}
+
+#[test]
+fn refe_and_ret_with_empty_stack_end_the_chain() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    put_qw(&mut b.ram, 0x1000, tag(TAG_REFE, 1, 0x3000, false, [0, 0]));
+    put_qw(&mut b.ram, 0x1010, tag(TAG_CNT, 1, 0, false, [0, 0]));
+    put_qw(&mut b.ram, 0x3000, data(9));
+    b.dmac.write(CH_BASE[CH_SPR_TO] + TADR, 0x1000);
+    start(&mut b, CH_SPR_TO, MOD_CHAIN << 2);
+    assert_eq!(run_dma(&mut b, &mut s), 2, "tag + one quadword");
+    assert_eq!(get_qw(&s, 0), data(9));
+    assert_eq!(b.dmac.ch[CH_SPR_TO].tadr, 0x1010);
+    assert!(!b.dmac.ch[CH_SPR_TO].running());
+
+    let mut b = dma_bus();
+    put_qw(&mut b.ram, 0x1000, tag(TAG_RET, 1, 0, false, [0, 0]));
+    put_qw(&mut b.ram, 0x1010, data(4));
+    put_qw(&mut b.ram, 0x1020, tag(TAG_CNT, 1, 0, false, [0, 0]));
+    b.dmac.write(CH_BASE[CH_SPR_TO] + TADR, 0x1000);
+    start(&mut b, CH_SPR_TO, MOD_CHAIN << 2);
+    assert_eq!(run_dma(&mut b, &mut s), 2);
+    assert!(!b.dmac.ch[CH_SPR_TO].running());
+}
+
+#[test]
+fn irq_bit_ends_the_chain_only_with_tie() {
+    for tie in [false, true] {
+        let mut b = dma_bus();
+        let mut s = spr();
+        put_qw(&mut b.ram, 0x1000, tag(TAG_CNT, 1, 0, true, [0, 0]));
+        put_qw(&mut b.ram, 0x1010, data(1));
+        put_qw(&mut b.ram, 0x1020, tag(TAG_END, 1, 0, false, [0, 0]));
+        put_qw(&mut b.ram, 0x1030, data(2));
+        b.dmac.write(CH_BASE[CH_SPR_TO] + TADR, 0x1000);
+        start(
+            &mut b,
+            CH_SPR_TO,
+            MOD_CHAIN << 2 | if tie { CHCR_TIE } else { 0 },
+        );
+        run_dma(&mut b, &mut s);
+        let ch = &b.dmac.ch[CH_SPR_TO];
+        assert!(!ch.running());
+        if tie {
+            assert_eq!(ch.sadr, 16, "stopped after the IRQ tag's data");
+            assert_eq!(ch.tadr, 0x1020, "cnt: TADR follows the data");
+            assert_eq!(ch.chcr >> 31, 1);
+        } else {
+            assert_eq!(ch.sadr, 32);
+        }
+    }
+}
+
+#[test]
+fn restart_after_an_irq_stop_continues_the_chain() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    put_qw(&mut b.ram, 0x1000, tag(TAG_CNT, 1, 0, true, [0, 0]));
+    put_qw(&mut b.ram, 0x1010, data(1));
+    put_qw(&mut b.ram, 0x1020, tag(TAG_END, 1, 0, false, [0, 0]));
+    put_qw(&mut b.ram, 0x1030, data(2));
+    b.dmac.write(CH_BASE[CH_SPR_TO] + TADR, 0x1000);
+    start(&mut b, CH_SPR_TO, MOD_CHAIN << 2 | CHCR_TIE);
+    run_dma(&mut b, &mut s);
+    let chcr = b.dmac.ch[CH_SPR_TO].chcr & !CHCR_TIE & 0xFFFF;
+    b.dmac.write(CH_BASE[CH_SPR_TO] + CHCR, chcr | CHCR_STR);
+    run_dma(&mut b, &mut s);
+    assert_eq!(get_qw(&s, 16), data(2));
+    assert!(!b.dmac.ch[CH_SPR_TO].running());
+}
+
+#[test]
+fn tte_sends_the_tag_half_to_the_vif() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    let mark = vcode(CMD_MARK, 0, 0x1234);
+    put_qw(&mut b.ram, 0x1000, tag(TAG_END, 1, 0, false, [0, mark]));
+    put_qw(&mut b.ram, 0x1010, [0; 4]);
+    b.dmac.write(CH_BASE[CH_VIF0] + TADR, 0x1000);
+    start(&mut b, CH_VIF0, MOD_CHAIN << 2 | CHCR_TTE | CHCR_DIR);
+    run_dma(&mut b, &mut s);
+    let f: Vec<u32> = b.vif0.fifo.iter().copied().collect();
+    assert_eq!(f, vec![0, mark, 0, 0, 0, 0]);
+    // Without TTE only the data goes.
+    let mut b = dma_bus();
+    put_qw(&mut b.ram, 0x1000, tag(TAG_END, 1, 0, false, [0, mark]));
+    b.dmac.write(CH_BASE[CH_VIF0] + TADR, 0x1000);
+    start(&mut b, CH_VIF0, MOD_CHAIN << 2);
+    run_dma(&mut b, &mut s);
+    assert_eq!(b.vif0.fifo.len(), 4);
+}
+
+#[test]
+fn destination_chain_takes_tags_from_the_stream() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    put_qw(&mut s, 0, tag(TAG_CNT, 2, 0x5000, false, [0, 0]));
+    put_qw(&mut s, 0x10, data(1));
+    put_qw(&mut s, 0x20, data(2));
+    put_qw(&mut s, 0x30, tag(TAG_END, 1, 0x6000, false, [0, 0]));
+    put_qw(&mut s, 0x40, data(3));
+    start(&mut b, CH_SPR_FROM, MOD_CHAIN << 2);
+    run_dma(&mut b, &mut s);
+    assert_eq!(get_qw(&b.ram, 0x5000), data(1));
+    assert_eq!(get_qw(&b.ram, 0x5010), data(2));
+    assert_eq!(get_qw(&b.ram, 0x6000), data(3));
+    assert!(!b.dmac.ch[CH_SPR_FROM].running());
+    assert_eq!(b.dmac.ch[CH_SPR_FROM].sadr, 0x50);
+}
+
+#[test]
+fn interleave_skips_sqwc_after_every_tqwc() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    for i in 0..8 {
+        put_qw(&mut b.ram, 0x7000 + 16 * i, data(100 * i));
+    }
+    b.dmac.write(D_SQWC, 1 | 2 << 16);
+    b.dmac.write(CH_BASE[CH_SPR_TO] + MADR, 0x7000);
+    b.dmac.write(CH_BASE[CH_SPR_TO] + QWC, 4);
+    start(&mut b, CH_SPR_TO, MOD_INTERLEAVE << 2);
+    run_dma(&mut b, &mut s);
+    let got: Vec<[u32; 4]> = (0..4).map(|i| get_qw(&s, 16 * i)).collect();
+    assert_eq!(got, vec![data(0), data(100), data(300), data(400)]);
+}
+
+#[test]
+fn stall_control_holds_the_drain_behind_the_source() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    // STS = fromSPR, STD = GIF.
+    b.dmac.write(D_CTRL, CTRL_DMAE | 2 << 4 | 2 << 6);
+    b.dmac.write(D_STADR, 0x9000);
+    put_qw(&mut b.ram, 0x8000, tag(TAG_REFS, 4, 0x9000, false, [0, 0]));
+    put_qw(&mut b.ram, 0x8010, tag(TAG_END, 0, 0, false, [0, 0]));
+    b.dmac.write(CH_BASE[CH_GIF] + TADR, 0x8000);
+    start(&mut b, CH_GIF, MOD_CHAIN << 2 | CHCR_DIR);
+    run_dma(&mut b, &mut s);
+    assert_eq!(b.gif.p3.len(), 0);
+    assert_ne!(b.dmac.stat & STAT_SIS, 0, "stall reported");
+    put_qw(&mut s, 0, data(1));
+    put_qw(&mut s, 16, data(2));
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x9000);
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + QWC, 2);
+    start(&mut b, CH_SPR_FROM, 0);
+    run_dma(&mut b, &mut s);
+    assert_eq!(b.dmac.stadr, 0x9020);
+    assert_eq!(b.gif.p3.len(), 2, "drain moved up to D_STADR");
+    assert!(b.dmac.ch[CH_GIF].running());
+}
+
+#[test]
+fn mfifo_ring_fills_from_spr_and_drains_through_gif() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    b.dmac.write(D_CTRL, CTRL_DMAE | 3 << 2);
+    b.dmac.write(D_RBOR, 0x10000);
+    b.dmac.write(D_RBSR, 0xFF0);
+    b.dmac.write(CH_BASE[CH_GIF] + TADR, 0x10000);
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x10000);
+    start(&mut b, CH_GIF, MOD_CHAIN << 2 | CHCR_DIR);
+    assert_eq!(run_dma(&mut b, &mut s), 0);
+    assert_ne!(b.dmac.stat & STAT_MEIS, 0, "empty ring");
+    put_qw(&mut s, 0, tag(TAG_CNT, 1, 0, false, [0, 0]));
+    put_qw(&mut s, 16, data(7));
+    put_qw(&mut s, 32, tag(TAG_END, 0, 0, false, [0, 0]));
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + QWC, 3);
+    start(&mut b, CH_SPR_FROM, 0);
+    run_dma(&mut b, &mut s);
+    assert_eq!(b.gif.p3.iter().copied().collect::<Vec<_>>(), vec![data(7)]);
+    assert!(!b.dmac.ch[CH_GIF].running());
+}
+
+#[test]
+fn mfifo_source_wraps_in_the_ring() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    b.dmac.write(D_CTRL, CTRL_DMAE | 2 << 2);
+    b.dmac.write(D_RBOR, 0x10000);
+    b.dmac.write(D_RBSR, 0x30);
+    put_qw(&mut s, 0, data(1));
+    put_qw(&mut s, 16, data(2));
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x10030);
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + QWC, 2);
+    start(&mut b, CH_SPR_FROM, 0);
+    run_dma(&mut b, &mut s);
+    assert_eq!(get_qw(&b.ram, 0x10030), data(1));
+    assert_eq!(get_qw(&b.ram, 0x10000), data(2));
+    assert_eq!(b.dmac.ch[CH_SPR_FROM].madr, 0x10010);
+}
+
+#[test]
+fn channels_share_the_bus_in_slices() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    b.dmac.write(CH_BASE[CH_SPR_TO] + QWC, 32);
+    start(&mut b, CH_SPR_TO, 0);
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x40000);
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + QWC, 32);
+    start(&mut b, CH_SPR_FROM, 0);
+    assert_eq!(b.dma_run(&mut s, 20), 20);
+    assert_eq!(b.dmac.ch[CH_SPR_FROM].qwc, 32 - 12);
+    assert_eq!(b.dmac.ch[CH_SPR_TO].qwc, 32 - 8);
+}
+
+#[test]
+fn gs_readback_through_vif1_to_memory() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    for i in 0..8 {
+        gs::write_pixel(&mut b.gs.mem, gs::PSMCT32, 0, 1, i % 4, i / 4, 0x1000 + i);
+    }
+    b.gs.write_reg(gs::BITBLTBUF, 1 << 16);
+    b.gs.write_reg(gs::TRXPOS, 0);
+    b.gs.write_reg(gs::TRXREG, 4 | 2 << 32);
+    b.gs.write_reg(gs::TRXDIR, 1);
+    b.dmac.write(CH_BASE[CH_VIF1] + MADR, 0x2000);
+    b.dmac.write(CH_BASE[CH_VIF1] + QWC, 2);
+    start(&mut b, CH_VIF1, 0);
+    run_dma(&mut b, &mut s);
+    assert_eq!(get_qw(&b.ram, 0x2000), [0x1000, 0x1001, 0x1002, 0x1003]);
+    assert_eq!(get_qw(&b.ram, 0x2010), [0x1004, 0x1005, 0x1006, 0x1007]);
+}
+
+// ---- timers ----------------------------------------------------------------
+
+fn timer_mode(t: &mut Timers, n: u32, v: u32) {
+    t.write(T_BASE + n * T_STRIDE + T_MODE, v);
+}
+
+#[test]
+fn timers_count_busclk_and_prescalers() {
+    let mut t = Timers::new();
+    timer_mode(&mut t, 0, CUE);
+    timer_mode(&mut t, 1, CUE | 1);
+    timer_mode(&mut t, 2, CUE | 2);
+    timer_mode(&mut t, 3, 0);
+    t.advance(2 * 512 + 1);
+    assert_eq!(t.read(T_BASE), 512);
+    assert_eq!(t.read(T_BASE + T_STRIDE), 32);
+    assert_eq!(t.read(T_BASE + 2 * T_STRIDE), 2);
+    assert_eq!(t.read(T_BASE + 3 * T_STRIDE), 0, "CUE off");
+    t.advance(1);
+    assert_eq!(t.read(T_BASE), 513, "prescaler keeps the remainder");
+}
+
+#[test]
+fn timer_compare_overflow_flags_and_zret() {
+    let mut t = Timers::new();
+    t.write(T_BASE + T_COMP, 10);
+    timer_mode(&mut t, 0, CUE | CMPE | ZRET);
+    assert_eq!(t.advance(2 * 9), 0);
+    assert_eq!(t.advance(2), 1, "compare interrupt on T0");
+    assert_eq!(t.read(T_BASE), 0, "ZRET");
+    assert_ne!(t.read(T_BASE + T_MODE) & EQUF, 0);
+    timer_mode(&mut t, 0, CUE | CMPE | ZRET | EQUF);
+    assert_eq!(t.read(T_BASE + T_MODE) & EQUF, 0, "write 1 clears");
+    t.write(T_BASE + T_STRIDE + T_COUNT, 0xFFFE);
+    timer_mode(&mut t, 1, CUE | OVFE);
+    assert_eq!(t.advance(2 * 2), 2, "overflow interrupt on T1");
+    assert_eq!(t.read(T_BASE + T_STRIDE), 0);
+    assert_ne!(t.read(T_BASE + T_STRIDE + T_MODE) & OVFF, 0);
+    // Without enables the flags still set, no interrupt.
+    t.write(T_BASE + 2 * T_STRIDE + T_COMP, 1);
+    timer_mode(&mut t, 2, CUE);
+    assert_eq!(t.advance(2), 0);
+    assert_ne!(t.read(T_BASE + 2 * T_STRIDE + T_MODE) & EQUF, 0);
+}
+
+#[test]
+fn timer_hblank_clock_and_gates() {
+    let mut t = Timers::new();
+    timer_mode(&mut t, 0, CUE | 3);
+    // T1 counts BUSCLK only while H-BLANK is low.
+    timer_mode(&mut t, 1, CUE | GATE);
+    // T2 resets on the rising edge of V-BLANK.
+    timer_mode(&mut t, 2, CUE | GATE | GATS | 1 << 4);
+    t.hblank_start();
+    t.advance(20);
+    t.hblank_end();
+    t.advance(20);
+    t.hblank_start();
+    assert_eq!(t.read(T_BASE), 2, "two H-BLANKs");
+    assert_eq!(t.read(T_BASE + T_STRIDE), 10, "gated during H-BLANK");
+    assert_eq!(t.read(T_BASE + 2 * T_STRIDE), 20);
+    t.set_vblank(true);
+    assert_eq!(t.read(T_BASE + 2 * T_STRIDE), 0, "reset on the rising edge");
+    t.advance(4);
+    t.set_vblank(false);
+    assert_eq!(
+        t.read(T_BASE + 2 * T_STRIDE),
+        2,
+        "falling edge keeps counting"
+    );
+}
+
+#[test]
+fn hold_latches_t0_t1_on_sbus() {
+    let mut t = Timers::new();
+    timer_mode(&mut t, 0, CUE);
+    timer_mode(&mut t, 1, CUE | 1);
+    t.advance(2 * 160);
+    t.latch_hold();
+    t.advance(100);
+    assert_eq!(t.read(T_BASE + T_HOLD), 160);
+    assert_eq!(t.read(T_BASE + T_STRIDE + T_HOLD), 10);
+    assert_eq!(t.read(T_BASE + 2 * T_STRIDE + T_HOLD), 0, "T2 has no HOLD");
+}
+
+// ---- VIF -------------------------------------------------------------------
+
+/// (UNPACK cmd, NUM, USN, input words, expected vectors).
+type UnpackCase = (u32, u32, bool, Vec<u32>, Vec<[u32; 4]>);
+
+fn unpack_cases() -> Vec<UnpackCase> {
+    let m = |v: i32| v as u32;
+    vec![
+        (
+            0x60,
+            2,
+            false,
+            vec![0x1122_3344, 0x5566_7788],
+            vec![[0x1122_3344; 4], [0x5566_7788; 4]],
+        ),
+        (
+            0x61,
+            2,
+            false,
+            vec![0x8001_7FFF],
+            vec![[0x7FFF; 4], [m(-0x7FFF); 4]],
+        ),
+        (
+            0x61,
+            2,
+            true,
+            vec![0x8001_7FFF],
+            vec![[0x7FFF; 4], [0x8001; 4]],
+        ),
+        (
+            0x62,
+            4,
+            false,
+            vec![0x807F_01FF],
+            vec![[m(-1); 4], [1; 4], [0x7F; 4], [m(-128); 4]],
+        ),
+        (
+            0x62,
+            4,
+            true,
+            vec![0x807F_01FF],
+            vec![[0xFF; 4], [1; 4], [0x7F; 4], [0x80; 4]],
+        ),
+        (
+            0x64,
+            2,
+            false,
+            vec![1, 2, 3, 4],
+            vec![[1, 2, 0, 0], [3, 4, 0, 0]],
+        ),
+        (0x65, 1, false, vec![0xFFFE_0002], vec![[2, m(-2), 0, 0]]),
+        (0x65, 1, true, vec![0xFFFE_0002], vec![[2, 0xFFFE, 0, 0]]),
+        (
+            0x66,
+            1,
+            false,
+            vec![0x0000_807F],
+            vec![[0x7F, m(-128), 0, 0]],
+        ),
+        (0x68, 1, false, vec![1, 2, 3], vec![[1, 2, 3, 0]]),
+        (
+            0x69,
+            2,
+            false,
+            vec![0x0002_0001, 0x0004_0003, 0x0006_0005],
+            vec![[1, 2, 3, 0], [4, 5, 6, 0]],
+        ),
+        (
+            0x6A,
+            2,
+            false,
+            vec![0x0403_0201, 0x0000_0605],
+            vec![[1, 2, 3, 0], [4, 5, 6, 0]],
+        ),
+        (0x6C, 1, false, vec![1, 2, 3, 4], vec![[1, 2, 3, 4]]),
+        (
+            0x6D,
+            1,
+            false,
+            vec![0x0002_0001, 0x8000_0003],
+            vec![[1, 2, 3, m(-0x8000)]],
+        ),
+        (
+            0x6D,
+            1,
+            true,
+            vec![0x0002_0001, 0x8000_0003],
+            vec![[1, 2, 3, 0x8000]],
+        ),
+        (0x6E, 1, false, vec![0xFF03_0201], vec![[1, 2, 3, m(-1)]]),
+        (
+            0x6F,
+            2,
+            false,
+            vec![0x0000_FE01],
+            vec![[8, 0x80, 0xF8, 0x80], [0, 0, 0, 0]],
+        ),
+    ]
+}
+
+#[test]
+fn unpack_formats_follow_the_manuals_tables() {
+    for (cmd, num, usn, input, want) in unpack_cases() {
+        let mut r = VifRig::new(0);
+        r.vu.data.fill(0xEE);
+        let mut words = vec![vcode(CMD_STCYCL, 0, 0x0404)];
+        words.push(vcode(cmd, num, 3 | (usn as u32) << 14));
+        words.extend(&input);
+        words.push(vcode(CMD_MARK, 0, 1));
+        r.feed(&words);
+        assert!(r.vif.idle(), "cmd {cmd:02X} consumed exactly its data");
+        assert_eq!(r.vif.mark, 1, "cmd {cmd:02X}");
+        for (k, w) in want.iter().enumerate() {
+            assert_eq!(r.qw(3 + k as u32), *w, "cmd {cmd:02X} usn {usn} vector {k}");
+        }
+        assert_eq!(r.qw(3 + want.len() as u32), [0xEEEE_EEEE; 4]);
+    }
+}
+
+#[test]
+fn unpack_data_sizes_round_to_words() {
+    assert_eq!(vector_bits(0, 0), 32);
+    assert_eq!(vector_bits(3, 2), 32);
+    assert_eq!(vector_bits(2, 1), 48);
+    assert_eq!(vector_bits(3, 3), 16);
+    assert_eq!(data_vectors(10, 4, 2), 10);
+    assert_eq!(data_vectors(10, 1, 3), 4);
+    assert_eq!(data_vectors(5, 2, 4), 3);
+    assert_eq!(cycle_regs(0), (1, 1));
+}
+
+#[test]
+fn invalid_vifcodes_stall_with_er1() {
+    for cmd in [0x63, 0x67, 0x6B, 0x09] {
+        let mut r = VifRig::new(0);
+        r.feed(&[vcode(cmd, 1, 0), vcode(CMD_MARK, 0, 5)]);
+        assert_ne!(r.vif.read(R_STAT) & STAT_ER1, 0, "cmd {cmd:02X}");
+        assert!(r.vif.irq);
+        assert_eq!(r.vif.mark, 0, "stalled");
+        r.vif.write(R_FBRST, FBRST_STC);
+        r.run();
+        assert_eq!(r.vif.mark, 5);
+    }
+    let mut r = VifRig::new(0);
+    r.vif.write(R_ERR, ERR_ME1);
+    r.feed(&[vcode(0x09, 0, 0), vcode(CMD_MARK, 0, 6)]);
+    assert_eq!(r.vif.mark, 6, "masked error does not stall");
+}
+
+#[test]
+fn unpack_skipping_and_filling_writes() {
+    let mut r = VifRig::new(0);
+    r.feed(&[vcode(CMD_STCYCL, 0, 4 | 2 << 8), vcode(0x6C, 4, 0)]);
+    r.feed(&(0..16).collect::<Vec<u32>>());
+    assert_eq!(r.qw(0), [0, 1, 2, 3]);
+    assert_eq!(r.qw(1), [4, 5, 6, 7]);
+    assert_eq!(r.qw(2), [0; 4], "skipped");
+    assert_eq!(r.qw(4), [8, 9, 10, 11]);
+    assert_eq!(r.qw(5), [12, 13, 14, 15]);
+
+    let mut r = VifRig::new(0);
+    r.feed(&[
+        vcode(CMD_STROW, 0, 0),
+        7,
+        8,
+        9,
+        10,
+        vcode(CMD_STCYCL, 0, 1 | 3 << 8),
+        vcode(0x6C, 3, 0),
+        1,
+        2,
+        3,
+        4,
+        vcode(CMD_MARK, 0, 2),
+    ]);
+    assert_eq!(r.vif.mark, 2, "one input vector for three written");
+    assert_eq!(r.qw(0), [1, 2, 3, 4]);
+    assert_eq!(r.qw(1), [7, 8, 9, 10], "filled from R (assumption)");
+    assert_eq!(r.qw(2), [7, 8, 9, 10]);
+}
+
+#[test]
+fn unpack_mask_rows_and_columns() {
+    let mut r = VifRig::new(0);
+    r.vu.data.fill(0xAA);
+    // Row 0: x data, y R, z C, w protected; row 1: all C.
+    let mask = 0b11_10_01_00 | 0b10_10_10_10 << 8;
+    r.feed(&[
+        vcode(CMD_STMASK, 0, 0),
+        mask,
+        vcode(CMD_STROW, 0, 0),
+        10,
+        20,
+        30,
+        40,
+        vcode(CMD_STCOL, 0, 0),
+        100,
+        200,
+        300,
+        400,
+        vcode(CMD_STCYCL, 0, 0x0404),
+        vcode(0x7C, 2, 0),
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+    ]);
+    assert_eq!(r.qw(0), [1, 20, 100, 0xAAAA_AAAA]);
+    assert_eq!(r.qw(1), [200; 4], "row 1 = C1");
+    assert_eq!(r.vif.mask, mask);
+    assert!(r.vif.idle());
+}
+
+#[test]
+fn unpack_offset_and_difference_modes() {
+    let mut r = VifRig::new(0);
+    r.feed(&[
+        vcode(CMD_STROW, 0, 0),
+        10,
+        20,
+        30,
+        40,
+        vcode(CMD_STMOD, 0, 1),
+        vcode(0x6C, 2, 0),
+        1,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+    ]);
+    assert_eq!(r.qw(0), [11, 21, 31, 41]);
+    assert_eq!(r.qw(1), [12, 22, 32, 42]);
+    assert_eq!(r.vif.r, [10, 20, 30, 40], "offset mode keeps R");
+    r.feed(&[
+        vcode(CMD_STMOD, 0, 2),
+        vcode(0x6C, 2, 4),
+        1,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+    ]);
+    assert_eq!(r.qw(4), [11, 21, 31, 41]);
+    assert_eq!(r.qw(5), [13, 23, 33, 43]);
+    assert_eq!(r.vif.r, [13, 23, 33, 43], "difference mode accumulates");
+}
+
+#[test]
+fn vif1_double_buffer_and_flg() {
+    let mut r = VifRig::new(1);
+    r.vu = vu1_with_end_program();
+    r.feed(&[
+        vcode(CMD_BASE, 0, 0x10),
+        vcode(CMD_OFFSET, 0, 0x20),
+        vcode(CMD_ITOP, 0, 0x55),
+        vcode(0x6C, 1, 0x8001),
+        1,
+        2,
+        3,
+        4,
+    ]);
+    assert_eq!(r.vif.tops, 0x10);
+    assert_eq!(r.qw(0x11), [1, 2, 3, 4]);
+    r.feed(&[vcode(CMD_MSCAL, 0, 0)]);
+    assert!(r.vu.running());
+    assert_eq!((r.vif.top, r.vu.top, r.vu.itop), (0x10, 0x10, 0x55));
+    assert_ne!(r.vif.read(R_STAT) & STAT_DBF, 0);
+    assert_eq!(r.vif.read(R_TOPS), 0x30);
+    r.feed(&[vcode(0x6C, 1, 0x8001), 5, 6, 7, 8]);
+    assert_eq!(r.qw(0x31), [5, 6, 7, 8]);
+    // MSCAL waits for the running program.
+    r.feed(&[vcode(CMD_MSCAL, 0, 0), vcode(CMD_MARK, 0, 9)]);
+    assert_ne!(r.vif.read(R_STAT) & STAT_VEW, 0);
+    assert_eq!(r.vif.mark, 0);
+    r.vu.run(100, &mut aruanps2_vu::NullHost);
+    assert!(!r.vu.running());
+    r.run();
+    assert_eq!(r.vif.mark, 9);
+    assert_eq!(r.vu.top, 0x30);
+    assert_eq!(r.vif.read(R_TOPS), 0x10, "DBF back to 0");
+    // VIF0 has no TOPS: FLG is ignored there.
+    let mut v0 = VifRig::new(0);
+    v0.feed(&[vcode(CMD_BASE, 0, 0x10), vcode(0x6C, 1, 0x8001), 1, 2, 3, 4]);
+    assert_eq!(v0.qw(1), [1, 2, 3, 4]);
+}
+
+#[test]
+fn mpg_loads_micro_memory_and_waits_for_the_vu() {
+    let mut r = VifRig::new(1);
+    r.vu.start(0);
+    r.feed(&[vcode(CMD_MPG, 2, 4), 0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(r.vif.fifo.len(), 4, "MPG waits while the VU runs");
+    r.vu.force_break();
+    r.run();
+    assert!(r.vif.idle());
+    let w = |o: usize| u32::from_le_bytes(r.vu.micro[o..o + 4].try_into().unwrap());
+    assert_eq!([w(32), w(36), w(40), w(44)], [0x11, 0x22, 0x33, 0x44]);
+    let mut vif = Vif::new(0);
+    let mut vu = Vu::new(0);
+    vif.fifo.extend([vcode(CMD_MPG, 1, 0), 1, 2]);
+    let mut env = VifEnv {
+        vu: &mut vu,
+        path2: None,
+        path2_cap: 0,
+        p12_busy: false,
+        gif_busy: false,
+        p3_image: false,
+        micro_written: None,
+    };
+    vif.run(&mut env);
+    assert_eq!(env.micro_written, Some((0, 8)), "cache invalidation range");
+}
+
+#[test]
+fn mscnt_continues_and_flushe_waits() {
+    let mut r = VifRig::new(0);
+    r.vu.tpc = 7;
+    r.feed(&[vcode(CMD_MSCNT, 0, 0)]);
+    assert!(r.vu.running());
+    assert_eq!(r.vu.tpc, 7);
+    r.feed(&[vcode(CMD_FLUSHE, 0, 0), vcode(CMD_MARK, 0, 3)]);
+    assert_eq!(r.vif.mark, 0);
+    r.vu.force_break();
+    r.run();
+    assert_eq!(r.vif.mark, 3);
+}
+
+#[test]
+fn flush_and_flusha_wait_for_the_gif() {
+    let mut r = VifRig::new(1);
+    r.p12_busy = true;
+    r.feed(&[vcode(CMD_FLUSH, 0, 0), vcode(CMD_MARK, 0, 1)]);
+    assert_eq!(r.vif.mark, 0);
+    assert_ne!(r.vif.read(R_STAT) & STAT_VGW, 0);
+    r.p12_busy = false;
+    r.run();
+    assert_eq!(r.vif.mark, 1);
+    r.gif_busy = true;
+    r.feed(&[vcode(CMD_FLUSHA, 0, 0), vcode(CMD_MARK, 0, 2)]);
+    assert_eq!(r.vif.mark, 1);
+    r.gif_busy = false;
+    r.run();
+    assert_eq!(r.vif.mark, 2);
+    r.p12_busy = true;
+    r.vu = vu1_with_end_program();
+    r.feed(&[vcode(CMD_MSCALF, 0, 0)]);
+    assert!(!r.vu.running(), "MSCALF waits for PATH1 / PATH2");
+    r.p12_busy = false;
+    r.run();
+    assert!(r.vu.running());
+}
+
+#[test]
+fn direct_feeds_path2_and_directhl_waits_for_path3_image() {
+    let mut r = VifRig::new(1);
+    let mut words = vec![vcode(CMD_DIRECT, 0, 2)];
+    words.extend([1, 2, 3, 4, 5, 6, 7, 8]);
+    r.feed(&words);
+    assert_eq!(
+        r.p2.iter().copied().collect::<Vec<_>>(),
+        vec![[1, 2, 3, 4], [5, 6, 7, 8]]
+    );
+    r.p3_image = true;
+    r.feed(&[vcode(CMD_DIRECTHL, 0, 1), 9, 9, 9, 9]);
+    assert_eq!(r.p2.len(), 2, "DIRECTHL held behind PATH3 IMAGE data");
+    r.p3_image = false;
+    r.run();
+    assert_eq!(r.p2.len(), 3);
+    // A full PATH2 queue holds DIRECT back.
+    let mut r = VifRig::new(1);
+    let n = PATH2_QUEUE_QW as u32 + 2;
+    let mut words = vec![vcode(CMD_DIRECT, 0, n)];
+    words.extend(std::iter::repeat_n(0, 4 * n as usize));
+    r.feed(&words);
+    assert_eq!(r.p2.len(), PATH2_QUEUE_QW);
+    r.p2.clear();
+    r.run();
+    assert_eq!(r.p2.len(), 2);
+    assert!(r.vif.idle());
+    // VIF0 has no PATH2.
+    let mut r = VifRig::new(0);
+    r.feed(&[vcode(CMD_DIRECT, 0, 1)]);
+    assert_ne!(r.vif.read(R_STAT) & STAT_ER1, 0);
+}
+
+#[test]
+fn ibit_interrupts_and_stalls_until_stc() {
+    let mut r = VifRig::new(0);
+    r.feed(&[1 << 31 | vcode(CMD_NOP, 0, 0), vcode(CMD_MARK, 0, 4)]);
+    assert!(r.vif.irq);
+    let st = r.vif.read(R_STAT);
+    assert_ne!(st & STAT_INT, 0);
+    assert_ne!(st & STAT_VIS, 0);
+    assert_eq!(r.vif.mark, 0);
+    r.vif.write(R_FBRST, FBRST_STC);
+    r.run();
+    assert_eq!(r.vif.mark, 4);
+    // MII masks the interrupt and the stall.
+    let mut r = VifRig::new(0);
+    r.vif.write(R_ERR, ERR_MII);
+    r.feed(&[1 << 31 | vcode(CMD_NOP, 0, 0), vcode(CMD_MARK, 0, 4)]);
+    assert!(!r.vif.irq);
+    assert_eq!(r.vif.mark, 4);
+}
+
+#[test]
+fn mark_stop_forcebreak_and_reset() {
+    let mut r = VifRig::new(1);
+    r.feed(&[vcode(CMD_MARK, 0, 0xABCD)]);
+    assert_ne!(r.vif.read(R_STAT) & STAT_MRK, 0);
+    r.vif.write(R_MARK, 0x55);
+    assert_eq!(r.vif.read(R_STAT) & STAT_MRK, 0);
+    assert_eq!(r.vif.read(R_MARK), 0x55);
+    r.vif.write(R_FBRST, FBRST_STP);
+    r.feed(&[vcode(CMD_MARK, 0, 1)]);
+    assert_ne!(r.vif.read(R_STAT) & STAT_VSS, 0);
+    assert_eq!(r.vif.mark, 0x55);
+    r.vif.write(R_FBRST, FBRST_STC);
+    r.run();
+    assert_eq!(r.vif.mark, 1);
+    r.vif.write(R_FBRST, FBRST_FBK);
+    r.feed(&[vcode(CMD_MARK, 0, 2)]);
+    assert_ne!(r.vif.read(R_STAT) & STAT_VFS, 0);
+    assert_eq!(r.vif.read(R_STAT) >> 24 & 0x1F, 1, "FQC");
+    r.vif.write(R_FBRST, FBRST_RST);
+    assert_eq!(r.vif.read(R_STAT), 0);
+    assert!(r.vif.idle());
+    r.feed(&[vcode(CMD_MSKPATH3, 0, 0x8000)]);
+    assert!(r.vif.mskpath3);
+}
+
+#[test]
+fn vif_state_survives_a_savestate_mid_unpack() {
+    let mut r = VifRig::new(1);
+    r.feed(&[vcode(CMD_STCYCL, 0, 0x0404), vcode(0x6D, 3, 0), 0x0002_0001]);
+    let mut w = aruan_snap::Writer::new();
+    r.vif.save(&mut w);
+    let mut v2 = Vif::new(1);
+    v2.load(&mut aruan_snap::Reader::new(&w.buf)).unwrap();
+    assert_eq!(v2, r.vif);
+    let mut bad = Vif::new(0);
+    assert!(bad.load(&mut aruan_snap::Reader::new(&w.buf)).is_err());
+}
+
+// ---- GIF arbitration -------------------------------------------------------
+
+#[test]
+fn gif_priority_path1_then_path2_then_path3() {
+    let mut g = GifUnit::new();
+    let mut gs = Gs::new();
+    g.p3.extend(ad_packet(FOGCOL, 3));
+    g.p2.extend(ad_packet(FOGCOL, 2));
+    g.p1.extend(ad_packet(FOGCOL, 1));
+    assert!(g.service(&mut gs));
+    assert_eq!(fogcol_writes(&gs), vec![1, 2, 3]);
+    assert_eq!(g.owner, 0);
+    assert!(!g.busy());
+}
+
+#[test]
+fn gif_path_owns_the_bus_until_eop() {
+    let mut g = GifUnit::new();
+    let mut gs = Gs::new();
+    g.p3.extend([
+        gif_tag(1, false, 0, 1, 0xE),
+        ad(FOGCOL, 3),
+        gif_tag(1, true, 0, 1, 0xE),
+    ]);
+    g.service(&mut gs);
+    assert_eq!(g.owner, 3);
+    g.p1.extend(ad_packet(FOGCOL, 1));
+    g.service(&mut gs);
+    assert_eq!(fogcol_writes(&gs), vec![3], "PATH1 waits for PATH3's EOP");
+    assert_eq!(g.read(GIF_STAT) >> 10 & 3, 3, "APATH");
+    assert_ne!(g.read(GIF_STAT) & 1 << 8, 0, "P1Q");
+    g.p3.push_back(ad(FOGCOL, 4));
+    g.service(&mut gs);
+    assert_eq!(fogcol_writes(&gs), vec![3, 4, 1]);
+}
+
+#[test]
+fn gif_intermittent_mode_lets_paths_in_every_8_image_qwords() {
+    for imt in [false, true] {
+        let mut g = GifUnit::new();
+        let mut gs = Gs::new();
+        g.write(GIF_MODE, if imt { MODE_IMT } else { 0 });
+        g.p3.push_back(gif_tag(20, true, 2, 1, 0));
+        g.p3.extend(std::iter::repeat_n([0u32; 4], 4));
+        g.service(&mut gs);
+        assert_eq!(g.owner, 3);
+        g.p2.extend(ad_packet(FOGCOL, 2));
+        g.p3.extend(std::iter::repeat_n([0u32; 4], 4));
+        g.service(&mut gs);
+        if imt {
+            assert_eq!(fogcol_writes(&gs), vec![2]);
+            assert_ne!(g.read(GIF_STAT) & 1 << 5, 0, "IP3");
+            assert_eq!(g.read(GIF_P3CNT), 12);
+        } else {
+            assert!(fogcol_writes(&gs).is_empty());
+            assert_eq!(g.owner, 3);
+        }
+        assert!(g.p3_image());
+    }
+}
+
+#[test]
+fn gif_path3_mask_blocks_new_packets_only() {
+    let mut g = GifUnit::new();
+    let mut gs = Gs::new();
+    g.write(GIF_MODE, MODE_M3R);
+    g.p3.extend(ad_packet(FOGCOL, 3));
+    g.p1.extend(ad_packet(FOGCOL, 1));
+    g.service(&mut gs);
+    assert_eq!(fogcol_writes(&gs), vec![1]);
+    assert_eq!(g.p3.len(), 2);
+    g.write(GIF_MODE, 0);
+    g.vif_mask = true;
+    g.service(&mut gs);
+    assert_eq!(g.read(GIF_STAT) & 2, 2, "M3P");
+    assert_eq!(fogcol_writes(&gs), vec![1]);
+    g.vif_mask = false;
+    g.p3.clear();
+    g.p3.extend([
+        gif_tag(1, false, 0, 1, 0xE),
+        ad(FOGCOL, 5),
+        gif_tag(1, true, 0, 1, 0xE),
+    ]);
+    g.service(&mut gs);
+    g.vif_mask = true;
+    g.p3.push_back(ad(FOGCOL, 6));
+    g.service(&mut gs);
+    assert_eq!(
+        fogcol_writes(&gs),
+        vec![1, 5, 6],
+        "a started packet finishes"
+    );
+}
+
+#[test]
+fn gif_pause_reset_and_signal_stall() {
+    let mut g = GifUnit::new();
+    let mut gs = Gs::new();
+    g.write(GIF_CTRL, CTRL_PSE);
+    g.p3.extend(ad_packet(FOGCOL, 3));
+    assert!(!g.service(&mut gs));
+    assert_eq!(g.read(GIF_STAT) & 1 << 3, 1 << 3);
+    g.write(GIF_CTRL, CTRL_RST);
+    assert!(g.p3.is_empty());
+    g.p3.extend([
+        gif_tag(3, true, 0, 1, 0xE),
+        ad(SIGNAL, 1),
+        ad(SIGNAL, 2),
+        ad(FOGCOL, 7),
+    ]);
+    g.service(&mut gs);
+    assert!(gs.stalled());
+    assert!(fogcol_writes(&gs).is_empty(), "held SIGNAL stops the GIF");
+    gs.priv_write(gs::P_CSR, gs::CSR_SIGNAL);
+    g.service(&mut gs);
+    assert_eq!(fogcol_writes(&gs), vec![7]);
+}
+
+#[test]
+fn gif_tag_registers_and_counters() {
+    let mut g = GifUnit::new();
+    let mut gs = Gs::new();
+    let t = gif_tag(3, true, 0, 2, 0xEE);
+    g.p3.extend([t, ad(FOGCOL, 1)]);
+    g.service(&mut gs);
+    assert_eq!(
+        [
+            g.read(GIF_TAG0),
+            g.read(GIF_TAG1),
+            g.read(GIF_TAG2),
+            g.read(GIF_TAG3)
+        ],
+        t
+    );
+    assert_eq!(g.read(GIF_CNT) & 0x7FFF, 3, "5 registers left = 3 loops");
+    assert_eq!(g.read(GIF_CNT) >> 16 & 0xF, 1);
+    assert_eq!(g.read(GIF_STAT) >> 10 & 3, 3);
+}
+
+#[test]
+fn xgkick_copies_the_packet_to_eop_with_wrap() {
+    let mut g = GifUnit::new();
+    let mut vu = Vu::new(1);
+    let nq = (vu.data.len() / 16) as u32;
+    let put = |vu: &mut Vu, q: u32, v: [u32; 4]| put_qw(&mut vu.data, (q % nq) * 16, v);
+    put(&mut vu, nq - 1, gif_tag(1, false, 0, 1, 0xE));
+    put(&mut vu, 0, ad(FOGCOL, 9));
+    put(&mut vu, 1, gif_tag(1, true, 1, 2, 0xFA));
+    put(&mut vu, 2, [5, 6, 7, 8]);
+    put(&mut vu, 3, [0xDEAD; 4]);
+    g.xgkick(&vu.data, (nq - 1) as u16);
+    assert_eq!(g.p1.len(), 4, "tag, A+D, tag, one REGLIST quadword");
+    let mut gs = Gs::new();
+    g.service(&mut gs);
+    assert_eq!(fogcol_writes(&gs), vec![9]);
+    assert_eq!(
+        gs.regs[gs::FOG as usize],
+        5 | 6 << 32,
+        "REGLIST: FOG then NOP"
+    );
+}
+
+// ---- SIF -------------------------------------------------------------------
+
+#[test]
+fn sif_registers_set_and_clear_from_each_side() {
+    let mut s = Sif::new();
+    s.ee_write(SIF_MSCOM, 0x1234);
+    s.ee_write(SIF_SMCOM, 0x9999);
+    assert_eq!(s.iop_read(SIF_MSCOM), 0x1234);
+    assert_eq!(s.ee_read(SIF_SMCOM), 0);
+    s.iop_write(SIF_SMCOM, 0x5678);
+    assert_eq!(s.ee_read(SIF_SMCOM), 0x5678);
+    s.ee_write(SIF_MSFLG, 0b0101);
+    s.ee_write(SIF_MSFLG, 0b0010);
+    assert_eq!(s.iop_read(SIF_MSFLG), 0b0111);
+    s.iop_write(SIF_MSFLG, 0b0001);
+    assert_eq!(s.ee_read(SIF_MSFLG), 0b0110);
+    s.iop_write(SIF_SMFLG, 0b1100);
+    s.ee_write(SIF_SMFLG, 0b0100);
+    assert_eq!(s.ee_read(SIF_SMFLG), 0b1000);
+    s.ee_write(SIF_BD6, 7);
+    assert_eq!(s.iop_read(SIF_BD6), 7);
+    let mut b = Bus::new();
+    b.write32(0x1000_F220, 3);
+    assert_eq!(b.read32(0x1000_F220), 3);
+    assert_eq!(b.sif.msflg, 3);
+}
+
+fn iop_ctx<'a>(sif: &'a mut Sif, pads: &'a mut [Pad; 2]) -> IopCtx<'a> {
+    IopCtx {
+        sif,
+        rom: &[],
+        rom1: &[],
+        rom2: &[],
+        cdvd: None,
+        disc: None,
+        pads,
+    }
+}
+
+#[test]
+fn sif1_carries_ee_data_into_iop_memory() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    // The IOP tag rides in words 0-1 of the block's first quadword, sent
+    // as data (TTE off), as the boot ROM's kernel sends it.
+    put_qw(&mut b.ram, 0x1000, tag(TAG_END, 3, 0, false, [0, 0]));
+    put_qw(&mut b.ram, 0x1010, [0x8000 | SIF_TAG_END, 8, 0, 0]);
+    put_qw(&mut b.ram, 0x1020, data(1));
+    put_qw(&mut b.ram, 0x1030, data(5));
+    b.dmac.write(CH_BASE[CH_SIF1] + TADR, 0x1000);
+    start(&mut b, CH_SIF1, MOD_CHAIN << 2 | CHCR_DIR);
+    run_dma(&mut b, &mut s);
+    assert_eq!(b.sif.fifo1.len(), 12);
+    assert!(!b.dmac.ch[CH_SIF1].running());
+    let mut iop = RealIop::new();
+    let mut pads = [Pad::new(), Pad::new()];
+    let mut ctx = iop_ctx(&mut b.sif, &mut pads);
+    {
+        let mut v = IopView {
+            hw: &mut iop.hw,
+            ctx: &mut ctx,
+        };
+        v.write32(IOP_DICR2, 1 << (16 + 3));
+        v.write32(IOP_DICR, 1 << 23);
+        v.write32(0x1F80_1530 + 8, IOP_CHCR_START);
+    }
+    iop.hw.dma_run(&mut ctx);
+    assert_eq!(get_qw(&iop.hw.ram, 0x8000), data(1));
+    assert_eq!(get_qw(&iop.hw.ram, 0x8010), data(5));
+    assert_eq!(iop.hw.dma.ch[IOP_CH_SIF1].chcr & IOP_CHCR_START, 0);
+    assert_ne!(iop.hw.dma.dicr2 & 1 << (24 + 3), 0);
+    assert_ne!(iop.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+}
+
+#[test]
+fn sif0_carries_iop_data_into_ee_memory() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    let mut iop = RealIop::new();
+    let ee_tag = tag(TAG_END, 1, 0x5000, false, [0, 0]);
+    put_qw(
+        &mut iop.hw.ram,
+        0x100,
+        [0x9000 | SIF_TAG_END, 4, ee_tag[0], ee_tag[1]],
+    );
+    put_qw(&mut iop.hw.ram, 0x9000, data(42));
+    let mut pads = [Pad::new(), Pad::new()];
+    {
+        let mut ctx = iop_ctx(&mut b.sif, &mut pads);
+        let mut v = IopView {
+            hw: &mut iop.hw,
+            ctx: &mut ctx,
+        };
+        v.write32(0x1F80_1520 + 0xC, 0x100);
+        v.write32(0x1F80_1520 + 8, IOP_CHCR_START | IOP_CHCR_TAG_FIRST | 1);
+        iop.hw.dma_run(&mut ctx);
+    }
+    assert_eq!(b.sif.fifo0.len(), 8);
+    start(&mut b, CH_SIF0, MOD_CHAIN << 2);
+    run_dma(&mut b, &mut s);
+    assert_eq!(get_qw(&b.ram, 0x5000), data(42));
+    assert!(!b.dmac.ch[CH_SIF0].running());
+    assert_ne!(b.dmac.stat & 1 << CH_SIF0, 0);
+}
+
+#[test]
+fn iop_intc_timers_and_ram_mirrors() {
+    let mut iop = RealIop::new();
+    let mut sif = Sif::new();
+    let mut pads = [Pad::new(), Pad::new()];
+    let mut ctx = iop_ctx(&mut sif, &mut pads);
+    let mut v = IopView {
+        hw: &mut iop.hw,
+        ctx: &mut ctx,
+    };
+    v.write32(0x10, 0xAABB_CCDD);
+    assert_eq!(v.read32(0x20_0010), 0xAABB_CCDD, "2 MiB mirror");
+    v.write32(IOP_I_MASK, 1 << IOP_INT_RTC0);
+    v.write32(IOP_I_CTRL, 1);
+    v.write32(0x1F80_1108, 100);
+    v.write32(0x1F80_1104, TM_IRQ_TARGET | TM_ZRET);
+    assert!(!v.irq_pending());
+    iop.hw.timers_advance(100);
+    let mut v = IopView {
+        hw: &mut iop.hw,
+        ctx: &mut ctx,
+    };
+    assert!(v.irq_pending());
+    assert_eq!(v.read32(0x1F80_1100), 0, "reset on target");
+    assert_ne!(v.read32(0x1F80_1104) & TM_TARGET, 0);
+    assert_eq!(v.read32(0x1F80_1104) & TM_TARGET, 0, "read clears");
+    v.write32(IOP_I_STAT, !(1 << IOP_INT_RTC0));
+    assert!(!v.irq_pending(), "write 0 acknowledges");
+    v.write32(IOP_I_CTRL, 1);
+    assert_eq!(v.read32(IOP_I_CTRL), 1);
+    assert_eq!(v.read32(IOP_I_CTRL), 0, "I_CTRL read clears");
+    v.write8(0x1F80_0001, 0x5A);
+    assert_eq!(v.read32(0x1F80_0000), 0x5A00, "scratchpad byte store");
+    let mut side: Box<dyn IopSide> = Box::new(RealIop::new());
+    side.vblank(true);
+    let mut w = aruan_snap::Writer::new();
+    side.save(&mut w);
+    let mut c = side.clone_box();
+    c.load(&mut aruan_snap::Reader::new(&w.buf)).unwrap();
+    assert!(c.report().contains("IOP INTC stat 00000001"));
+}
+
+// ---- COP2 wiring -----------------------------------------------------------
+
+#[test]
+fn cop2_system_registers_and_transfers() {
+    let mut b = Bus::new();
+    b.vu1 = vu1_with_end_program();
+    b.qmtc2(5, 0x4444_3333_2222_1111);
+    assert_eq!(b.qmfc2(5), 0x4444_3333_2222_1111);
+    b.qmtc2(0, 1);
+    assert_eq!(b.qmfc2(0) >> 96, 0x3F80_0000, "VF00 is constant");
+    b.ctc2(3, 77);
+    assert_eq!(b.cfc2(3), 77);
+    b.ctc2(COP2_FBRST, FB_DE << 8 | FB_TE);
+    assert!(b.vu1.de && b.vu0.te);
+    assert_eq!(b.cfc2(COP2_FBRST), FB_DE << 8 | FB_TE);
+    b.ctc2(COP2_CMSAR1, 0);
+    assert!(b.vu1.running());
+    assert_eq!(b.cfc2(COP2_VPU_STAT) & 1 << 8, 1 << 8, "VBS1");
+    assert!(b.kick);
+    b.ctc2(COP2_FBRST, FB_FB << 8);
+    assert!(!b.vu1.running());
+    assert_eq!(b.cfc2(COP2_VPU_STAT) >> 8 & 0xF, 8, "VFS1");
+    b.vu0.start(0);
+    assert!(b.cop2_busy());
+    assert!(b.bc2());
+    b.ctc2(COP2_FBRST, FB_RS);
+    assert!(!b.vu0.running());
+}
+
+#[test]
+fn vu1_xgkick_draws_through_path1() {
+    let mut p = Ps2::new();
+    let xgkick_vi1 = 0x40 << 25 | 1 << 11 | (0x6C >> 2) << 6 | 0x3C;
+    let prog = [(NOPU, xgkick_vi1), (NOPU | E_BIT, NOPL), (NOPU, NOPL)];
+    for (i, (u, l)) in prog.iter().enumerate() {
+        p.bus.vu1.micro[i * 8..i * 8 + 4].copy_from_slice(&l.to_le_bytes());
+        p.bus.vu1.micro[i * 8 + 4..i * 8 + 8].copy_from_slice(&u.to_le_bytes());
+    }
+    for (i, q) in ad_packet(FOGCOL, 0x123).iter().enumerate() {
+        put_qw(&mut p.bus.vu1.data, 16 * i as u32, *q);
+    }
+    p.ee.jump(0x8000_0000 | PROG);
+    p.bus.ctc2(COP2_CMSAR1, 0);
+    p.run_cycles(2000);
+    assert!(!p.bus.vu1.running());
+    assert_eq!(p.bus.gs.regs[FOGCOL as usize], 0x123);
+}
+
+#[test]
+fn vu_debug_break_raises_its_intc_line() {
+    let mut p = Ps2::new();
+    let d_bit = 1 << 28;
+    let prog = [(NOPU | d_bit, NOPL), (NOPU | E_BIT, NOPL), (NOPU, NOPL)];
+    for (i, (u, l)) in prog.iter().enumerate() {
+        p.bus.vu1.micro[i * 8..i * 8 + 4].copy_from_slice(&l.to_le_bytes());
+        p.bus.vu1.micro[i * 8 + 4..i * 8 + 8].copy_from_slice(&u.to_le_bytes());
+    }
+    p.ee.jump(0x8000_0000 | PROG);
+    p.bus.ctc2(COP2_FBRST, FB_DE << 8);
+    p.bus.ctc2(COP2_CMSAR1, 0);
+    p.run_cycles(1000);
+    assert_ne!(p.bus.intc.stat & 1 << INT_VU1, 0);
+    assert_eq!(p.bus.cfc2(COP2_VPU_STAT) >> 8 & 0xF, 2, "VDS1");
+}
+
+#[test]
+fn vif1_dma_loads_and_runs_a_vu1_program() {
+    let mut p = Ps2::new();
+    let words = [
+        vcode(CMD_MPG, 2, 0),
+        NOPL,
+        NOPU | E_BIT,
+        NOPL,
+        NOPU,
+        vcode(0x6C, 1, 5),
+        1,
+        2,
+        3,
+        4,
+        vcode(CMD_MSCAL, 0, 0),
+        vcode(CMD_FLUSHE, 0, 0),
+        vcode(CMD_MARK, 0, 0xBEEF),
+        0,
+        0,
+        0,
+    ];
+    put_qw(&mut p.bus.ram, 0x1000, tag(TAG_END, 4, 0, false, [0, 0]));
+    for k in 0..4 {
+        let q = [
+            words[4 * k],
+            words[4 * k + 1],
+            words[4 * k + 2],
+            words[4 * k + 3],
+        ];
+        put_qw(&mut p.bus.ram, 0x1010 + 16 * k as u32, q);
+    }
+    p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+    p.bus.dmac.write(CH_BASE[CH_VIF1] + TADR, 0x1000);
+    start(&mut p.bus, CH_VIF1, MOD_CHAIN << 2 | CHCR_DIR);
+    p.ee.jump(0x8000_0000 | PROG);
+    p.run_cycles(5000);
+    assert_eq!(p.bus.vif1.mark, 0xBEEF);
+    assert_eq!(get_qw(&p.bus.vu1.data, 5 * 16), [1, 2, 3, 4]);
+    assert!(!p.bus.vu1.running());
+    assert!(p.bus.vif1.idle());
+    assert_ne!(p.bus.dmac.stat & 1 << CH_VIF1, 0);
+    assert!(p.bus.micro_gen[1] > 0);
+}
+
+// ---- memory map -------------------------------------------------------------
+
+#[test]
+fn memory_map_routes_every_window() {
+    let mut b = Bus::new();
+    b.write32(0x0000_1000, 0x1122_3344);
+    assert_eq!(b.read32(0x0200_1000), 0x1122_3344, "32 MiB mirror");
+    assert_eq!(b.read8(0x0000_1001), 0x33);
+    b.write128(0x0000_2000, 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100);
+    assert_eq!(b.read64(0x0000_2008), 0x0F0E_0D0C_0B0A_0908);
+    b.set_rom(vec![0xAB, 0xCD]);
+    assert_eq!(b.read16(0x1FC0_0000), 0xCDAB);
+    b.write32(0x1FC0_0000, 0);
+    assert_eq!(b.read16(0x1FC0_0000), 0xCDAB, "ROM is read only");
+    b.write32(VU1_DATA + 0x10, 0x55);
+    assert_eq!(b.vu1.data[0x10], 0x55);
+    let g = b.micro_gen[1];
+    b.write64(VU1_MICRO + 8, 7);
+    assert_eq!(b.micro_gen[1], g + 1);
+    assert_eq!(b.read64(VU1_MICRO + 8), 7);
+    b.write64(GS_BASE + gs::P_BGCOLOR, 0x00FF_00FF);
+    assert_eq!(b.gs.bgcolor, 0x00FF_00FF);
+    b.write32(GS_BASE + gs::P_BGCOLOR + 4, 0x1);
+    assert_eq!(b.read64(GS_BASE + gs::P_BGCOLOR), 0x1_00FF_00FF);
+    b.write32(0x1000_F430, 0x1234);
+    assert_eq!(
+        b.read32(0x1000_F430),
+        0x1234,
+        "unmodelled registers keep writes"
+    );
+    b.write32(T_BASE + T_MODE, CUE);
+    assert_eq!(b.read32(T_BASE + T_MODE), CUE);
+    b.write128(VIF0_FIFO, 0x1234);
+    assert_eq!(b.vif0.fifo.len(), 4);
+    b.write128(GIF_FIFO, 1);
+    assert_eq!(b.gif.p3.len(), 1);
+    b.write32(0x1000_2010, 0xFFFF_FFFF);
+    assert_eq!(b.read32(0x1000_2010) >> 31, 0, "IPU never busy (stub)");
+    b.intc.raise(INT_GS);
+    b.write8(0x1000_F000, 1);
+    assert_eq!(b.intc.stat, 0, "byte store to I_STAT");
+}
+
+// ---- the machine -----------------------------------------------------------
+
+#[test]
+fn video_timing_follows_the_standard() {
+    let mut p = Ps2::new();
+    p.ee.jump(0x8000_0000 | PROG);
+    p.run_frame();
+    let c0 = p.ee.cycles;
+    assert_eq!(p.frame_count(), 1);
+    assert_ne!(p.bus.intc.stat & 1 << INT_VBON, 0);
+    assert_ne!(p.bus.intc.stat & 1 << INT_VBOF, 0);
+    let line = LINE_NTSC.0 as f64 / LINE_NTSC.1 as f64;
+    assert!((c0 as f64 - 240.0 * line).abs() < 16.0, "{c0}");
+    p.run_frame();
+    let d = (p.ee.cycles - c0) as f64;
+    assert!((d - 262.0 * line).abs() < 16.0, "{d}");
+    assert!((p.refresh_rate() - 60.05).abs() < 0.01);
+    assert_eq!(p.take_audio().len() as u64, p.ee.cycles / EE_PER_SAMPLE * 2);
+    assert!(p.take_audio().is_empty());
+    p.bus.gs.smode2 = 1;
+    p.run_frame();
+    p.run_frame();
+    assert!((p.refresh_rate() - 59.94).abs() < 0.01);
+    p.bus.gs.smode1 = 3 << 13;
+    p.run_frame();
+    p.run_frame();
+    assert!((p.refresh_rate() - 50.0).abs() < 0.01);
+    let prof = p.take_profile();
+    assert_eq!(prof.frames, 6);
+    assert!(prof.line().starts_with("ms/frame"));
+}
+
+#[test]
+fn csr_field_toggles_each_field() {
+    let mut p = Ps2::new();
+    p.ee.jump(0x8000_0000 | PROG);
+    let mut fields = vec![];
+    for _ in 0..4 {
+        p.run_frame();
+        fields.push(p.bus.gs.priv_read(gs::P_CSR) & gs::CSR_FIELD != 0);
+    }
+    assert_eq!(fields, vec![false, true, false, true]);
+}
+
+#[test]
+fn ee_program_draws_a_sprite_through_path3() {
+    let mut p = sprite_machine(false);
+    p.run_frame();
+    p.run_frame();
+    p.run_frame();
+    let (fb, w, h) = p.framebuffer();
+    assert_eq!((w, h), (640, 448));
+    let px = |x: usize, y: usize| fb[y * w + x];
+    assert_eq!(px(100, 50), SPRITE_RGBA);
+    assert_eq!(px(131, 81), SPRITE_RGBA);
+    assert_eq!(px(115, 60), SPRITE_RGBA);
+    assert_eq!(px(132, 60), 0, "right edge excluded");
+    assert_eq!(px(99, 50), 0);
+    assert_eq!(px(115, 82), 0);
+    let lit = fb.iter().filter(|&&c| c != 0).count();
+    assert_eq!(lit, 32 * 32);
+    let (pv, pw, ph) = p.native_preview();
+    assert_eq!((pw, ph, pv.len()), (640, 448, 640 * 448));
+}
+
+#[test]
+fn machines_created_apart_run_identically() {
+    let mut a = sprite_machine(true);
+    let mut b = sprite_machine(true);
+    for _ in 0..3 {
+        a.run_frame();
+    }
+    for _ in 0..3 {
+        b.run_frame();
+        let _ = b.take_audio();
+        let _ = b.take_profile();
+    }
+    assert!(a.framebuffer() == b.framebuffer());
+    assert!(a.save_state() == b.save_state());
+}
+
+#[test]
+fn savestate_round_trip_continues_frame_for_frame() {
+    let mut a = sprite_machine(true);
+    a.run_frame();
+    a.run_frame();
+    let st = a.save_state();
+    assert_eq!(&st[..8], b"APS2ST01");
+    let mut b = Ps2::new();
+    b.load_state(&st).unwrap();
+    assert!(b.save_state() == st);
+    assert!(a.framebuffer() == b.framebuffer(), "the picture on screen");
+    let mut colours = vec![];
+    for _ in 0..3 {
+        a.run_frame();
+        b.run_frame();
+        assert!(a.framebuffer() == b.framebuffer());
+        let (fb, w, _) = a.framebuffer();
+        colours.push(fb[60 * w + 110]);
+    }
+    assert_ne!(colours[0], 0);
+    assert_ne!(colours[0], colours[1], "the program keeps drawing");
+    assert!(a.save_state() == b.save_state());
+}
+
+#[test]
+fn bad_states_are_refused_and_change_nothing() {
+    let mut a = sprite_machine(true);
+    a.run_frame();
+    let good = a.save_state();
+    a.run_frame();
+    let before = a.save_state();
+    let mut wrong_magic = good.clone();
+    wrong_magic[0] = b'X';
+    let mut old = good.clone();
+    old[8] = 0;
+    let mut trailing = good.clone();
+    trailing.push(0);
+    let mut bad_video = good.clone();
+    // Corrupt the field-length counter: find it through a fresh save of
+    // the same layout is fragile, so flip a byte in the GS state magic.
+    let gs_magic = 0x3253_4741u32.to_le_bytes();
+    let at = bad_video
+        .windows(4)
+        .position(|w| w == gs_magic)
+        .expect("GS state inside");
+    bad_video[at] ^= 0xFF;
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("magic", wrong_magic),
+        ("version", old),
+        ("truncated", good[..good.len() / 2].to_vec()),
+        ("tiny", good[..10].to_vec()),
+        ("trailing", trailing),
+        ("corrupt", bad_video),
+        ("empty", vec![]),
+    ];
+    for (name, s) in cases {
+        assert!(a.load_state(&s).is_err(), "{name}");
+        assert!(a.save_state() == before, "{name}: machine unchanged");
+    }
+    a.load_state(&good).unwrap();
+}
+
+#[test]
+fn hle_hook_sees_every_instruction_and_is_saved() {
+    #[derive(Clone)]
+    struct Count(u64);
+    impl crate::hle::EeHle for Count {
+        fn ee_step(&mut self, cpu: &mut aruanps2_ee::EeRegs, _: &mut Bus) -> bool {
+            self.0 += 1;
+            if cpu.pc == 0x8000_0000 | PROG {
+                cpu.gpr[S0 as usize] = 99;
+                cpu.jump(cpu.pc + 4);
+                return true;
+            }
+            false
+        }
+        fn save(&self, w: &mut aruan_snap::Writer) {
+            w.u64(self.0);
+        }
+        fn load(&mut self, r: &mut aruan_snap::Reader) -> Result<(), String> {
+            self.0 = r.u64()?;
+            Ok(())
+        }
+        fn clone_box(&self) -> Box<dyn crate::hle::EeHle> {
+            Box::new(self.clone())
+        }
+    }
+    let mut p = Ps2::new();
+    p.set_hle(Box::new(Count(0)));
+    p.ee.jump(0x8000_0000 | PROG);
+    p.run_cycles(100);
+    assert_eq!(p.ee.gpr[S0 as usize], 99);
+    let st = p.save_state();
+    let mut q = Ps2::new();
+    assert!(q.load_state(&st).is_err(), "needs the HLE layer");
+    q.set_hle(Box::new(Count(0)));
+    q.load_state(&st).unwrap();
+    assert!(q.save_state() == st);
+    let mut plain = Ps2::new();
+    plain.set_hle(Box::new(crate::hle::NoHle));
+    plain.run_cycles(10);
+    assert!(plain.bus.hle.is_some());
+}
+
+#[test]
+fn front_end_api_defaults() {
+    let mut p = Ps2::new();
+    assert_eq!(p.framebuffer().1, BLANK_PICTURE.0);
+    p.set_scale(9);
+    assert_eq!(p.scale(), 4);
+    p.set_scale(0);
+    assert_eq!(p.scale(), 1);
+    p.set_renderer_gpu(true);
+    assert!(!p.gpu_active(), "no GPU renderer installed");
+    assert!(p.bus.gs.prim_log.is_none());
+    p.set_lazy_present(true);
+    p.refresh_picture();
+    p.set_pad(0, crate::pad::BTN_CROSS, 0x80, 0x80, 0x10, 0xF0);
+    p.set_pad(5, 0, 0, 0, 0, 0);
+    let mut other = Pad::new();
+    other.set_state(
+        !crate::pad::BTN_CROSS,
+        0x80,
+        0x80,
+        0x10,
+        0xF0,
+        crate::pad::PRESSURE_ORDER.map(|b| if b == crate::pad::BTN_CROSS { 0xFF } else { 0 }),
+    );
+    assert_eq!(p.pads[0], other);
+    p.set_bios(vec![1, 2, 3]);
+    assert_eq!(p.bus.rom.len(), ROM_SIZE);
+    let r = p.debug_report();
+    for want in [
+        "EE pc BFC00000",
+        "IOP pc",
+        "DMAC CTRL",
+        "VIF1 STAT",
+        "GIF STAT",
+        "INTC",
+    ] {
+        assert!(r.contains(want), "{want}");
+    }
+}
+
+#[test]
+fn gpu_renderer_seam_receives_the_gs_work() {
+    use std::sync::{Arc, Mutex};
+    struct Probe(Arc<Mutex<usize>>);
+    impl Renderer for Probe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+        fn is_gpu(&self) -> bool {
+            true
+        }
+        fn submit(&mut self, events: &[gs::GsEvent]) {
+            let n = events
+                .iter()
+                .filter(|e| matches!(e, gs::GsEvent::Prim(_)))
+                .count();
+            *self.0.lock().unwrap() += n;
+        }
+        fn present(&mut self, _: &Gs, _: &PresentOpts) -> bool {
+            true
+        }
+        fn finish(&mut self) -> Option<RenderedPicture> {
+            Some(RenderedPicture {
+                pixels: Arc::new(vec![0x0010_2030; 8]),
+                w: 4,
+                h: 2,
+                k: 2,
+            })
+        }
+    }
+    let n = Arc::new(Mutex::new(0));
+    let mut p = sprite_machine(false);
+    p.install_renderer(Box::new(Probe(n.clone())));
+    p.set_renderer_gpu(true);
+    p.set_scale(2);
+    assert!(p.gpu_active(), "an installed renderer attaches at once");
+    assert!(p.bus.gs.local_draw, "it does not own local memory");
+    p.run_frame();
+    p.run_frame();
+    assert!(*n.lock().unwrap() >= 1);
+    assert_eq!((p.framebuffer().1, p.framebuffer().2), (4, 2));
+    assert_eq!(p.framebuffer_shared().unwrap().1, 4);
+    assert_eq!(p.native_preview(), (vec![0x0010_2030; 2], 2, 1));
+    // Software again: the native picture.
+    p.install_renderer(Box::new(SoftwareRenderer));
+    assert!(!p.gpu_active());
+    assert!(p.bus.gs.events.is_none());
+    p.run_frame();
+    assert_eq!(p.framebuffer().1, 640);
+    assert!(p.framebuffer_shared().is_none());
+}
+
+#[test]
+fn a_failing_gpu_renderer_falls_back_to_software() {
+    struct Broken(bool);
+    impl Renderer for Broken {
+        fn name(&self) -> &str {
+            "broken"
+        }
+        fn is_gpu(&self) -> bool {
+            true
+        }
+        fn submit(&mut self, _: &[gs::GsEvent]) {
+            self.0 = true;
+        }
+        fn error(&self) -> Option<String> {
+            self.0.then(|| "device lost".to_string())
+        }
+    }
+    let mut sw = sprite_machine(true);
+    let mut p = sprite_machine(true);
+    p.install_renderer(Box::new(Broken(false)));
+    p.set_renderer_gpu(true);
+    assert!(p.gpu_active());
+    for _ in 0..3 {
+        sw.run_frame();
+        p.run_frame();
+    }
+    assert!(!p.gpu_active());
+    assert_eq!(p.gpu_note(), "device lost");
+    assert!(p.bus.gs.local_draw && p.bus.gs.events.is_none());
+    assert!(p.framebuffer() == sw.framebuffer(), "software draws on");
+    assert!(p.save_state() == sw.save_state());
+    assert!(p.debug_report().contains("GPU note: device lost"));
+}
+
+#[test]
+fn box_down_averages_k_by_k_blocks() {
+    let px = vec![
+        0x000000, 0x020406, 0x101010, 0x101010, //
+        0x040404, 0x060606, 0x101010, 0x101011, //
+    ];
+    let (o, w, h) = box_down(&px, 4, 2, 2);
+    assert_eq!((w, h), (2, 1));
+    // (0 + 2 + 4 + 6) / 4 = 3, (0 + 4 + 4 + 6) / 4 = 3.5 -> 4 (rounded).
+    assert_eq!(o, vec![0x030404, 0x101010]);
+    assert_eq!(box_down(&px, 4, 2, 1).0, px);
+}
+
+// ---- GPU renderer in the machine ---------------------------------------------
+
+/// Turns the GPU renderer on; false (with a note) when this host has no
+/// usable adapter.
+fn gpu_on(p: &mut Ps2) -> bool {
+    p.set_renderer_gpu(true);
+    p.run_cycles(0);
+    if p.gpu_active() {
+        return true;
+    }
+    let n = p.gpu_note().to_string();
+    if ["adapter", "64-bit", "forced", "host-gpu"]
+        .iter()
+        .any(|w| n.contains(w))
+    {
+        eprintln!("machine GPU tests skipped: {n}");
+        return false;
+    }
+    panic!("GPU renderer: {n}");
+}
+
+/// The same machine on the software renderer, the GPU at 1x and at 2x.
+fn three_renderers(count_colour: bool) -> Option<[Ps2; 3]> {
+    let mut sw = sprite_machine(count_colour);
+    sw.run_cycles(0);
+    let mut g1 = sprite_machine(count_colour);
+    let mut g2 = sprite_machine(count_colour);
+    g2.set_scale(2);
+    if !gpu_on(&mut g1) || !gpu_on(&mut g2) {
+        return None;
+    }
+    assert!(!g1.bus.gs.local_draw, "the GPU owns local memory");
+    Some([sw, g1, g2])
+}
+
+fn assert_2x_of(hi: (&[u32], usize, usize), lo: (&[u32], usize, usize)) {
+    assert_eq!((hi.1, hi.2), (lo.1 * 2, lo.2 * 2));
+    for y in 0..hi.2 {
+        for x in 0..hi.1 {
+            assert_eq!(hi.0[y * hi.1 + x], lo.0[(y / 2) * lo.1 + x / 2], "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn gpu_renderer_matches_software_and_its_states_round_trip() {
+    let Some([mut sw, mut g1, mut g2]) = three_renderers(true) else {
+        return;
+    };
+    for _ in 0..2 {
+        sw.run_frame();
+        g1.run_frame();
+        g2.run_frame();
+        assert!(g1.framebuffer() == sw.framebuffer(), "1x = software");
+        assert_2x_of(g2.framebuffer(), sw.framebuffer());
+        assert!(g2.native_preview() == g1.native_preview());
+    }
+    assert_eq!(g2.active_scale(), 2);
+    assert_eq!(sw.active_scale(), 1);
+    // Native memory is the software result at every scale, so the states
+    // are the same bytes.
+    let st = sw.save_state();
+    assert!(g1.save_state() == st);
+    assert!(g2.save_state() == st);
+    // Load at 1x and 2x (and software): the picture shows at once.
+    let mut l0 = Ps2::new();
+    l0.load_state(&st).unwrap();
+    let mut l1 = Ps2::new();
+    let mut l2 = Ps2::new();
+    l2.set_scale(2);
+    assert!(gpu_on(&mut l1) && gpu_on(&mut l2));
+    l1.load_state(&st).unwrap();
+    l2.load_state(&st).unwrap();
+    assert!(l1.framebuffer() == sw.framebuffer());
+    assert_2x_of(l2.framebuffer(), sw.framebuffer());
+    let mut colours = vec![];
+    for _ in 0..3 {
+        for m in [&mut sw, &mut g1, &mut g2, &mut l0, &mut l1, &mut l2] {
+            m.run_frame();
+        }
+        let want = sw.framebuffer();
+        for m in [&g1, &l0, &l1] {
+            assert!(m.framebuffer() == want);
+        }
+        assert_2x_of(g2.framebuffer(), want);
+        assert_2x_of(l2.framebuffer(), want);
+        colours.push(want.0[60 * want.1 + 110]);
+    }
+    assert_ne!(colours[0], colours[1], "the program keeps drawing");
+    let st = sw.save_state();
+    for m in [&mut g1, &mut g2, &mut l0, &mut l1, &mut l2] {
+        assert!(m.save_state() == st);
+    }
+    // A state from the 2x machine loads into a 1x one and back.
+    let s2 = g2.save_state();
+    l1.load_state(&s2).unwrap();
+    l2.load_state(&g1.save_state()).unwrap();
+    l1.run_frame();
+    l2.run_frame();
+    sw.run_frame();
+    assert!(l1.framebuffer() == sw.framebuffer());
+    assert_2x_of(l2.framebuffer(), sw.framebuffer());
+    // Refused states change nothing on the GPU path either.
+    let before = l2.save_state();
+    let mut bad = before.clone();
+    bad[0] = b'X';
+    assert!(l2.load_state(&bad).is_err());
+    assert!(l2.load_state(&before[..before.len() / 2]).is_err());
+    assert!(l2.gpu_active());
+    assert!(l2.save_state() == before);
+}
+
+#[test]
+fn gpu_scale_changes_live_between_frames() {
+    let Some([mut sw, mut g, _]) = three_renderers(true) else {
+        return;
+    };
+    for k in [1usize, 3, 4, 2, 1] {
+        g.set_scale(k as u32);
+        sw.run_frame();
+        g.run_frame();
+        let (_, w, h) = g.framebuffer();
+        assert_eq!((w, h), (640 * k, 448 * k), "{k}x");
+        assert!(g.native_preview() == sw.native_preview(), "{k}x preview");
+        assert!(g.save_state() == sw.save_state(), "{k}x state");
+    }
+}
+
+#[test]
+fn lazy_presentation_shows_finished_pictures_without_waiting() {
+    let Some([mut sw, _, mut g]) = three_renderers(false) else {
+        return;
+    };
+    g.set_lazy_present(true);
+    for _ in 0..3 {
+        sw.run_frame();
+        g.run_frame();
+    }
+    // The pictures finish on the GPU's time; collect without waiting.
+    let t = std::time::Instant::now();
+    loop {
+        g.refresh_picture();
+        if g.framebuffer().1 == 1280 || t.elapsed().as_secs() > 10 {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert_2x_of(g.framebuffer(), sw.framebuffer());
+    let (arc, w, h) = g.framebuffer_shared().unwrap();
+    assert_eq!((w, h), (1280, 896));
+    assert!(arc[..w * h] == *g.framebuffer().0);
+    assert!(g.save_state() == sw.save_state(), "emulation is the same");
+    let prof = g.take_profile();
+    assert_eq!(prof.frames, 3);
+}
+
+/// GIF packet (A+D): `regs` then `image` quadwords in IMAGE mode.
+fn gs_packet(regs: &[(u8, u64)], image: &[[u32; 4]]) -> Vec<[u32; 4]> {
+    let mut q = vec![gif_tag(regs.len() as u32, image.is_empty(), 0, 1, 0xE)];
+    q.extend(regs.iter().map(|&(r, v)| ad(r, v)));
+    if !image.is_empty() {
+        q.push(gif_tag(image.len() as u32, true, 2, 0, 0));
+        q.extend_from_slice(image);
+    }
+    q
+}
+
+#[test]
+fn local_to_host_transfer_reads_what_the_gpu_drew() {
+    // Draw a sprite, then read two of its pixels back through a local ->
+    // host transfer: the GPU's memory must be synced before the read.
+    let run = |gpu: bool| -> Option<Vec<u64>> {
+        let mut p = Ps2::new();
+        p.set_scale(2);
+        if gpu && !gpu_on(&mut p) {
+            return None;
+        }
+        let (pk, _) = sprite_packet();
+        p.bus.gif.p3.extend(pk);
+        p.bus.gif.p3.extend(gs_packet(
+            &[
+                (gs::BITBLTBUF, 10 << 16), // source: page 0, width 10, CT32
+                (gs::TRXPOS, 110 | 60 << 16),
+                (gs::TRXREG, 3 | 1 << 32),
+                (gs::TRXDIR, 1),
+            ],
+            &[],
+        ));
+        p.run_cycles(2000);
+        assert!(p.bus.gs.transfer_active());
+        let words: Vec<u64> = (0..2).map(|_| p.bus.gs.read_transfer().unwrap()).collect();
+        Some(words)
+    };
+    let sw = run(false).unwrap();
+    // R 0x20 G 0x40 B 0x80 A 0x80 as CT32 words, three pixels (x 110 to
+    // 112, inside the sprite), the last word padded with zero bits.
+    assert_eq!(sw[0], 0x8080_4020_8080_4020);
+    assert_eq!(sw[1] as u32, 0x8080_4020);
+    if let Some(g) = run(true) {
+        assert_eq!(g, sw);
+    }
+}
+
+#[test]
+fn png_encoder_output_decodes() {
+    let check = |w: usize, h: usize| {
+        let px: Vec<u32> = (0..w * h)
+            .map(|i| (i as u32).wrapping_mul(0x9E37_79B9) >> 8)
+            .collect();
+        let data = crate::dump::encode_png(&px, w, h);
+        let dec = png::Decoder::new(std::io::Cursor::new(&data));
+        let mut r = dec.read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size()];
+        let info = r.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width as usize, info.height as usize), (w, h));
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        for (i, &c) in px.iter().enumerate() {
+            assert_eq!(
+                [buf[3 * i], buf[3 * i + 1], buf[3 * i + 2]],
+                [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+            );
+        }
+        assert!(crate::dump::encode_png(&px, w, h) == data, "deterministic");
+    };
+    check(1, 1);
+    check(7, 3);
+    // Several stored blocks (more than 65535 bytes of rows).
+    check(640, 448);
+    let empty = crate::dump::encode_png(&[], 0, 0);
+    let r = png::Decoder::new(std::io::Cursor::new(&empty)).read_info().unwrap();
+    assert_eq!((r.info().width, r.info().height), (1, 1));
+}
+
+/// A 16 x 16 T8 texture with a CT32 palette, drawn as a textured sprite
+/// at (200, 200) straight through the GS registers.
+fn draw_textured(gs: &mut Gs) {
+    let pal: Vec<u32> = (0..256u32).map(|i| 0x8000_0000 | i * 0x0001_0203).collect();
+    let tex: Vec<u8> = (0..256u32).map(|i| ((i % 16) * 7 + (i / 16) * 3) as u8).collect();
+    let upload = |gs: &mut Gs, dbp: u64, dbw: u64, psm: u64, bytes: &[u8]| {
+        gs.write_reg(gs::BITBLTBUF, dbp << 32 | dbw << 48 | psm << 56);
+        gs.write_reg(gs::TRXPOS, 0);
+        gs.write_reg(gs::TRXREG, 16 | 16 << 32);
+        gs.write_reg(gs::TRXDIR, 0);
+        for c in bytes.chunks(8) {
+            gs.write_reg(gs::HWREG, u64::from_le_bytes(c.try_into().unwrap()));
+        }
+    };
+    let pal_bytes: Vec<u8> = pal.iter().flat_map(|c| c.to_le_bytes()).collect();
+    upload(gs, 0x2000, 1, gs::PSMCT32 as u64, &pal_bytes);
+    upload(gs, 0x1000, 2, gs::PSMT8 as u64, &tex);
+    let tex0 = 0x1000u64
+        | 2 << 14
+        | (gs::PSMT8 as u64) << 20
+        | 4 << 26
+        | 4 << 30
+        | 1 << 35
+        | 0x2000 << 37
+        | 1 << 61;
+    gs.write_reg(gs::FRAME_1, 10 << 16);
+    gs.write_reg(gs::SCISSOR_1, 639 << 16 | 447 << 48);
+    gs.write_reg(gs::XYOFFSET_1, 0);
+    gs.write_reg(gs::TEX0_1, tex0);
+    gs.write_reg(gs::PRIM, gs::PRIM_SPRITE as u64 | 1 << 4 | 1 << 8);
+    let xyz = |x: u64, y: u64| (x * 16) | (y * 16) << 16;
+    gs.write_reg(gs::UV, 0);
+    gs.write_reg(gs::XYZ2, xyz(200, 200));
+    gs.write_reg(gs::UV, 256 | 256 << 16);
+    gs.write_reg(gs::XYZ2, xyz(216, 216));
+}
+
+fn read_dir_files(d: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn decode_png(data: &[u8]) -> (Vec<u32>, usize, usize) {
+    let mut r = png::Decoder::new(std::io::Cursor::new(data))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; r.output_buffer_size()];
+    let info = r.next_frame(&mut buf).unwrap();
+    let px = buf
+        .chunks_exact(3)
+        .take((info.width * info.height) as usize)
+        .map(|c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)
+        .collect();
+    (px, info.width as usize, info.height as usize)
+}
+
+/// A temp folder removed again when the test ends (pass or fail).
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(tag: &str) -> TempDir {
+    let d = std::env::temp_dir().join(format!("aruanps2-test-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    TempDir(d)
+}
+
+#[test]
+fn write_dump_writes_state_picture_views_and_reports() {
+    let tmp = temp_dir("dump");
+    let dir = &tmp.0;
+    let make = || {
+        let mut p = sprite_machine(false);
+        p.run_frame();
+        draw_textured(&mut p.bus.gs);
+        p.run_frame();
+        p
+    };
+    let mut p = make();
+    let out = p.write_dump(dir).unwrap();
+    assert_eq!(out, dir.join("ps2_2"));
+    let files = read_dir_files(&out);
+    let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+    for want in [
+        "core.state",
+        "frame.png",
+        "pcrtc.png",
+        "display1.png",
+        "frame1.png",
+        "zbuf1.png",
+        "clut.png",
+        "gs_packets.txt",
+        "report.txt",
+        "vu0_micro.bin",
+        "vu0_data.bin",
+        "vu1_micro.bin",
+        "vu1_data.bin",
+        "tex_00_1000_T8_16x16.png",
+    ] {
+        assert!(names.contains(&want), "{want} in {names:?}");
+    }
+    let file = |n: &str| &files.iter().find(|f| f.0 == n).unwrap().1;
+    // The state loads and is the machine.
+    let mut q = Ps2::new();
+    q.load_state(file("core.state")).unwrap();
+    assert!(q.save_state() == p.save_state());
+    // frame.png is the picture on screen.
+    let (fb, w, h) = decode_png(file("frame.png"));
+    assert!((&fb[..], w, h) == p.framebuffer());
+    assert_eq!(fb[60 * w + 110], SPRITE_RGBA);
+    // The texture view goes through the texture's own palette.
+    let (t, tw, th) = decode_png(file("tex_00_1000_T8_16x16.png"));
+    assert_eq!((tw, th), (16, 16));
+    let idx = (3 * 7 + 2 * 3) as u32;
+    // Palette entries are CT32 (R in the low byte); PNGs are RGB.
+    let want = gs::abgr_to_argb(idx * 0x0001_0203) & 0xFF_FFFF;
+    assert_eq!(t[2 * 16 + 3], want);
+    // The frame buffer view shows the textured sprite.
+    let (f, fw, _) = decode_png(file("frame1.png"));
+    assert_eq!(fw, 640);
+    assert_eq!(f[(200 + 2) * fw + 200 + 3], want);
+    let packets = String::from_utf8(file("gs_packets.txt").clone()).unwrap();
+    for want in ["TEX0_1", "XYZ2", "sprite iip 0 tme 1", "TRXDIR", "T8"] {
+        assert!(packets.contains(want), "{want}");
+    }
+    let report = String::from_utf8(file("report.txt").clone()).unwrap();
+    for want in [
+        "EE pc",
+        "IOP pc",
+        "DMAC CTRL",
+        "VIF1 STAT",
+        "GIF STAT",
+        "VU0 ",
+        "VU1 ",
+        "vf31",
+        "FRAME_1",
+        "tex_00_1000_T8_16x16.png: TEX0",
+    ] {
+        assert!(report.contains(want), "{want}");
+    }
+    assert_eq!(file("vu1_micro.bin").len(), p.bus.vu1.micro.len());
+    // Deterministic: the same machine dumps the same bytes; a title names
+    // the folder.
+    let mut p2 = make();
+    p2.set_title("My Game: Disc 1");
+    let out2 = p2.write_dump(dir).unwrap();
+    assert_eq!(out2, dir.join("My_Game__Disc_1_2"));
+    assert!(read_dir_files(&out2) == files);
+}
+
+#[test]
+fn write_dump_with_the_gpu_renderer_matches_software() {
+    let Some([mut sw, _, mut g]) = three_renderers(false) else {
+        return;
+    };
+    let tmp = temp_dir("dump-gpu");
+    let dir = &tmp.0;
+    for p in [&mut sw, &mut g] {
+        p.run_frame();
+        draw_textured(&mut p.bus.gs);
+        p.run_frame();
+    }
+    let a = read_dir_files(&sw.write_dump(&dir.join("sw")).unwrap());
+    let b = read_dir_files(&g.write_dump(&dir.join("gpu")).unwrap());
+    assert_eq!(a.len(), b.len());
+    for ((na, da), (nb, db)) in a.iter().zip(&b) {
+        assert_eq!(na, nb);
+        match na.as_str() {
+            // The 2x picture and the renderer lines differ.
+            "frame.png" => {
+                let (hi, w, h) = decode_png(db);
+                let lo = decode_png(da);
+                assert_2x_of((&hi, w, h), (&lo.0, lo.1, lo.2));
+            }
+            "report.txt" => {}
+            _ => assert!(da == db, "{na}"),
+        }
+    }
+}
+
+
+
+#[test]
+fn the_ee_sees_iop_ram_while_it_runs() {
+    // Code at the reset vector: lui t0, 0xBC00; lw t1, 0x10(t0);
+    // sw t1, 0x100(zero); b .; nop. Both CPUs start there; only the EE's
+    // load reaches IOP RAM (lent to the EE's map for each slice).
+    let code = [
+        0x3C08_BC00u32,
+        0x8D09_0010,
+        0xAC09_0100,
+        0x1000_FFFF,
+        0,
+    ];
+    let mut rom = vec![0u8; ROM_SIZE];
+    for (i, w) in code.iter().enumerate() {
+        rom[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let mut p = Ps2::new();
+    p.set_bios(rom);
+    p.iop.as_real().unwrap().hw.ram[0x10..0x14].copy_from_slice(&0xCAFE_F00Du32.to_le_bytes());
+    p.run_cycles(2000);
+    assert_eq!(&p.bus.ram[0x100..0x104], &0xCAFE_F00Du32.to_le_bytes());
+    // Outside a slice the RAM is back with the IOP (savestates see it).
+    assert!(p.bus.iop_ram.is_empty());
+    assert_eq!(p.iop.as_real().unwrap().hw.ram.len(), IOP_RAM_SIZE);
+}

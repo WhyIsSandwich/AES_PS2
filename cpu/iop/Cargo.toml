@@ -1,0 +1,9 @@
+[package]
+name = "aruanps2-iop"
+version = "0.1.0"
+edition = "2024"
+description = "MIPS R3000A (PlayStation 2 I/O processor) interpreter, written from the R3000A documentation"
+license = "MIT"
+
+[dependencies]
+aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }

@@ -1,0 +1,1100 @@
+//! The Graphics Synthesizer on the host GPU (wgpu compute), at 1x-4x
+//! internal resolution.
+//!
+//! What it draws is the software renderer's work (raster.rs, pixel.rs,
+//! tex.rs), integer for integer, per pixel in `draw.wgsl`: edge and fill
+//! rules, interpolation (S / T / Q through an exact binary64 emulation,
+//! `f64.wgsl`), texture fetch in every storage mode with CLUTs, wrap
+//! modes, filtering and mipmaps, TFX, fog, alpha / destination alpha /
+//! depth tests, blending, dithering, COLCLAMP, FBA and masks. Every
+//! register is data in storage buffers; the kernel set is fixed (draw,
+//! clut, upload, copy, expand + the output passes) and built once per
+//! process (`warm_up`), never during a game.
+//!
+//! Memory. Local memory lives on the GPU at native size (`nat`, 4 MiB,
+//! swizzled like `Gs::mem`): what the game can read back and what
+//! savestates hold, always exactly the software result. Beside it, at
+//! k > 1, `him` holds k*k sample planes of the whole local memory: plane
+//! (sx, sy) is a GS memory whose pixels are sampled (sx, sy)/k of a pixel
+//! further right / down. Every primitive is drawn twice from the same
+//! records: at 1x into `nat`, at k x into the planes. Transfers write
+//! both (every plane alike), copies run per plane, the CLUT comes from
+//! `nat`. The PCRTC scans the planes, so the picture is k x.
+//!
+//! Ordering (record.rs): primitives in submission order; a batch of
+//! primitives that share FRAME / ZBUF is binned into 8 x 8 tiles and one
+//! workgroup per tile walks the tile's primitive list in order, one
+//! thread per pixel (k*k at k x). Batches end where a primitive reads
+//! what the batch wrote (frame buffer as texture) and the like; CLUT
+//! loads, transfers and copies run between batches, or are hoisted
+//! before a batch when no primitive of it can tell.
+//!
+//! Lazy presentation: `submit` and `present` encode and return; the
+//! picture is collected with `ready` / `finish` / `take_picture` later.
+//! Only `read_back` / `read_clut` (the EE reading GS memory, a savestate)
+//! wait for the GPU.
+
+pub mod present;
+mod record;
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use super::swizzle::{MEM_SIZE, PAGE4, PAGE8, PAGE16, PAGE16S, PAGE32};
+use super::tex::ClutBuf;
+use super::{Gs, GsEvent};
+pub use present::{Crtc, Deinterlace, Pic, Post, PresentOpts};
+use record::{Kernel, Recorder};
+
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut f = std::pin::pin!(f);
+    loop {
+        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+        std::thread::yield_now();
+    }
+}
+
+const DRAW_SRC: &str = concat!(
+    include_str!("swizzle.wgsl"),
+    include_str!("f64.wgsl"),
+    include_str!("draw.wgsl")
+);
+const PRESENT_SRC: &str = concat!(include_str!("swizzle.wgsl"), include_str!("present.wgsl"));
+
+/// Byte stride of one op's parameters (uniform dynamic offset).
+const OP_STRIDE: u64 = 256;
+const OP_BYTES: u64 = 64;
+const PP_BYTES: u64 = 192;
+const STORAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::COPY_DST)
+    .union(wgpu::BufferUsages::COPY_SRC);
+
+/// Device, queue, the kernels and the swizzle tables (one per process;
+/// no emulated state lives here).
+pub struct Core {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pub name: String,
+    error: Arc<Mutex<Option<String>>>,
+    draw_bgl: wgpu::BindGroupLayout,
+    present_bgl: wgpu::BindGroupLayout,
+    #[cfg(test)]
+    draw_layout: wgpu::PipelineLayout,
+    #[cfg(test)]
+    draw_module: wgpu::ShaderModule,
+    k_draw: wgpu::ComputePipeline,
+    k_clut: wgpu::ComputePipeline,
+    k_upload: wgpu::ComputePipeline,
+    k_copy: wgpu::ComputePipeline,
+    k_expand: wgpu::ComputePipeline,
+    k_pcrtc: wgpu::ComputePipeline,
+    k_deint: wgpu::ComputePipeline,
+    k_resample: wgpu::ComputePipeline,
+    k_post: wgpu::ComputePipeline,
+    tabs: wgpu::Buffer,
+    pub pipeline_time: std::time::Duration,
+}
+
+static CORE: OnceLock<Result<Arc<Core>, String>> = OnceLock::new();
+static CACHE_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+static WARMING: AtomicBool = AtomicBool::new(false);
+
+/// Keep the driver's compiled kernels in `dir` between runs (a
+/// `wgpu::PipelineCache` where the backend has one). Call before
+/// `warm_up`.
+pub fn set_gpu_cache_dir(dir: Option<std::path::PathBuf>) {
+    *CACHE_DIR.lock().unwrap_or_else(|p| p.into_inner()) = dir;
+}
+
+/// Opens the GPU and builds every kernel now (a background thread at
+/// start-up is the place); returns the adapter name.
+pub fn warm_up() -> Result<String, String> {
+    WARMING.store(true, Ordering::Release);
+    let r = core().map(|c| c.name.clone());
+    WARMING.store(false, Ordering::Release);
+    r
+}
+
+/// Runs `warm_up` on a thread of its own. `warming()` is true from the
+/// moment this returns until the device and kernels exist (or failed),
+/// so a caller that checks `warming` first never blocks on the build.
+pub fn warm_up_thread() -> std::thread::JoinHandle<Result<String, String>> {
+    WARMING.store(true, Ordering::Release);
+    std::thread::Builder::new()
+        .name("aruanps2-gs-warm-up".into())
+        .spawn(warm_up)
+        .expect("spawn the GS warm-up thread")
+}
+
+/// A `warm_up` is opening the device right now (`GsGpu::open` would wait
+/// for it; draw in software meanwhile).
+pub fn warming() -> bool {
+    CORE.get().is_none() && WARMING.load(Ordering::Acquire)
+}
+
+/// The software renderer is forced by `AES_PS2_RENDERER=software`.
+pub fn forced_software() -> bool {
+    std::env::var("AES_PS2_RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("software"))
+}
+
+fn core() -> Result<Arc<Core>, String> {
+    CORE.get_or_init(|| Core::new().map(Arc::new)).clone()
+}
+
+fn swizzle_tables() -> Vec<u32> {
+    let mut t = Vec::with_capacity(34816);
+    for tab in [
+        &PAGE32[..],
+        &PAGE16[..],
+        &PAGE16S[..],
+        &PAGE8[..],
+        &PAGE4[..],
+    ] {
+        t.extend(tab.iter().map(|&v| v as u32));
+    }
+    t
+}
+
+fn bytes(v: &[u32]) -> &[u8] {
+    // SAFETY: u32 has no padding; the slice covers exactly its bytes.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
+impl Core {
+    fn new() -> Result<Core, String> {
+        let inst =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu
+            && std::env::var_os("AES_PS2_GPU_ALLOW_CPU").is_none()
+        {
+            return Err(format!("only a software adapter ({})", info.name));
+        }
+        if !adapter.features().contains(wgpu::Features::SHADER_INT64) {
+            return Err(format!("{}: no 64-bit integers in shaders", info.name));
+        }
+        let limits = adapter.limits();
+        let mut want = wgpu::Limits::default();
+        want.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(1 << 30);
+        want.max_buffer_size = limits.max_buffer_size.min(1 << 30);
+        if want.max_storage_buffer_binding_size < (64 << 20) {
+            return Err("the GPU binds less than 64 MiB per storage buffer".into());
+        }
+        let cache_dir = CACHE_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut feats = wgpu::Features::SHADER_INT64;
+        if cache_dir.is_some() && adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            feats |= wgpu::Features::PIPELINE_CACHE;
+        }
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ps2 gs"),
+            required_features: feats,
+            required_limits: want,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("GPU device: {e}"))?;
+        let error: Arc<Mutex<Option<String>>> = Arc::default();
+        let e2 = error.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            let mut g = e2.lock().unwrap_or_else(|p| p.into_inner());
+            if g.is_none() {
+                let s = format!("{e}");
+                *g = Some(s.chars().take(2000).collect());
+            }
+        }));
+        let t0 = std::time::Instant::now();
+        let cache_path = cache_dir
+            .as_ref()
+            .map(|d| d.join(format!("gs-{:?}-{}.bin", info.backend, info.device)));
+        let cache = if feats.contains(wgpu::Features::PIPELINE_CACHE) {
+            let data = cache_path.as_ref().and_then(|p| std::fs::read(p).ok());
+            // SAFETY: the data was written by `get_data` of a cache for the
+            // same adapter; with `fallback` a stale file is ignored.
+            Some(unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("ps2 gs"),
+                    data: data.as_deref(),
+                    fallback: true,
+                })
+            })
+        } else {
+            None
+        };
+        let storage = |b: u32, ro: bool| wgpu::BindGroupLayoutEntry {
+            binding: b,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: ro },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let uniform = |b: u32, size: u64| wgpu::BindGroupLayoutEntry {
+            binding: b,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: wgpu::BufferSize::new(size),
+            },
+            count: None,
+        };
+        let draw_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gs draw"),
+            entries: &[
+                storage(0, false),
+                storage(1, false),
+                storage(2, true),
+                storage(3, true),
+                storage(4, true),
+                storage(5, true),
+                storage(6, false),
+                uniform(7, OP_BYTES),
+            ],
+        });
+        let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gs present"),
+            entries: &[
+                storage(0, true),
+                storage(1, true),
+                storage(2, true),
+                storage(3, true),
+                storage(4, false),
+                storage(5, true),
+                uniform(6, PP_BYTES),
+            ],
+        });
+        let draw_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gs draw"),
+            bind_group_layouts: &[Some(&draw_bgl)],
+            immediate_size: 0,
+        });
+        let present_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gs present"),
+            bind_group_layouts: &[Some(&present_bgl)],
+            immediate_size: 0,
+        });
+        let draw_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gs draw"),
+            source: wgpu::ShaderSource::Wgsl(DRAW_SRC.into()),
+        });
+        let present_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gs present"),
+            source: wgpu::ShaderSource::Wgsl(PRESENT_SRC.into()),
+        });
+        let make = |layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, e: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(e),
+                layout: Some(layout),
+                module,
+                entry_point: Some(e),
+                compilation_options: Default::default(),
+                cache: cache.as_ref(),
+            })
+        };
+        // The kernels compile in parallel on the driver's side where it
+        // can; build them all now.
+        let k_draw = make(&draw_layout, &draw_module, "draw");
+        let k_clut = make(&draw_layout, &draw_module, "clut");
+        let k_upload = make(&draw_layout, &draw_module, "upload");
+        let k_copy = make(&draw_layout, &draw_module, "copy");
+        let k_expand = make(&draw_layout, &draw_module, "expand");
+        let k_pcrtc = make(&present_layout, &present_module, "pcrtc");
+        let k_deint = make(&present_layout, &present_module, "deint");
+        let k_resample = make(&present_layout, &present_module, "resample");
+        let k_post = make(&present_layout, &present_module, "post");
+        let tabs_data = swizzle_tables();
+        let tabs = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gs swizzle tables"),
+            size: tabs_data.len() as u64 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&tabs, 0, bytes(&tabs_data));
+        queue.submit([]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if let (Some(c), Some(p)) = (&cache, &cache_path)
+            && let Some(data) = c.get_data()
+        {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(p, data);
+        }
+        if let Some(e) = error.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            return Err(format!("GPU kernels: {e}"));
+        }
+        Ok(Core {
+            device,
+            queue,
+            name: format!("{} ({:?})", info.name, info.backend),
+            error,
+            draw_bgl,
+            present_bgl,
+            #[cfg(test)]
+            draw_layout,
+            #[cfg(test)]
+            draw_module,
+            k_draw,
+            k_clut,
+            k_upload,
+            k_copy,
+            k_expand,
+            k_pcrtc,
+            k_deint,
+            k_resample,
+            k_post,
+            tabs,
+            pipeline_time: t0.elapsed(),
+        })
+    }
+
+    fn failed(&self) -> Option<String> {
+        self.error.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// A buffer that lives across submits and only grows.
+struct Slot {
+    buf: wgpu::Buffer,
+    cap: u64,
+}
+
+/// Makes sure `slot` holds at least `need` bytes; true when it was
+/// (re)created (bind groups must be rebuilt).
+fn ensure(
+    dev: &wgpu::Device,
+    slot: &mut Option<Slot>,
+    need: u64,
+    usage: wgpu::BufferUsages,
+    label: &str,
+) -> bool {
+    let need = need.max(256).next_multiple_of(256);
+    if slot.as_ref().is_some_and(|s| s.cap >= need) {
+        return false;
+    }
+    let cap = need.next_power_of_two();
+    *slot = Some(Slot {
+        buf: dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: cap,
+            usage,
+            mapped_at_creation: false,
+        }),
+        cap,
+    });
+    true
+}
+
+fn buf(s: &Option<Slot>) -> &wgpu::Buffer {
+    &s.as_ref().expect("gs gpu buffer").buf
+}
+
+/// A presented picture: 0x00RRGGBB, `w` x `h` (k x the native size).
+#[derive(Clone, Debug)]
+pub struct Picture {
+    pub pixels: Arc<Vec<u32>>,
+    pub w: usize,
+    pub h: usize,
+    pub k: u32,
+}
+
+struct Pending {
+    buf: wgpu::Buffer,
+    w: usize,
+    h: usize,
+    k: u32,
+    mapped: Arc<AtomicBool>,
+}
+
+/// One machine's GS on the GPU.
+pub struct GsGpu {
+    core: Arc<Core>,
+    k: u32,
+    nat: wgpu::Buffer,
+    him: wgpu::Buffer,
+    prims: Option<Slot>,
+    ctxs: Option<Slot>,
+    stream: Option<Slot>,
+    cluts: Option<Slot>,
+    params: Option<Slot>,
+    bind: Option<wgpu::BindGroup>,
+    rec: Recorder,
+    op_words: Vec<u8>,
+    // Presentation.
+    pics: [Option<Slot>; 2],
+    prev: Option<Slot>,
+    prev_dims: (usize, usize),
+    pparams: Option<Slot>,
+    pbind: Option<[wgpu::BindGroup; 2]>,
+    pending: VecDeque<Pending>,
+    spare: Vec<(wgpu::Buffer, u64)>,
+    rb_native: wgpu::Buffer,
+    rb_clut: wgpu::Buffer,
+    clut_tmp: wgpu::Buffer,
+    /// Statistics of the last submit: batches, primitives, ops.
+    pub stats: (u32, u32, u32),
+}
+
+fn him_size(k: u32) -> u64 {
+    if k > 1 {
+        MEM_SIZE as u64 * (k * k) as u64
+    } else {
+        256
+    }
+}
+
+impl GsGpu {
+    /// The GPU renderer, or why there is none.
+    pub fn open() -> Result<GsGpu, String> {
+        if forced_software() {
+            return Err("software renderer forced (AES_PS2_RENDERER=software)".into());
+        }
+        let core = core()?;
+        let dev = &core.device;
+        let mk = |size: u64, usage: wgpu::BufferUsages, label: &str| {
+            dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let nat = mk(MEM_SIZE as u64, STORAGE, "gs local memory");
+        let him = mk(him_size(1), STORAGE, "gs sample planes");
+        let rb = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+        let rb_native = mk(MEM_SIZE as u64, rb, "gs read back");
+        let rb_clut = mk(2048, rb, "gs clut read back");
+        let clut_tmp = mk(2048, STORAGE, "gs clut carry");
+        let mut g = GsGpu {
+            core: core.clone(),
+            k: 1,
+            nat,
+            him,
+            prims: None,
+            ctxs: None,
+            stream: None,
+            cluts: None,
+            params: None,
+            bind: None,
+            rec: Recorder::new(),
+            op_words: Vec::new(),
+            pics: [None, None],
+            prev: None,
+            prev_dims: (0, 0),
+            pparams: None,
+            pbind: None,
+            pending: VecDeque::new(),
+            spare: Vec::new(),
+            rb_native,
+            rb_clut,
+            clut_tmp,
+            stats: (0, 0, 0),
+        };
+        ensure(dev, &mut g.cluts, 2048, STORAGE, "gs cluts");
+        // Power-on: memory and CLUT zero (buffers are zeroed on creation).
+        Ok(g)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.core.name
+    }
+
+    /// The device error that disabled the renderer, if any.
+    pub fn error(&self) -> Option<String> {
+        self.core.failed()
+    }
+
+    pub fn scale(&self) -> u32 {
+        self.k
+    }
+
+    /// Internal resolution 1..=4, live between frames. The sample planes
+    /// start over from native memory (upscaled detail returns as the
+    /// game redraws).
+    pub fn set_scale(&mut self, k: u32) {
+        let k = k.clamp(1, 4);
+        if k == self.k {
+            return;
+        }
+        self.k = k;
+        self.him = self.core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gs sample planes"),
+            size: him_size(k),
+            usage: STORAGE,
+            mapped_at_creation: false,
+        });
+        self.bind = None;
+        self.pbind = None;
+        self.expand();
+    }
+
+    /// Native memory into every sample plane.
+    fn expand(&mut self) {
+        if self.k == 1 {
+            return;
+        }
+        let mut p = [0u32; 16];
+        p[15] = self.k * self.k;
+        self.run_ops(&[(Kernel::Expand, p, (1 << 20) / 64)]);
+    }
+
+    /// Replace local memory and the CLUT (power-on, state load): also
+    /// takes over a host transfer in progress in `gs`.
+    pub fn upload_all(&mut self, gs: &Gs) {
+        let q = self.core.queue.clone();
+        q.write_buffer(&self.nat, 0, &gs.mem);
+        let cl: Vec<u32> = gs.clut.iter().map(|&v| v as u32).collect();
+        q.write_buffer(buf(&self.cluts), 0, bytes(&cl));
+        self.rec.reset_from(gs);
+        self.expand();
+        if self.k == 1 {
+            q.submit([]);
+        }
+    }
+
+    fn rebind(&mut self) {
+        let dev = &self.core.device;
+        fn entry(b: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry {
+                binding: b,
+                resource: buf.as_entire_binding(),
+            }
+        }
+        let e = entry;
+        self.bind = Some(dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gs draw"),
+            layout: &self.core.draw_bgl,
+            entries: &[
+                e(0, &self.nat),
+                e(1, &self.him),
+                e(2, &self.core.tabs),
+                e(3, buf(&self.prims)),
+                e(4, buf(&self.ctxs)),
+                e(5, buf(&self.stream)),
+                e(6, buf(&self.cluts)),
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: buf(&self.params),
+                        offset: 0,
+                        size: wgpu::BufferSize::new(OP_BYTES),
+                    }),
+                },
+            ],
+        }));
+    }
+
+    /// Runs (kernel, params, workgroups) ops in order, with the record
+    /// buffers as they are.
+    fn run_ops(&mut self, ops: &[(Kernel, [u32; 16], u32)]) {
+        let dev = self.core.device.clone();
+        let mut changed = false;
+        for (slot, label) in [
+            (&mut self.prims, "gs prims"),
+            (&mut self.ctxs, "gs ctxs"),
+            (&mut self.stream, "gs stream"),
+        ] {
+            changed |= ensure(&dev, slot, 256, STORAGE, label);
+        }
+        changed |= ensure(
+            &dev,
+            &mut self.params,
+            ops.len() as u64 * OP_STRIDE,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            "gs op params",
+        );
+        if changed || self.bind.is_none() {
+            self.rebind();
+        }
+        self.op_words.clear();
+        for (_, p, _) in ops {
+            let mut slot = [0u8; OP_STRIDE as usize];
+            slot[..64].copy_from_slice(bytes(p));
+            self.op_words.extend_from_slice(&slot);
+        }
+        self.core
+            .queue
+            .write_buffer(buf(&self.params), 0, &self.op_words);
+        let mut enc =
+            dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs") });
+        self.encode(&mut enc, ops);
+        self.core.queue.submit([enc.finish()]);
+    }
+
+    fn pipeline(&self, k: Kernel) -> &wgpu::ComputePipeline {
+        match k {
+            Kernel::Draw => &self.core.k_draw,
+            Kernel::Clut => &self.core.k_clut,
+            Kernel::Upload => &self.core.k_upload,
+            Kernel::Copy => &self.core.k_copy,
+            Kernel::Expand => &self.core.k_expand,
+        }
+    }
+
+    fn encode(&self, enc: &mut wgpu::CommandEncoder, ops: &[(Kernel, [u32; 16], u32)]) {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("gs"),
+            timestamp_writes: None,
+        });
+        let bind = self.bind.as_ref().expect("gs bind group");
+        let mut last: Option<Kernel> = None;
+        for (i, (kern, _, groups)) in ops.iter().enumerate() {
+            if *groups == 0 {
+                continue;
+            }
+            if last != Some(*kern) {
+                pass.set_pipeline(self.pipeline(*kern));
+                last = Some(*kern);
+            }
+            pass.set_bind_group(0, bind, &[(i as u64 * OP_STRIDE) as u32]);
+            let gx = (*groups).min(32768);
+            pass.dispatch_workgroups(gx, groups.div_ceil(gx), 1);
+        }
+    }
+
+    /// Draws a stretch of GS work (`Gs::events`, in order). Returns at
+    /// once; the GPU runs it while the machine goes on.
+    pub fn submit(&mut self, events: &[GsEvent]) {
+        let k = self.k;
+        self.rec.begin(k);
+        for e in events {
+            self.rec.event(e);
+        }
+        self.rec.end();
+        let kk = if k > 1 { k * k } else { 0 };
+        let ops: Vec<(Kernel, [u32; 16], u32)> = self
+            .rec
+            .ops
+            .iter()
+            .map(|o| {
+                let mut p = o.p;
+                if matches!(o.kernel, Kernel::Upload | Kernel::Copy) {
+                    p[15] = kk;
+                }
+                (o.kernel, p, o.groups)
+            })
+            .collect();
+        self.stats = (self.rec.stat_batches, self.rec.stat_prims, ops.len() as u32);
+        if ops.is_empty() {
+            return;
+        }
+        let dev = self.core.device.clone();
+        let mut changed = false;
+        changed |= ensure(
+            &dev,
+            &mut self.prims,
+            self.rec.prims.len() as u64 * 4,
+            STORAGE,
+            "gs prims",
+        );
+        changed |= ensure(
+            &dev,
+            &mut self.ctxs,
+            self.rec.ctxs.len() as u64 * 4,
+            STORAGE,
+            "gs ctxs",
+        );
+        changed |= ensure(
+            &dev,
+            &mut self.stream,
+            self.rec.stream.len() as u64 * 4 + 16,
+            STORAGE,
+            "gs stream",
+        );
+        // CLUT slots: keep slot 0 (the palette carried in) when growing.
+        let need = (self.rec.clut_slot as u64 + 1) * 2048;
+        let mut enc =
+            dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs") });
+        if self.cluts.as_ref().is_none_or(|s| s.cap < need) {
+            let old = self.cluts.take();
+            ensure(&dev, &mut self.cluts, need, STORAGE, "gs cluts");
+            if let Some(o) = old {
+                enc.copy_buffer_to_buffer(&o.buf, 0, buf(&self.cluts), 0, 2048);
+            }
+            changed = true;
+        }
+        if changed {
+            self.bind = None;
+        }
+        let q = &self.core.queue;
+        q.write_buffer(buf(&self.prims), 0, bytes(&self.rec.prims));
+        q.write_buffer(buf(&self.ctxs), 0, bytes(&self.rec.ctxs));
+        q.write_buffer(buf(&self.stream), 0, bytes(&self.rec.stream));
+        if ensure(
+            &dev,
+            &mut self.params,
+            ops.len() as u64 * OP_STRIDE,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            "gs op params",
+        ) {
+            self.bind = None;
+        }
+        if self.bind.is_none() {
+            self.rebind();
+        }
+        self.op_words.clear();
+        for (_, p, _) in &ops {
+            let mut slot = [0u8; OP_STRIDE as usize];
+            slot[..64].copy_from_slice(bytes(p));
+            self.op_words.extend_from_slice(&slot);
+        }
+        self.core
+            .queue
+            .write_buffer(buf(&self.params), 0, &self.op_words);
+        self.encode(&mut enc, &ops);
+        if self.rec.clut_slot > 0 {
+            // The last palette becomes slot 0 for the next submit.
+            enc.copy_buffer_to_buffer(
+                buf(&self.cluts),
+                self.rec.clut_slot as u64 * 2048,
+                &self.clut_tmp,
+                0,
+                2048,
+            );
+            enc.copy_buffer_to_buffer(&self.clut_tmp, 0, buf(&self.cluts), 0, 2048);
+        }
+        self.core.queue.submit([enc.finish()]);
+    }
+
+    fn read_buffer(&self, src: &wgpu::Buffer, dst: &wgpu::Buffer, size: u64) -> Vec<u8> {
+        let dev = &self.core.device;
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gs read"),
+        });
+        enc.copy_buffer_to_buffer(src, 0, dst, 0, size);
+        self.core.queue.submit([enc.finish()]);
+        let slice = dst.slice(..size);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+        let out = slice
+            .get_mapped_range()
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|_| vec![0; size as usize]);
+        dst.unmap();
+        out
+    }
+
+    /// Native local memory as the game sees it (waits for the GPU): the
+    /// sync point for local -> host transfers and savestates.
+    pub fn read_back(&mut self) -> Vec<u8> {
+        self.read_buffer(&self.nat, &self.rb_native, MEM_SIZE as u64)
+    }
+
+    /// Every sample plane (k > 1), word w of plane j at w * k * k + j.
+    #[cfg(test)]
+    pub(crate) fn read_planes(&mut self) -> Vec<u32> {
+        let size = him_size(self.k);
+        let rb = self.core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gs planes read back"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let b = self.read_buffer(&self.him, &rb, size);
+        b.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// The CLUT buffer (waits for the GPU).
+    pub fn read_clut(&mut self) -> ClutBuf {
+        let b = self.read_buffer(buf(&self.cluts), &self.rb_clut, 2048);
+        let mut c = [0u16; 512];
+        for (i, e) in c.iter_mut().enumerate() {
+            *e = u16::from_le_bytes([b[i * 4], b[i * 4 + 1]]);
+        }
+        c
+    }
+
+    /// Writes local memory and the CLUT back into `gs` (before the EE
+    /// reads GS memory, a savestate, a dump).
+    pub fn sync_to(&mut self, gs: &mut Gs) {
+        gs.mem = self.read_back();
+        gs.clut = self.read_clut();
+    }
+
+    // ------------------------------------------------------ presentation
+
+    fn present_bind(&mut self) {
+        let dev = &self.core.device;
+        fn entry(b: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry {
+                binding: b,
+                resource: buf.as_entire_binding(),
+            }
+        }
+        let e = entry;
+        let mk = |src: &wgpu::Buffer, dst: &wgpu::Buffer| {
+            dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gs present"),
+                layout: &self.core.present_bgl,
+                entries: &[
+                    e(0, &self.nat),
+                    e(1, &self.him),
+                    e(2, &self.core.tabs),
+                    e(3, src),
+                    e(4, dst),
+                    e(5, buf(&self.prev)),
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: buf(&self.pparams),
+                            offset: 0,
+                            size: wgpu::BufferSize::new(PP_BYTES),
+                        }),
+                    },
+                ],
+            })
+        };
+        let (a, b) = (buf(&self.pics[0]), buf(&self.pics[1]));
+        self.pbind = Some([mk(b, a), mk(a, b)]);
+    }
+
+    /// Starts the PCRTC picture of this vertical blank (and the filters):
+    /// returns at once; false when no circuit is on.
+    pub fn present(&mut self, c: &Crtc, o: &PresentOpts) -> bool {
+        let l = present::layout(c);
+        if l.w == 0 || l.h == 0 {
+            return false;
+        }
+        let k = self.k;
+        let (w, h) = ((l.w * k) as usize, (l.h * k) as usize);
+        let deint = c.interlaced() && o.deinterlace != Deinterlace::Off;
+        let dh = present::deint_height(h, c.field_mode(), o.deinterlace, c.interlaced());
+        let (ow, oh) = match o.out_size {
+            Some((a, b)) if a > 0 && b > 0 => (a as usize, b as usize),
+            _ => (w, dh),
+        };
+        let resize = (ow, oh) != (w, dh);
+        let most = (w * dh).max(ow * oh).max(w * h) as u64 * 4;
+        let dev = self.core.device.clone();
+        let mut changed = self.pbind.is_none();
+        for (i, label) in ["gs picture a", "gs picture b"].into_iter().enumerate() {
+            changed |= ensure(&dev, &mut self.pics[i], most, STORAGE, label);
+        }
+        changed |= ensure(
+            &dev,
+            &mut self.prev,
+            (w * h) as u64 * 4,
+            STORAGE,
+            "gs previous picture",
+        );
+        changed |= ensure(
+            &dev,
+            &mut self.pparams,
+            4 * OP_STRIDE,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            "gs present params",
+        );
+        if changed {
+            self.present_bind();
+            self.prev_dims = (0, 0);
+        }
+        // Params: 0 pcrtc, 1 deint, 2 resample, 3 post.
+        let mut pp = vec![0u8; 4 * OP_STRIDE as usize];
+        let mut put = |slot: usize, words: &[u32]| {
+            let b = bytes(words);
+            pp[slot * OP_STRIDE as usize..slot * OP_STRIDE as usize + b.len()].copy_from_slice(b);
+        };
+        let pm = super::regs::Pmode::from(c.pmode);
+        let mut pc = [0u32; 48];
+        pc[..13].copy_from_slice(&[
+            l.w,
+            l.h,
+            k,
+            l.x0,
+            l.y0,
+            l.hu,
+            l.vu,
+            pm.en1 as u32,
+            pm.en2 as u32,
+            pm.slbg as u32,
+            pm.mmod as u32,
+            pm.alp,
+            c.bgcolor as u32,
+        ]);
+        for (ci, (fb, d)) in [(c.dispfb1, c.display1), (c.dispfb2, c.display2)]
+            .into_iter()
+            .enumerate()
+        {
+            let fb = super::regs::Dispfb::from(fb);
+            let mut d = super::regs::Display::from(d);
+            d.magv = (d.magv + 1) * super::pcrtc::field_factor(c.smode2) - 1;
+            pc[16 + 11 * ci..27 + 11 * ci].copy_from_slice(&[
+                d.dx, d.dy, d.magh, d.magv, d.dw, d.dh, fb.fbp, fb.fbw, fb.psm, fb.dbx, fb.dby,
+            ]);
+        }
+        put(0, &pc);
+        put(
+            1,
+            &[
+                w as u32,
+                h as u32,
+                dh as u32,
+                present::deint_mode(o.deinterlace),
+                c.field_mode() as u32,
+                c.odd as u32,
+                o.field_offset as u32,
+            ],
+        );
+        put(
+            2,
+            &[w as u32, dh as u32, ow as u32, oh as u32, o.smooth as u32],
+        );
+        let (kind, st) = match o.post {
+            Post::None => (0, 0),
+            Post::Aa => (1, 0),
+            Post::Sharpen(s) => (2, s as u32),
+        };
+        put(3, &[ow as u32, oh as u32, kind, st]);
+        self.core.queue.write_buffer(buf(&self.pparams), 0, &pp);
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gs present"),
+        });
+        let binds = self.pbind.clone().expect("present binds");
+        let g8 = |n: usize| (n as u32).div_ceil(8);
+        // `cur`: index of the picture buffer holding the latest result.
+        let mut cur = 0usize;
+        let pass = |enc: &mut wgpu::CommandEncoder,
+                    pipe: &wgpu::ComputePipeline,
+                    bind: &wgpu::BindGroup,
+                    slot: u64,
+                    gx: u32,
+                    gy: u32| {
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gs present"),
+                timestamp_writes: None,
+            });
+            p.set_pipeline(pipe);
+            p.set_bind_group(0, bind, &[(slot * OP_STRIDE) as u32]);
+            p.dispatch_workgroups(gx, gy, 1);
+        };
+        // binds[0]: src b -> dst a; binds[1]: src a -> dst b.
+        pass(&mut enc, &self.core.k_pcrtc, &binds[0], 0, g8(w), g8(h));
+        let raw = (w * h) as u64 * 4;
+        if deint {
+            if self.prev_dims != (w, h) {
+                enc.copy_buffer_to_buffer(buf(&self.pics[0]), 0, buf(&self.prev), 0, raw);
+            }
+            pass(&mut enc, &self.core.k_deint, &binds[1], 1, g8(w), g8(dh));
+            cur = 1;
+        }
+        enc.copy_buffer_to_buffer(buf(&self.pics[0]), 0, buf(&self.prev), 0, raw);
+        self.prev_dims = (w, h);
+        if resize {
+            pass(
+                &mut enc,
+                &self.core.k_resample,
+                &binds[1 - cur],
+                2,
+                g8(ow),
+                g8(oh),
+            );
+            cur = 1 - cur;
+        }
+        if o.post != Post::None {
+            pass(
+                &mut enc,
+                &self.core.k_post,
+                &binds[1 - cur],
+                3,
+                g8(ow),
+                g8(oh),
+            );
+            cur = 1 - cur;
+        }
+        let size = (ow * oh) as u64 * 4;
+        let rb = match self.spare.iter().position(|s| s.1 >= size) {
+            Some(i) => self.spare.swap_remove(i).0,
+            None => dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gs picture read back"),
+                size: size.max(256),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        };
+        enc.copy_buffer_to_buffer(buf(&self.pics[cur]), 0, &rb, 0, size);
+        self.core.queue.submit([enc.finish()]);
+        let mapped = Arc::new(AtomicBool::new(false));
+        let m2 = mapped.clone();
+        rb.slice(..size).map_async(wgpu::MapMode::Read, move |_| {
+            m2.store(true, Ordering::Release)
+        });
+        self.pending.push_back(Pending {
+            buf: rb,
+            w: ow,
+            h: oh,
+            k,
+            mapped,
+        });
+        // At most two pictures in flight: older ones are waited for.
+        while self.pending.len() > 2 {
+            let _ = self.finish();
+        }
+        true
+    }
+
+    /// Pictures started by `present` and not collected yet.
+    pub fn in_flight(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Whether `finish` would return without waiting.
+    pub fn ready(&mut self) -> bool {
+        let _ = self.core.device.poll(wgpu::PollType::Poll);
+        self.pending
+            .front()
+            .is_some_and(|p| p.mapped.load(Ordering::Acquire))
+    }
+
+    /// The oldest picture in flight (waits for the GPU); None when none.
+    pub fn finish(&mut self) -> Option<Picture> {
+        let p = self.pending.pop_front()?;
+        if !p.mapped.load(Ordering::Acquire) {
+            let _ = self.core.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let n = p.w * p.h;
+        let mut px = vec![0u32; n];
+        {
+            let slice = p.buf.slice(..(n * 4) as u64);
+            if let Ok(v) = slice.get_mapped_range() {
+                for (d, s) in px.iter_mut().zip(v.chunks_exact(4)) {
+                    *d = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                }
+            }
+        }
+        p.buf.unmap();
+        let cap = p.buf.size();
+        if self.spare.len() < 4 {
+            self.spare.push((p.buf, cap));
+        }
+        Some(Picture {
+            pixels: Arc::new(px),
+            w: p.w,
+            h: p.h,
+            k: p.k,
+        })
+    }
+
+    /// The newest finished picture without waiting (older finished ones
+    /// are dropped); None while the GPU is still on it.
+    pub fn take_picture(&mut self) -> Option<Picture> {
+        let mut out = None;
+        while self.ready() {
+            out = self.finish();
+        }
+        out
+    }
+}

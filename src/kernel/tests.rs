@@ -1,0 +1,950 @@
+//! Kernel tests: small EE programs (hand-assembled, packed into ELF
+//! files) booted with `Ps2::load_elf` / `Ps2::load` on the HLE kernel and
+//! IOP. The helpers here are shared with the IOP HLE tests.
+
+use super::*;
+use crate::Ps2;
+
+// ---- EE assembler -----------------------------------------------------------
+
+pub(crate) const V0: u32 = 2;
+pub(crate) const V1: u32 = 3;
+pub(crate) const A0: u32 = 4;
+pub(crate) const A1: u32 = 5;
+pub(crate) const A2: u32 = 6;
+pub(crate) const A3: u32 = 7;
+pub(crate) const T0: u32 = 8;
+pub(crate) const T1: u32 = 9;
+pub(crate) const T2: u32 = 10;
+pub(crate) const S0: u32 = 16;
+pub(crate) const S1: u32 = 17;
+pub(crate) const S2: u32 = 18;
+pub(crate) const S3: u32 = 19;
+pub(crate) const RA: u32 = 31;
+
+pub(crate) struct Asm {
+    pub code: Vec<u32>,
+}
+
+impl Asm {
+    pub fn new() -> Self {
+        Asm { code: Vec::new() }
+    }
+    pub fn i(&mut self, op: u32, rs: u32, rt: u32, imm: i32) {
+        self.code
+            .push(op << 26 | rs << 21 | rt << 16 | (imm as u32 & 0xFFFF));
+    }
+    pub fn r(&mut self, rs: u32, rt: u32, rd: u32, sa: u32, funct: u32) {
+        self.code
+            .push(rs << 21 | rt << 16 | rd << 11 | sa << 6 | funct);
+    }
+    pub fn li(&mut self, rt: u32, v: u32) {
+        self.i(0x0F, 0, rt, (v >> 16) as i32);
+        self.i(0x0D, rt, rt, (v & 0xFFFF) as i32);
+    }
+    pub fn mov(&mut self, rd: u32, rs: u32) {
+        self.r(rs, 0, rd, 0, 0x21);
+    }
+    pub fn sw(&mut self, rt: u32, base: u32, off: i32) {
+        self.i(0x2B, base, rt, off);
+    }
+    pub fn lw(&mut self, rt: u32, base: u32, off: i32) {
+        self.i(0x23, base, rt, off);
+    }
+    pub fn lq(&mut self, rt: u32, base: u32, off: i32) {
+        self.i(0x1E, base, rt, off);
+    }
+    pub fn sq(&mut self, rt: u32, base: u32, off: i32) {
+        self.i(0x1F, base, rt, off);
+    }
+    pub fn addiu(&mut self, rt: u32, rs: u32, imm: i32) {
+        self.i(0x09, rs, rt, imm);
+    }
+    pub fn here(&self) -> usize {
+        self.code.len()
+    }
+    /// Branch (BEQ 4 / BNE 5) to instruction index `to`, NOP delay slot.
+    pub fn br(&mut self, op: u32, rs: u32, rt: u32, to: usize) {
+        let off = to as i32 - (self.here() as i32 + 1);
+        self.i(op, rs, rt, off);
+        self.code.push(0);
+    }
+    /// `b .`
+    pub fn spin(&mut self) {
+        let h = self.here();
+        self.br(4, 0, 0, h);
+    }
+    pub fn jr(&mut self, rs: u32) {
+        self.r(rs, 0, 0, 0, 8);
+        self.code.push(0);
+    }
+    pub fn sys(&mut self, n: i32) {
+        self.li(V1, n as u32);
+        self.code.push(0xC);
+    }
+    /// Appends register `v` to the log at [`LOG`] (count at +0, entries
+    /// from +4). Uses t0-t2.
+    pub fn log(&mut self, v: u32) {
+        self.li(T0, LOG);
+        self.lw(T1, T0, 0);
+        self.r(0, T1, T2, 2, 0); // sll t2, t1, 2
+        self.r(T2, T0, T2, 0, 0x21); // addu t2, t2, t0
+        self.sw(v, T2, 4);
+        self.addiu(T1, T1, 1);
+        self.sw(T1, T0, 0);
+    }
+    pub fn log_imm(&mut self, v: u32) {
+        self.li(S3, v);
+        self.log(S3);
+    }
+    pub fn bytes(&self) -> Vec<u8> {
+        self.code.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+}
+
+pub(crate) const BASE: u32 = 0x0010_0000;
+pub(crate) const LOG: u32 = 0x0020_0000;
+pub(crate) const PARAM: u32 = 0x0021_0000;
+pub(crate) const STACKS: u32 = 0x0030_0000;
+
+/// An executable: one PT_LOAD segment from [`BASE`] holding the routines
+/// at their addresses (+ `bss` zero bytes), entry = the first one.
+pub(crate) fn elf(parts: &[(u32, &Asm)], bss: u32) -> Vec<u8> {
+    let end = parts
+        .iter()
+        .map(|(a, p)| a + 4 * p.code.len() as u32)
+        .max()
+        .unwrap();
+    let mut img = vec![0u8; (end - BASE) as usize];
+    for (a, p) in parts {
+        let o = (a - BASE) as usize;
+        let b = p.bytes();
+        img[o..o + b.len()].copy_from_slice(&b);
+    }
+    let mut f = vec![0u8; 0x100];
+    f[..4].copy_from_slice(b"\x7FELF");
+    f[4] = 1;
+    f[5] = 1;
+    f[6] = 1;
+    f[16..18].copy_from_slice(&2u16.to_le_bytes());
+    f[18..20].copy_from_slice(&8u16.to_le_bytes());
+    f[20..24].copy_from_slice(&1u32.to_le_bytes());
+    f[24..28].copy_from_slice(&parts[0].0.to_le_bytes());
+    f[28..32].copy_from_slice(&52u32.to_le_bytes());
+    f[40..42].copy_from_slice(&52u16.to_le_bytes());
+    f[42..44].copy_from_slice(&32u16.to_le_bytes());
+    f[44..46].copy_from_slice(&1u16.to_le_bytes());
+    let ph = [
+        1u32,
+        0x100,
+        BASE,
+        BASE,
+        img.len() as u32,
+        img.len() as u32 + bss,
+        7,
+        16,
+    ];
+    for (i, v) in ph.iter().enumerate() {
+        f[52 + 4 * i..56 + 4 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    f.extend(img);
+    f
+}
+
+// ---- synthetic disc -------------------------------------------------------------
+
+fn dir_record(name: &[u8], lba: u32, size: u32, dir: bool) -> Vec<u8> {
+    let mut len = 33 + name.len();
+    if len % 2 == 1 {
+        len += 1;
+    }
+    let mut r = vec![0u8; len];
+    r[0] = len as u8;
+    r[2..6].copy_from_slice(&lba.to_le_bytes());
+    r[6..10].copy_from_slice(&lba.to_be_bytes());
+    r[10..14].copy_from_slice(&size.to_le_bytes());
+    r[14..18].copy_from_slice(&size.to_be_bytes());
+    r[25] = if dir { 2 } else { 0 };
+    r[32] = name.len() as u8;
+    r[33..].iter_mut().zip(name).for_each(|(d, s)| *d = *s);
+    r
+}
+
+/// A temporary 2048-byte-sector ISO 9660 image with the given root files
+/// (each from its own sector, LBA 24 on); removed on drop.
+pub(crate) struct TempIso {
+    pub path: std::path::PathBuf,
+    /// (name, first LBA) of every file.
+    pub lbas: Vec<(String, u32)>,
+}
+
+impl Drop for TempIso {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub(crate) fn temp_iso(tag: &str, files: &[(&str, Vec<u8>)]) -> TempIso {
+    let mut lba = 24u32;
+    let mut place = Vec::new();
+    for (n, d) in files {
+        place.push((n.to_string(), lba, d.len() as u32));
+        lba += (d.len() as u32).div_ceil(2048).max(1);
+    }
+    let sectors = lba + 8;
+    let mut img = vec![0u8; sectors as usize * 2048];
+    let mut pvd = vec![0u8; 2048];
+    pvd[0] = 1;
+    pvd[1..6].copy_from_slice(b"CD001");
+    pvd[6] = 1;
+    pvd[80..84].copy_from_slice(&sectors.to_le_bytes());
+    pvd[84..88].copy_from_slice(&sectors.to_be_bytes());
+    pvd[156..190].copy_from_slice(&dir_record(&[0], 20, 2048, true)[..34]);
+    img[16 * 2048..17 * 2048].copy_from_slice(&pvd);
+    img[17 * 2048..17 * 2048 + 7].copy_from_slice(b"\xFFCD001\x01");
+    let mut root = Vec::new();
+    root.extend(dir_record(&[0], 20, 2048, true));
+    root.extend(dir_record(&[1], 20, 2048, true));
+    for (n, l, s) in &place {
+        root.extend(dir_record(format!("{n};1").as_bytes(), *l, *s, false));
+    }
+    img[20 * 2048..20 * 2048 + root.len()].copy_from_slice(&root);
+    for ((_, d), (_, l, _)) in files.iter().zip(&place) {
+        let o = *l as usize * 2048;
+        img[o..o + d.len()].copy_from_slice(d);
+    }
+    let path = std::env::temp_dir().join(format!("aruanps2-{}-{tag}.iso", std::process::id()));
+    std::fs::write(&path, &img).unwrap();
+    TempIso {
+        path,
+        lbas: place.into_iter().map(|(n, l, _)| (n, l)).collect(),
+    }
+}
+
+// ---- helpers ---------------------------------------------------------------
+
+pub(crate) fn rd(p: &Ps2, a: u32) -> u32 {
+    u32::from_le_bytes(p.bus.ram[a as usize..a as usize + 4].try_into().unwrap())
+}
+
+pub(crate) fn wr(p: &mut Ps2, a: u32, v: u32) {
+    p.bus.ram[a as usize..a as usize + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+pub(crate) fn log_of(p: &Ps2) -> Vec<u32> {
+    let n = rd(p, LOG).min(64);
+    (0..n).map(|i| rd(p, LOG + 4 + 4 * i)).collect()
+}
+
+pub(crate) fn halted(p: &Ps2) -> bool {
+    p.debug_report().contains("HALTED")
+}
+
+/// CreateThread parameters at `at`: function, stack (4 KiB), priority.
+fn thread_param(a: &mut Asm, at: u32, func: u32, stack: u32, prio: u32) {
+    a.li(T0, at);
+    a.sw(0, T0, 0);
+    a.li(T1, func);
+    a.sw(T1, T0, 4);
+    a.li(T1, stack);
+    a.sw(T1, T0, 8);
+    a.li(T1, 0x1000);
+    a.sw(T1, T0, 12);
+    a.sw(0, T0, 16);
+    a.li(T1, prio);
+    a.sw(T1, T0, 20);
+    a.sw(T1, T0, 24);
+}
+
+/// A thread function: logs its argument, returns (= ExitThread).
+fn log_arg_fn() -> Asm {
+    let mut f = Asm::new();
+    f.log(A0);
+    f.jr(RA);
+    f
+}
+
+// ---- tests ------------------------------------------------------------------
+
+#[test]
+fn threads_run_in_priority_order() {
+    let f = log_arg_fn();
+    let fa = BASE + 0x1000;
+    let mut m = Asm::new();
+    thread_param(&mut m, PARAM, fa, STACKS, 10);
+    m.li(A0, PARAM);
+    m.sys(0x20);
+    m.mov(S0, V0);
+    thread_param(&mut m, PARAM, fa, STACKS + 0x1000, 5);
+    m.li(A0, PARAM);
+    m.sys(0x20);
+    m.mov(S1, V0);
+    m.mov(A0, S0);
+    m.li(A1, 0xA);
+    m.sys(0x22);
+    m.mov(A0, S1);
+    m.li(A1, 0xB);
+    m.sys(0x22);
+    // Main (priority 0) keeps running until it lowers itself.
+    m.log_imm(0xC);
+    m.li(A0, 0);
+    m.li(A1, 20);
+    m.sys(0x29);
+    m.log_imm(0xD);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (fa, &f)], 0)).unwrap();
+    p.run_frame();
+    assert!(!halted(&p), "{}", p.debug_report());
+    assert_eq!(log_of(&p), vec![0xC, 0xB, 0xA, 0xD]);
+}
+
+#[test]
+fn semaphores_block_and_wake_with_preemption() {
+    // Thread T (priority 10): log 2, SignalSema, log 4, exit.
+    let mut t = Asm::new();
+    t.mov(S0, A0);
+    t.log_imm(2);
+    t.mov(A0, S0);
+    t.sys(0x42);
+    t.log_imm(4);
+    t.jr(RA);
+    let ta = BASE + 0x1000;
+    let mut m = Asm::new();
+    m.li(T0, PARAM + 0x100);
+    m.sw(0, T0, 0); // count
+    m.li(T1, 1);
+    m.sw(T1, T0, 4); // max
+    m.sw(0, T0, 8); // init 0
+    m.li(A0, PARAM + 0x100);
+    m.sys(0x40);
+    m.mov(S2, V0);
+    thread_param(&mut m, PARAM, ta, STACKS, 10);
+    m.li(A0, PARAM);
+    m.sys(0x20);
+    m.mov(A0, V0);
+    m.mov(A1, S2);
+    m.sys(0x22);
+    m.log_imm(1);
+    m.mov(A0, S2);
+    m.sys(0x44); // blocks: T runs
+    m.mov(S1, V0);
+    m.log(S1); // WaitSema returns the id
+    m.sys(0x32); // SleepThread: T finishes
+    m.log_imm(5);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (ta, &t)], 0)).unwrap();
+    p.run_frame();
+    let l = log_of(&p);
+    // 1; T logs 2 and signals; main (priority 0) preempts at once and
+    // logs the sema id; main sleeps, T logs 4 and exits; 5 never comes.
+    assert_eq!(l.len(), 4, "{l:X?}");
+    assert_eq!([l[0], l[1], l[3]], [1, 2, 4]);
+    assert!(l[2] >= 1, "WaitSema returned {}", l[2] as i32);
+}
+
+#[test]
+fn full_128_bit_context_survives_a_thread_switch() {
+    const VAL: u32 = 0x0022_0000;
+    const OTHER: u32 = 0x0022_0010;
+    const OUT: u32 = 0x0022_0020;
+    let mut t = Asm::new();
+    t.li(T0, OTHER);
+    t.lq(S3, T0, 0);
+    t.sys(0x42); // SignalSema(a0)
+    t.jr(RA);
+    let ta = BASE + 0x1000;
+    let mut m = Asm::new();
+    m.li(T0, PARAM + 0x100);
+    m.sw(0, T0, 8);
+    m.li(T1, 1);
+    m.sw(T1, T0, 4);
+    m.li(A0, PARAM + 0x100);
+    m.sys(0x40);
+    m.mov(S2, V0);
+    thread_param(&mut m, PARAM, ta, STACKS, 10);
+    m.li(A0, PARAM);
+    m.sys(0x20);
+    m.mov(A0, V0);
+    m.mov(A1, S2);
+    m.sys(0x22);
+    m.li(T0, VAL);
+    m.lq(S3, T0, 0);
+    m.mov(A0, S2);
+    m.sys(0x44);
+    m.li(T0, OUT);
+    m.sq(S3, T0, 0);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (ta, &t)], 0)).unwrap();
+    let val = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
+    for (a, v) in [(VAL, val), (OTHER, 0xDEADu128)] {
+        p.bus.ram[a as usize..a as usize + 16].copy_from_slice(&v.to_le_bytes());
+    }
+    p.run_frame();
+    let out = u128::from_le_bytes(
+        p.bus.ram[OUT as usize..OUT as usize + 16]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(out, val);
+}
+
+/// Handler: counts calls at `at`, keeps its cause / argument.
+fn counting_handler(at: u32) -> Asm {
+    let mut h = Asm::new();
+    h.li(T0, at);
+    h.lw(T1, T0, 0);
+    h.addiu(T1, T1, 1);
+    h.sw(T1, T0, 0);
+    h.sw(A0, T0, 4);
+    h.sw(A1, T0, 8);
+    h.li(V0, 0);
+    h.jr(RA);
+    h
+}
+
+#[test]
+fn intc_handlers_run_on_the_ee_for_every_vblank() {
+    const CNT: u32 = 0x0023_0000;
+    let h = counting_handler(CNT);
+    let ha = BASE + 0x1000;
+    let mut m = Asm::new();
+    m.li(A0, 2); // INTC_VBLANK_S
+    m.li(A1, ha);
+    m.li(A2, 0);
+    m.li(A3, 0x55);
+    m.sys(0x10);
+    m.li(A0, 2);
+    m.sys(0x14);
+    m.mov(S0, V0);
+    m.log(S0);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (ha, &h)], 0)).unwrap();
+    for _ in 0..3 {
+        p.run_frame();
+    }
+    // The handler of the third VBON runs right after run_frame returns.
+    p.run_cycles(10_000);
+    assert_eq!(log_of(&p), vec![1], "_EnableIntc reports a change");
+    assert_eq!(rd(&p, CNT), 3);
+    assert_eq!(rd(&p, CNT + 4), 2);
+    assert_eq!(rd(&p, CNT + 8), 0x55);
+    assert_eq!(p.bus.intc.events & (1 << 2), 0, "the kernel took VBON");
+    assert_ne!(
+        p.bus.intc.stat & (1 << 2),
+        0,
+        "I_STAT is left to the game"
+    );
+}
+
+#[test]
+fn a_game_can_poll_vbon_while_its_vbon_handler_runs() {
+    // Measured (Silent Hill 2, Cold Fear): with a VBON handler installed
+    // and interrupts on, the game clears VBON in I_STAT and polls it.
+    const CNT: u32 = 0x0023_0000;
+    let h = counting_handler(CNT);
+    let ha = BASE + 0x1000;
+    let mut m = Asm::new();
+    m.li(A0, 2);
+    m.li(A1, ha);
+    m.li(A2, 0);
+    m.li(A3, 0);
+    m.sys(0x10);
+    m.li(A0, 2);
+    m.sys(0x14);
+    m.li(T0, 0xB000_F000);
+    m.li(T1, 4);
+    m.sw(T1, T0, 0); // clear VBON
+    let top = m.here();
+    m.lw(T2, T0, 0);
+    m.i(0x0C, T2, T2, 4); // andi t2, t2, 4
+    m.br(4, T2, 0, top); // beq t2, zero, top
+    m.log_imm(0x77);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (ha, &h)], 0)).unwrap();
+    p.run_frame();
+    p.run_frame();
+    p.run_cycles(10_000);
+    assert!(!halted(&p), "{}", p.debug_report());
+    assert_eq!(log_of(&p), vec![0x77], "the poll saw VBON");
+    assert!(rd(&p, CNT) >= 1, "and the handler ran");
+}
+
+#[test]
+fn alarm_wakes_a_sleeping_thread() {
+    // Callback: logs its alarm id, iWakeupThread(1), returns.
+    let mut cb = Asm::new();
+    cb.log(A0);
+    cb.li(A0, 1);
+    cb.sys(-0x34);
+    cb.jr(RA);
+    let ca = BASE + 0x1000;
+    let mut m = Asm::new();
+    m.li(A0, 20); // H-lines
+    m.li(A1, ca);
+    m.li(A2, 0);
+    m.sys(0x18);
+    m.sys(0x32);
+    m.log_imm(0x77);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (ca, &cb)], 0)).unwrap();
+    p.run_cycles(10 * ALARM_LINE_CYCLES);
+    assert_eq!(log_of(&p), Vec::<u32>::new(), "not due yet");
+    p.run_cycles(20 * ALARM_LINE_CYCLES);
+    let l = log_of(&p);
+    assert_eq!(l.len(), 2, "{l:X?}");
+    assert!(l[0] >= 1, "alarm id");
+    assert_eq!(l[1], 0x77);
+}
+
+#[test]
+fn set_syscall_installs_handlers_in_the_table_games_find_in_kernel_memory() {
+    // A replacement syscall 0x5A: returns a0 + 0x1234.
+    let mut h = Asm::new();
+    h.addiu(V0, A0, 0x1234);
+    h.jr(RA);
+    let ha = BASE + 0x1000;
+    let hb = BASE + 0x1100;
+    let mut m = Asm::new();
+    m.li(A0, 0x5A);
+    m.li(A1, ha);
+    m.sys(0x74);
+    m.li(A0, 1);
+    m.sys(0x5A);
+    m.mov(S0, V0);
+    m.log(S0);
+    // An alarm number is installed like any other.
+    m.li(A0, 0x18);
+    m.li(A1, ha);
+    m.sys(0x74);
+    // The measured search: install a function as syscall 0x83, then read
+    // kernel memory word by word from 0x8000_0000 until it shows up.
+    m.li(A0, 0x83);
+    m.li(A1, hb);
+    m.sys(0x74);
+    m.li(T0, 0x8000_0000);
+    let top = m.here();
+    m.lw(T1, T0, 0);
+    m.addiu(T0, T0, 4);
+    m.li(T2, hb);
+    m.br(5, T1, T2, top); // bne t1, t2, top
+    m.addiu(T0, T0, -4);
+    m.mov(S0, T0);
+    m.log(S0);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (ha, &h)], 0)).unwrap();
+    p.run_frame();
+    assert!(!halted(&p), "{}", p.debug_report());
+    assert_eq!(rd(&p, K_SYSTAB + 4 * 0x5A), ha);
+    assert_eq!(rd(&p, K_SYSTAB + 4 * 0x18), ha);
+    assert_eq!(rd(&p, K_SYSTAB + 4 * 0x20), 0, "built-in calls hold 0");
+    assert_eq!(
+        log_of(&p),
+        vec![0x1235, 0x8000_0000 | (K_SYSTAB + 4 * 0x83)]
+    );
+}
+
+#[test]
+fn timer3_interrupts_call_the_installed_alarm_dispatcher() {
+    // The games' alarm code: SetSyscall(T3_DISPATCH_SLOT, f), then timer 3
+    // on H-BLANKs with a compare interrupt. The kernel owns the TIM3 line
+    // and calls `f` like an INTC handler (measured: Virtua Fighter 4).
+    const CNT: u32 = 0x0023_0000;
+    let h = counting_handler(CNT);
+    let ha = BASE + 0x1000;
+    let t3 = 0xB000_0000 | (crate::timer::T_BASE + 3 * crate::timer::T_STRIDE);
+    let mut m = Asm::new();
+    m.li(A0, T3_DISPATCH_SLOT);
+    m.li(A1, ha);
+    m.sys(0x74);
+    m.li(T0, t3);
+    m.li(T1, 20);
+    m.sw(T1, T0, crate::timer::T_COMP as i32);
+    m.li(T1, 3 | crate::timer::ZRET | crate::timer::CUE | crate::timer::CMPE);
+    m.sw(T1, T0, crate::timer::T_MODE as i32);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (ha, &h)], 0)).unwrap();
+    p.run_frame();
+    p.run_frame();
+    assert!(!halted(&p), "{}", p.debug_report());
+    assert_ne!(p.bus.intc.mask & 1 << intc::INT_TIM3, 0, "TIM3 unmasked");
+    assert!(rd(&p, CNT) >= 10, "dispatcher calls: {}", rd(&p, CNT));
+    assert_eq!(rd(&p, CNT + 4), intc::INT_TIM3, "a0 = the cause");
+}
+
+#[test]
+fn installed_syscalls_run_in_kernel_mode_for_user_mode_callers() {
+    // An installed handler in kseg0, called from user mode (the games'
+    // alarm callbacks run in user mode and end with such a syscall,
+    // measured: Virtua Fighter 4). The caller's mode comes back after.
+    let mut h = Asm::new();
+    h.addiu(V0, A0, 0x1234);
+    h.jr(RA);
+    let ha = BASE + 0x1000;
+    let mut m = Asm::new();
+    m.li(A0, 0x5A);
+    m.li(A1, 0x8000_0000 | ha);
+    m.sys(0x74);
+    m.code.push(0x4000_0000 | T0 << 16 | 12 << 11); // mfc0 t0, Status
+    m.i(0x0D, T0, T0, status::KSU_USER as i32); // ori t0, t0, KSU_USER
+    m.code.push(0x4080_0000 | T0 << 16 | 12 << 11); // mtc0 t0, Status
+    m.li(A0, 1);
+    m.sys(0x5A);
+    m.mov(S0, V0);
+    m.log(S0);
+    m.code.push(0x4000_0000 | S0 << 16 | 12 << 11); // mfc0 s0, Status
+    m.i(0x0C, S0, S0, status::KSU as i32); // andi s0, s0, KSU
+    m.log(S0);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (ha, &h)], 0)).unwrap();
+    p.run_frame();
+    assert!(!halted(&p), "{}", p.debug_report());
+    assert_eq!(log_of(&p), vec![0x1235, status::KSU_USER]);
+}
+
+#[test]
+fn set_vsync_flag_writes_once_at_the_next_vblank() {
+    // Games point SetVSyncFlag at locals of the function that waits; a
+    // write at a later V-blank lands in whatever frame uses that stack
+    // memory then (measured: Virtua Fighter 4, Contra).
+    let mut m = Asm::new();
+    m.li(A0, PARAM);
+    m.li(A1, PARAM + 8);
+    m.sys(0x73);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m)], 0)).unwrap();
+    p.run_frame();
+    assert_eq!(rd(&p, PARAM), 1, "flag set at the V-blank");
+    p.bus.write32(PARAM, 0x55);
+    p.bus.write32(PARAM + 8, 0x66);
+    p.run_frame();
+    p.run_frame();
+    assert_eq!(rd(&p, PARAM), 0x55, "no write at later V-blanks");
+    assert_eq!(rd(&p, PARAM + 8), 0x66);
+}
+
+#[test]
+fn the_tlb_maps_the_documented_segments() {
+    let mut m = Asm::new();
+    m.li(T0, 0x2024_0000); // uncached view of RAM
+    m.li(T1, 0xABCD);
+    m.sw(T1, T0, 0);
+    m.li(T0, 0x7000_0000); // scratchpad
+    m.sw(T1, T0, 0x10);
+    m.lw(S0, T0, 0x10);
+    m.log(S0);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m)], 0)).unwrap();
+    p.run_frame();
+    assert!(!halted(&p), "{}", p.debug_report());
+    assert_eq!(rd(&p, 0x0024_0000), 0xABCD);
+    assert_eq!(&p.ee.scratchpad[0x10..0x14], &0xABCDu32.to_le_bytes());
+    assert_eq!(log_of(&p), vec![0xABCD]);
+}
+
+#[test]
+fn a_fault_halts_with_a_report() {
+    let mut m = Asm::new();
+    m.li(T0, 0x0300_0000); // past the mapped RAM: TLB refill
+    m.lw(T1, T0, 0);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m)], 0)).unwrap();
+    p.run_frame();
+    let r = p.debug_report();
+    assert!(r.contains("HALTED") && r.contains("03000000"), "{r}");
+}
+
+/// Main + thread + VBON handler: a busy little system for the
+/// determinism / savestate tests. Two threads of equal priority take
+/// turns (RotateThreadReadyQueue) bumping their counters.
+fn busy_system() -> Vec<u8> {
+    const CNT: u32 = 0x0023_0000;
+    let h = counting_handler(CNT);
+    let ha = BASE + 0x1000;
+    let mut t = Asm::new();
+    t.li(S0, 0x0023_0100);
+    let lp = t.here();
+    t.lw(T1, S0, 0);
+    t.addiu(T1, T1, 1);
+    t.sw(T1, S0, 0);
+    t.li(A0, 3);
+    t.sys(0x2B);
+    t.br(4, 0, 0, lp);
+    let ta = BASE + 0x2000;
+    let mut m = Asm::new();
+    m.li(A0, 2);
+    m.li(A1, ha);
+    m.li(A2, 0);
+    m.li(A3, 0);
+    m.sys(0x10);
+    m.li(A0, 2);
+    m.sys(0x14);
+    thread_param(&mut m, PARAM, ta, STACKS, 3);
+    m.li(A0, PARAM);
+    m.sys(0x20);
+    m.mov(A0, V0);
+    m.li(A1, 0);
+    m.sys(0x22);
+    m.li(A0, 0);
+    m.li(A1, 3);
+    m.sys(0x29);
+    m.li(S0, 0x0023_0200);
+    let lp = m.here();
+    m.lw(T1, S0, 0);
+    m.addiu(T1, T1, 1);
+    m.sw(T1, S0, 0);
+    m.li(A0, 3);
+    m.sys(0x2B);
+    m.br(4, 0, 0, lp);
+    elf(&[(BASE, &m), (ha, &h), (ta, &t)], 0)
+}
+
+#[test]
+fn two_machines_with_the_kernel_run_identically() {
+    let e = busy_system();
+    let mut a = Ps2::load_elf(&e).unwrap();
+    let mut b = Ps2::load_elf(&e).unwrap();
+    for _ in 0..4 {
+        a.run_frame();
+        b.run_frame();
+    }
+    assert!(
+        rd(&a, 0x0023_0100) > 10 && rd(&a, 0x0023_0200) > 10,
+        "both threads ran"
+    );
+    assert!(rd(&a, 0x0023_0000) >= 3, "the handler ran");
+    assert!(a.save_state() == b.save_state());
+}
+
+#[test]
+fn savestate_round_trip_mid_thread() {
+    let e = busy_system();
+    let mut a = Ps2::load_elf(&e).unwrap();
+    a.run_frame();
+    a.run_cycles(123_457); // somewhere inside a thread
+    let s = a.save_state();
+    let mut b = Ps2::load_elf(&e).unwrap();
+    b.load_state(&s).unwrap();
+    assert!(b.save_state() == s);
+    for _ in 0..3 {
+        a.run_frame();
+        b.run_frame();
+    }
+    assert!(a.save_state() == b.save_state());
+    assert!(rd(&b, 0x0023_0000) >= 3);
+}
+
+#[test]
+fn kernel_state_refuses_garbage() {
+    let k = Kernel::new();
+    let mut w = Writer::new();
+    k.save(&mut w);
+    let mut k2 = Kernel::new();
+    assert!(k2.load(&mut Reader::new(&w.buf)).is_ok());
+    let mut bad = w.buf.clone();
+    bad[0] ^= 0xFF;
+    assert!(Kernel::new().load(&mut Reader::new(&bad)).is_err());
+    assert!(
+        Kernel::new()
+            .load(&mut Reader::new(&w.buf[..w.buf.len() / 2]))
+            .is_err()
+    );
+}
+
+// ---- booting from a disc ------------------------------------------------------
+
+/// Main: logs a0 at the entry, then argc and the first word of argv[0]
+/// from SetupThread's argument block, then
+/// LoadExecPS2("cdrom0:\SECOND.ELF;1").
+fn first_elf() -> Vec<u8> {
+    const ARGS: u32 = 0x0024_0000;
+    let mut m = Asm::new();
+    m.mov(S0, A0);
+    m.log(S0);
+    m.li(A0, 0);
+    m.li(A1, 0xFFFF_FFFF);
+    m.li(A2, 0x1_0000);
+    m.li(A3, ARGS);
+    m.li(T0, 0);
+    m.sys(0x3C);
+    m.li(S0, ARGS);
+    m.lw(S1, S0, 0);
+    m.log(S1);
+    m.lw(S1, S0, 4);
+    m.lw(S1, S1, 0);
+    m.log(S1);
+    m.li(A0, BASE + 0x1000);
+    m.li(A1, 0);
+    m.li(A2, 0);
+    m.sys(0x06);
+    m.spin();
+    let mut path = Asm::new();
+    for c in b"cdrom0:\\SECOND.ELF;1\0\0\0\0".chunks(4) {
+        path.code.push(u32::from_le_bytes(c.try_into().unwrap()));
+    }
+    elf(&[(BASE, &m), (BASE + 0x1000, &path)], 0)
+}
+
+/// Logs 0x5EC0; linked at 0x0040_0000.
+fn second_elf() -> Vec<u8> {
+    let mut m = Asm::new();
+    m.log_imm(0x5EC0);
+    m.spin();
+    let mut e = elf(&[(BASE, &m)], 0);
+    let v = 0x0040_0000u32;
+    e[24..28].copy_from_slice(&v.to_le_bytes());
+    e[52 + 8..52 + 12].copy_from_slice(&v.to_le_bytes());
+    e[52 + 12..52 + 16].copy_from_slice(&v.to_le_bytes());
+    e
+}
+
+#[test]
+fn disc_boot_reads_system_cnf_and_load_exec_runs_the_next_program() {
+    let cnf = b"BOOT2 = cdrom0:\\FIRST.ELF;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n".to_vec();
+    let iso = temp_iso(
+        "boot",
+        &[
+            ("SYSTEM.CNF", cnf),
+            ("FIRST.ELF", first_elf()),
+            ("SECOND.ELF", second_elf()),
+        ],
+    );
+    let mut p = Ps2::load(&iso.path).unwrap();
+    for _ in 0..3 {
+        p.run_frame();
+    }
+    assert!(!halted(&p), "{}", p.debug_report());
+    let l = log_of(&p);
+    assert_eq!(l.len(), 4, "{l:X?}\n{}", p.debug_report());
+    assert_eq!(l[0], 0, "a0 at the entry");
+    assert_eq!(l[1], 1, "argc");
+    assert_eq!(
+        l[2],
+        u32::from_le_bytes(*b"cdro"),
+        "argv[0] = the boot path"
+    );
+    assert_eq!(l[3], 0x5EC0, "the second program ran");
+    assert!(p.debug_report().contains("exec cdrom0:\\SECOND.ELF;1"));
+}
+
+#[test]
+fn bad_boot_media_are_refused() {
+    let iso = temp_iso("nocnf", &[("README.TXT", b"x".to_vec())]);
+    assert!(Ps2::load(&iso.path).is_err());
+    assert!(Ps2::load_elf(b"not an elf").is_err());
+}
+
+#[test]
+fn bios_dir_is_a_temp_folder_under_tests() {
+    let d = crate::boot::bios_dir();
+    assert!(d.starts_with(std::env::temp_dir()), "{d:?}");
+}
+
+/// An executable that sets the video mode with SetGsCrt, the display
+/// registers, and draws a 32 x 32 sprite at (100, 50) through GIF DMA
+/// (PATH3) from a packet in its own data.
+fn drawing_elf() -> Vec<u8> {
+    use crate::gs;
+    let packet_at = BASE + 0x3000;
+    let xyz = |x: u64, y: u64| (x * 16) | (y * 16) << 16;
+    let regs: Vec<(u8, u64)> = vec![
+        (gs::FRAME_1, 10 << 16),
+        (gs::SCISSOR_1, 639 << 16 | 447 << 48),
+        (gs::TEST_1, (1 << 16) | (1 << 17)),
+        (gs::ZBUF_1, 0x100 | 1 << 32),
+        (gs::XYOFFSET_1, 0),
+        (gs::PRIM, gs::PRIM_SPRITE as u64),
+        (
+            gs::RGBAQ,
+            0x8000_0000 | (0x80 << 16 | 0x40 << 8 | 0x20) as u64,
+        ),
+        (gs::XYZ2, xyz(100, 50)),
+        (gs::XYZ2, xyz(132, 82)),
+    ];
+    let mut pk = Asm::new();
+    let tag = regs.len() as u64 | 1 << 15 | 1u64 << 60;
+    pk.code.extend([tag as u32, (tag >> 32) as u32, 0xE, 0]);
+    for (r, v) in &regs {
+        pk.code.extend([*v as u32, (*v >> 32) as u32, *r as u32, 0]);
+    }
+    let qwc = pk.code.len() as u32 / 4;
+    let mut m = Asm::new();
+    m.li(A0, 1);
+    m.li(A1, 2);
+    m.li(A2, 0);
+    m.sys(0x02); // SetGsCrt(interlace, NTSC, field)
+    m.li(T1, 0xB200_0000);
+    m.li(T0, 0xFF25);
+    m.sw(T0, T1, 0x00); // PMODE
+    m.li(T0, 10 << 9);
+    m.sw(T0, T1, 0x70); // DISPFB1: FBW 10
+    m.li(T0, 3 << 23);
+    m.sw(T0, T1, 0x80); // DISPLAY1 low: MAGH 3
+    m.li(T0, 2559 | 447 << 12);
+    m.sw(T0, T1, 0x84); // DISPLAY1 high
+    m.li(T1, 0xB000_A000); // GIF DMA channel
+    m.li(T0, packet_at);
+    m.sw(T0, T1, 0x10);
+    m.li(T0, qwc);
+    m.sw(T0, T1, 0x20);
+    m.li(T0, 0x101);
+    m.sw(T0, T1, 0x00);
+    m.spin();
+    elf(&[(BASE, &m), (packet_at, &pk)], 0)
+}
+
+#[test]
+fn a_booted_elf_draws_through_the_gs() {
+    let mut p = Ps2::load_elf(&drawing_elf()).unwrap();
+    p.run_frame();
+    p.run_frame();
+    assert!(!halted(&p), "{}", p.debug_report());
+    assert_eq!(p.bus.gs.smode1 >> 13 & 3, 2, "SetGsCrt: NTSC");
+    assert_eq!(p.bus.gs.smode2 & 1, 1, "SetGsCrt: interlaced");
+    let (fb, w, _) = p.framebuffer();
+    let px = |x: usize, y: usize| fb[y * w + x];
+    assert_eq!(px(100, 50), 0x0020_4080);
+    assert_eq!(px(131, 81), 0x0020_4080);
+    assert_eq!(px(99, 50), 0);
+    assert_eq!(fb.iter().filter(|&&c| c == 0x0020_4080).count(), 32 * 32);
+}
+
+#[test]
+fn set_vector_handlers_are_recorded_and_return_0() {
+    // `void` in ps2sdk kernel.h: v0 = 0, the registration is recorded.
+    let mut m = Asm::new();
+    m.li(A0, 13);
+    m.li(A1, 0x0012_3450);
+    m.sys(0x0E);
+    m.mov(S0, V0);
+    m.log(S0);
+    m.li(A0, 13);
+    m.li(A1, 0x0012_3460);
+    m.sys(0x0E);
+    m.mov(S0, V0);
+    m.log(S0);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m)], 0)).unwrap();
+    p.run_frame();
+    assert_eq!(log_of(&p), vec![0, 0]);
+    assert!(p.debug_report().contains("SetV*Handler 0xe(0xd, 00123460)"));
+}
+
+#[test]
+fn a_trap_halts_even_with_a_common_handler_recorded() {
+    let mut h = Asm::new();
+    h.log_imm(0x77);
+    h.spin();
+    let ha = BASE + 0x1000;
+    let mut m = Asm::new();
+    m.li(A0, 13);
+    m.li(A1, ha);
+    m.sys(0x0E);
+    m.code.push(0x0000_0034); // teq zero, zero
+    m.log_imm(0x99);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (ha, &h)], 0)).unwrap();
+    p.run_frame();
+    let r = p.debug_report();
+    assert!(r.contains("HALTED") && r.contains("exception 13"), "{r}");
+    assert_eq!(log_of(&p), Vec::<u32>::new());
+}

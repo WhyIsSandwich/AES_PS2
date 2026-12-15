@@ -1,0 +1,538 @@
+//! SIO2, the IOP's serial interface to the controller and memory card
+//! ports (0x1F80_8200..), with IOP DMA channels 11 (SIO2in) / 12
+//! (SIO2out) and the interrupt to IOP INTC line 17.
+//!
+//! Sources: ps2tek's SIO2 pages (register map, SEND3 command words,
+//! RECV1 connection values, the memory card command set and its reply
+//! layouts, the controller protocol) and observation of a BIOS run.
+//!
+//! A transfer: the IOP writes up to 16 command words into SEND3 (bits
+//! 1:0 port, bits 26:18 the bytes to exchange), queues the bytes to send
+//! (FIFOIN or DMA 11), then sets CTRL bit 0. Each command exchanges its
+//! bytes with the device on its port, replies go to the output queue
+//! (FIFOOUT or DMA 12), RECV1-3 report what answered, and the interrupt
+//! is raised. Ports 0 / 1 are controller ports 1 / 2 ([`Pad`]); ports 2
+//! / 3 the memory card slots ([`Card`], absent unless a card is
+//! inserted). No multitap: its address byte (0x21) gets no answer.
+
+use std::collections::VecDeque;
+
+use aruan_snap::{Reader, Writer};
+
+use crate::memcard::{self, Card, PAGE, RAW_PAGE};
+use crate::pad::Pad;
+
+pub const SIO2_BASE: u32 = 0x1F80_8200;
+pub const R_SEND3: u32 = 0x00;
+pub const R_SEND1: u32 = 0x40;
+pub const R_FIFOIN: u32 = 0x60;
+pub const R_FIFOOUT: u32 = 0x64;
+pub const R_CTRL: u32 = 0x68;
+pub const R_RECV1: u32 = 0x6C;
+pub const R_RECV2: u32 = 0x70;
+pub const R_RECV3: u32 = 0x74;
+pub const R_ISTAT: u32 = 0x80;
+
+/// CTRL bit 0: start the queued commands.
+pub const CTRL_START: u32 = 1;
+/// CTRL bits 2 / 3: reset the queues (ps2tek).
+pub const CTRL_RESET: u32 = 0xC;
+
+/// RECV1 after a command whose device answered / did not (ps2tek's
+/// known values).
+pub const RECV1_CONNECTED: u32 = 0x1100;
+pub const RECV1_NONE: u32 = 0x1D100;
+/// RECV2 (ps2tek: "always 0xF").
+pub const RECV2_VALUE: u32 = 0xF;
+
+/// Device address bytes.
+pub const DEV_PAD: u8 = 0x01;
+pub const DEV_MULTITAP: u8 = 0x21;
+pub const DEV_CARD: u8 = 0x81;
+
+/// Memory card reply bytes: the ack and the default terminator.
+pub const MC_ACK: u8 = 0x2B;
+pub const MC_TERM_DEFAULT: u8 = 0x55;
+
+/// A memory card in a slot with its protocol state.
+pub struct CardSlot {
+    pub card: Card,
+    pub term: u8,
+    /// Page set by the last 0x21 / 0x22 / 0x23 command.
+    pub page: u32,
+    /// Byte offset within that page for 0x42 / 0x43 (with the spare).
+    pub off: usize,
+    /// Bytes written to the card since the last flush (front end saves).
+    pub dirty: bool,
+}
+
+impl Clone for CardSlot {
+    fn clone(&self) -> Self {
+        CardSlot {
+            card: Card::from_bytes(self.card.bytes().to_vec()).expect("card image"),
+            term: self.term,
+            page: self.page,
+            off: self.off,
+            dirty: self.dirty,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Sio2 {
+    pub send3: [u32; 16],
+    pub send12: [u32; 8],
+    pub ctrl: u32,
+    pub recv1: u32,
+    pub recv2: u32,
+    pub recv3: u32,
+    pub istat: u32,
+    pub fifo_in: VecDeque<u8>,
+    pub fifo_out: VecDeque<u8>,
+    pub cards: [Option<CardSlot>; 2],
+    /// The interrupt line (pulse to the IOP INTC).
+    pub irq: bool,
+    /// Transfers seen, for the trace (not state).
+    pub log: Vec<String>,
+}
+
+impl Default for Sio2 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sio2 {
+    pub fn new() -> Self {
+        Sio2 {
+            send3: [0; 16],
+            send12: [0; 8],
+            ctrl: 0,
+            recv1: RECV1_NONE,
+            recv2: RECV2_VALUE,
+            recv3: 0,
+            istat: 0,
+            fifo_in: VecDeque::new(),
+            fifo_out: VecDeque::new(),
+            cards: [None, None],
+            irq: false,
+            log: Vec::new(),
+        }
+    }
+
+    pub fn insert_card(&mut self, slot: usize, card: Card) {
+        if let Some(s) = self.cards.get_mut(slot) {
+            *s = Some(CardSlot {
+                card,
+                term: MC_TERM_DEFAULT,
+                page: 0,
+                off: 0,
+                dirty: false,
+            });
+        }
+    }
+
+    pub fn read32(&mut self, off: u32) -> u32 {
+        match off {
+            0x00..=0x3F => self.send3[(off >> 2) as usize],
+            0x40..=0x5F => self.send12[((off - 0x40) >> 2) as usize],
+            R_FIFOOUT => self.fifo_out.pop_front().unwrap_or(0) as u32,
+            R_CTRL => self.ctrl,
+            R_RECV1 => self.recv1,
+            R_RECV2 => self.recv2,
+            R_RECV3 => self.recv3,
+            R_ISTAT => self.istat,
+            _ => 0,
+        }
+    }
+
+    pub fn write32(&mut self, off: u32, v: u32, pads: &mut [Pad; 2]) {
+        match off {
+            0x00..=0x3F => self.send3[(off >> 2) as usize] = v,
+            0x40..=0x5F => self.send12[((off - 0x40) >> 2) as usize] = v,
+            R_FIFOIN => self.fifo_in.push_back(v as u8),
+            R_CTRL => {
+                // Assumption: bits 2 / 3 reset the queues only on a write
+                // without the start bit (the driver writes its 0x3BC idle
+                // value, with bits 2 / 3, then the same | 1 to start).
+                if v & CTRL_RESET != 0 && v & CTRL_START == 0 {
+                    self.fifo_in.clear();
+                    self.fifo_out.clear();
+                }
+                self.ctrl = v & !CTRL_START;
+                if v & CTRL_START != 0 {
+                    self.run(pads);
+                }
+            }
+            // Assumption: ISTAT bits written as 1 are acknowledged.
+            R_ISTAT => self.istat &= !v,
+            _ => {}
+        }
+    }
+
+    /// Bytes from IOP DMA channel 11.
+    pub fn dma_in(&mut self, bytes: &[u8]) {
+        self.fifo_in.extend(bytes);
+    }
+
+    /// Bytes for IOP DMA channel 12, when `n` are there.
+    pub fn dma_out(&mut self, n: usize) -> Option<Vec<u8>> {
+        if self.fifo_out.len() < n {
+            return None;
+        }
+        Some(self.fifo_out.drain(..n).collect())
+    }
+
+    /// Runs the queued commands.
+    fn run(&mut self, pads: &mut [Pad; 2]) {
+        let mut answered_any = false;
+        let mut missing = false;
+        for i in 0..16 {
+            let e = self.send3[i];
+            if e == 0 {
+                break;
+            }
+            let port = (e & 3) as usize;
+            // Assumption: the length field is 9 bits wide like the
+            // "fake" length at 16:8 (memory card data commands are 133
+            // bytes, more than ps2tek's 24:18 can hold).
+            let len = ((e >> 18) & 0x1FF) as usize;
+            let cmd: Vec<u8> = (0..len)
+                .map(|_| self.fifo_in.pop_front().unwrap_or(0))
+                .collect();
+            let (reply, present) = self.exchange(port, &cmd, pads);
+            self.log
+                .push(format!("SIO2 port {port} {cmd:02X?} -> {reply:02X?}"));
+            self.fifo_out.extend(&reply);
+            if present {
+                answered_any = true;
+            } else {
+                missing = true;
+            }
+        }
+        // Assumption: RECV1 reports the last command's device; one
+        // missing device marks the transfer as "not connected".
+        self.recv1 = if missing || !answered_any {
+            RECV1_NONE
+        } else {
+            RECV1_CONNECTED
+        };
+        self.recv2 = RECV2_VALUE;
+        self.recv3 = 0;
+        // Assumption: ISTAT bit 0 = transfer done.
+        self.istat |= 1;
+        self.irq = true;
+    }
+
+    fn exchange(&mut self, port: usize, cmd: &[u8], pads: &mut [Pad; 2]) -> (Vec<u8>, bool) {
+        let none = vec![0xFF; cmd.len()];
+        match (port, cmd.first().copied()) {
+            (0 | 1, Some(DEV_PAD)) => (pads[port].transfer(cmd), true),
+            (2 | 3, Some(DEV_CARD)) => match self.cards[port - 2].as_mut() {
+                Some(s) => (card_exchange(s, cmd), true),
+                None => (none, false),
+            },
+            _ => (none, false),
+        }
+    }
+
+    pub fn save(&self, w: &mut Writer) {
+        w.u32s(&self.send3);
+        w.u32s(&self.send12);
+        for v in [self.ctrl, self.recv1, self.recv2, self.recv3, self.istat] {
+            w.u32(v);
+        }
+        w.bytes(&self.fifo_in.iter().copied().collect::<Vec<_>>());
+        w.bytes(&self.fifo_out.iter().copied().collect::<Vec<_>>());
+        w.bool(self.irq);
+        // Card contents are the front end's files, not machine state;
+        // the protocol position is.
+        for c in &self.cards {
+            match c {
+                Some(s) => {
+                    w.bool(true);
+                    w.u8(s.term);
+                    w.u32(s.page);
+                    w.u32(s.off as u32);
+                }
+                None => w.bool(false),
+            }
+        }
+    }
+
+    pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
+        let s3 = r.u32s()?;
+        let s12 = r.u32s()?;
+        if s3.len() != 16 || s12.len() != 8 {
+            return Err("sio2: bad registers".into());
+        }
+        self.send3.copy_from_slice(&s3);
+        self.send12.copy_from_slice(&s12);
+        self.ctrl = r.u32()?;
+        self.recv1 = r.u32()?;
+        self.recv2 = r.u32()?;
+        self.recv3 = r.u32()?;
+        self.istat = r.u32()?;
+        self.fifo_in = r.bytes()?.into();
+        self.fifo_out = r.bytes()?.into();
+        self.irq = r.bool()?;
+        for c in self.cards.iter_mut() {
+            if r.bool()? {
+                let term = r.u8()?;
+                let page = r.u32()?;
+                let off = r.u32()? as usize;
+                if let Some(s) = c.as_mut() {
+                    s.term = term;
+                    s.page = page;
+                    s.off = off;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One memory card command (ps2tek's command table): `cmd[0]` = 0x81,
+/// `cmd[1]` = the command, the reply has the same length. ps2tek's reply
+/// layouts start at the command byte's position (the 0x81 byte itself
+/// gets no answer).
+pub fn card_exchange(s: &mut CardSlot, cmd: &[u8]) -> Vec<u8> {
+    let n = cmd.len();
+    let mut r = vec![0xFF; n];
+    if n < 2 {
+        return r;
+    }
+    let ack_end = |r: &mut Vec<u8>, from: usize, term: u8| {
+        if from < r.len() {
+            r[from] = MC_ACK;
+        }
+        if from + 1 < r.len() {
+            r[from + 1] = term;
+        }
+    };
+    let le32 = |i: usize| {
+        u32::from_le_bytes(std::array::from_fn(|k| {
+            cmd.get(i + k).copied().unwrap_or(0)
+        }))
+    };
+    match cmd[1] {
+        // Probe, Unk12, read/write end, erase: "2B + terminator".
+        0x11 | 0x12 | 0x81 | 0xBF | 0xF3 | 0xF7 => ack_end(&mut r, n.saturating_sub(2), s.term),
+        0x82 => {
+            let block = s.page / memcard::PAGES_PER_BLOCK;
+            if s.card.erase_block(block).is_ok() {
+                s.dirty = true;
+            }
+            ack_end(&mut r, n.saturating_sub(2), s.term);
+        }
+        // Start erase / write / read: sector address in bytes 2-5.
+        0x21..=0x23 => {
+            s.page = le32(2);
+            s.off = 0;
+            ack_end(&mut r, n.saturating_sub(2), s.term);
+        }
+        // Get specs: sector size, erase block size, sector count, XOR.
+        0x26 => {
+            let size = (PAGE as u16).to_le_bytes();
+            let block = (memcard::PAGES_PER_BLOCK as u16).to_le_bytes();
+            let count = memcard::PAGES.to_le_bytes();
+            let mut x = 0u8;
+            for b in size.iter().chain(&block).chain(&count) {
+                x ^= b;
+            }
+            let body = [
+                MC_ACK, size[0], size[1], block[0], block[1], count[0], count[1], count[2],
+                count[3], x, s.term,
+            ];
+            let at = n.saturating_sub(body.len());
+            r[at..].copy_from_slice(&body[..n - at]);
+        }
+        0x27 => {
+            let old = s.term;
+            s.term = cmd.get(2).copied().unwrap_or(old);
+            ack_end(&mut r, n.saturating_sub(2), old);
+        }
+        0x28 => {
+            if n >= 3 {
+                r[n - 3] = MC_ACK;
+                r[n - 2] = s.term;
+                r[n - 1] = MC_TERM_DEFAULT;
+            }
+        }
+        // Write data: size byte, data, then ack + terminator at the end.
+        0x42 => {
+            let size = cmd.get(2).copied().unwrap_or(0) as usize;
+            let data = cmd.get(3..3 + size).unwrap_or(&[]);
+            let mut raw = [0u8; RAW_PAGE];
+            if s.card.read_page(s.page, &mut raw).is_ok() {
+                let end = (s.off + data.len()).min(RAW_PAGE);
+                raw[s.off..end].copy_from_slice(&data[..end - s.off]);
+                // The transfer carries data and spare as the card stores
+                // them (528-byte pages).
+                if s.card.write_page(s.page, &raw).is_ok() {
+                    s.dirty = true;
+                }
+                s.off = end;
+            }
+            if n >= 3 {
+                r[1] = MC_ACK;
+                r[2] = s.term;
+                r[n - 1] = s.term;
+            }
+        }
+        // Read data: size byte; reply 2B, terminator, data, XOR, term.
+        0x43 => {
+            let size = cmd.get(2).copied().unwrap_or(0) as usize;
+            let mut raw = [0u8; RAW_PAGE];
+            let ok = s.card.read_page(s.page, &mut raw).is_ok();
+            let end = (s.off + size).min(RAW_PAGE);
+            let data: Vec<u8> = if ok {
+                raw[s.off..end].to_vec()
+            } else {
+                vec![0xFF; end - s.off]
+            };
+            s.off = end;
+            let mut body = vec![MC_ACK, s.term];
+            let mut x = 0u8;
+            for &b in &data {
+                x ^= b;
+            }
+            body.extend(&data);
+            body.push(x);
+            body.push(s.term);
+            let at = 1.min(n);
+            let m = body.len().min(n - at);
+            r[at..at + m].copy_from_slice(&body[..m]);
+        }
+        // Assumption: other commands (MagicGate authentication included)
+        // answer ack + terminator.
+        _ => ack_end(&mut r, n.saturating_sub(2), s.term),
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memcard::Timestamp;
+
+    /// One transfer the way the driver does it: idle CTRL (reset), the
+    /// command words, the bytes, CTRL | start.
+    fn transfer(s: &mut Sio2, pads: &mut [Pad; 2], cmds: &[(u32, &[u8])]) -> Vec<u8> {
+        s.write32(R_CTRL, 0x3BC, pads);
+        for (i, (port, bytes)) in cmds.iter().enumerate() {
+            let n = bytes.len() as u32;
+            s.write32(R_SEND3 + 4 * i as u32, port | n << 8 | n << 18, pads);
+            for &b in *bytes {
+                s.write32(R_FIFOIN, b as u32, pads);
+            }
+        }
+        s.write32(R_SEND3 + 4 * cmds.len() as u32, 0, pads);
+        s.write32(R_CTRL, 0x3BD, pads);
+        let mut out = Vec::new();
+        while !s.fifo_out.is_empty() {
+            out.push(s.read32(R_FIFOOUT) as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn start_with_the_reset_bits_keeps_the_queued_bytes() {
+        // The driver's start value 0x3BD has bits 2 / 3 set like its idle
+        // value; treating them as a reset dropped every command byte.
+        let mut s = Sio2::new();
+        let mut pads = [Pad::new(), Pad::new()];
+        let r = transfer(&mut s, &mut pads, &[(0, &[0x01, 0x42, 0, 0, 0])]);
+        assert_eq!(r, vec![0xFF, 0x41, 0x5A, 0xFF, 0xFF]);
+        assert_eq!(s.recv1, RECV1_CONNECTED);
+        assert!(std::mem::take(&mut s.irq));
+    }
+
+    #[test]
+    fn pad_buttons_and_both_ports() {
+        let mut s = Sio2::new();
+        let mut pads = [Pad::new(), Pad::new()];
+        pads[1].set_state(!crate::pad::BTN_CIRCLE, 0x80, 0x80, 0x80, 0x80, [0; 12]);
+        let r = transfer(
+            &mut s,
+            &mut pads,
+            &[(0, &[0x01, 0x42, 0, 0, 0]), (1, &[0x01, 0x42, 0, 0, 0])],
+        );
+        assert_eq!(r[3..5], [0xFF, 0xFF]);
+        assert_eq!(r[8..10], [0xFF, 0xDF]);
+    }
+
+    #[test]
+    fn absent_devices_answer_nothing() {
+        let mut s = Sio2::new();
+        let mut pads = [Pad::new(), Pad::new()];
+        let r = transfer(&mut s, &mut pads, &[(2, &[0x81, 0x11, 0])]);
+        assert_eq!(r, vec![0xFF; 3]);
+        assert_eq!(s.recv1, RECV1_NONE);
+        // Multitap address on a pad port: no answer either.
+        let r = transfer(&mut s, &mut pads, &[(0, &[0x21, 0x12, 0, 0])]);
+        assert_eq!(r, vec![0xFF; 4]);
+        assert_eq!(s.recv1, RECV1_NONE);
+    }
+
+    #[test]
+    fn memory_card_probe_specs_and_read() {
+        let mut s = Sio2::new();
+        let mut pads = [Pad::new(), Pad::new()];
+        s.insert_card(0, Card::formatted(Timestamp::default()));
+        let r = transfer(&mut s, &mut pads, &[(2, &[0x81, 0x11, 0, 0])]);
+        assert_eq!(r[2..], [MC_ACK, MC_TERM_DEFAULT]);
+        assert_eq!(s.recv1 & 0xF000, 0x1000);
+        let r = transfer(
+            &mut s,
+            &mut pads,
+            &[(2, &[0x81, 0x26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])],
+        );
+        assert_eq!(
+            r[1..],
+            [
+                MC_ACK,
+                0x00,
+                0x02,
+                0x10,
+                0x00,
+                0x00,
+                0x40,
+                0x00,
+                0x00,
+                0x52,
+                MC_TERM_DEFAULT
+            ]
+        );
+        // Page 0 holds the superblock magic.
+        transfer(
+            &mut s,
+            &mut pads,
+            &[(2, &[0x81, 0x23, 0, 0, 0, 0, 0, 0, 0])],
+        );
+        let mut cmd = vec![0x81, 0x43, 128];
+        cmd.resize(3 + 128 + 3, 0);
+        let r = transfer(&mut s, &mut pads, &[(2, &cmd)]);
+        assert_eq!(r[1..3], [MC_ACK, MC_TERM_DEFAULT]);
+        assert_eq!(&r[3..31], memcard::MAGIC);
+        let x = r[3..131].iter().fold(0u8, |a, b| a ^ b);
+        assert_eq!(r[131..133], [x, MC_TERM_DEFAULT]);
+    }
+
+    #[test]
+    fn dma_queues_and_state_round_trip() {
+        let mut s = Sio2::new();
+        let mut pads = [Pad::new(), Pad::new()];
+        s.write32(R_SEND3, 5 << 8 | 5 << 18, &mut pads);
+        s.dma_in(&[0x01, 0x42, 0, 0, 0]);
+        s.write32(R_CTRL, 0x3BD, &mut pads);
+        assert!(s.dma_out(8).is_none());
+        assert_eq!(s.dma_out(4).unwrap(), vec![0xFF, 0x41, 0x5A, 0xFF]);
+        let mut w = Writer::new();
+        s.save(&mut w);
+        let mut b = Sio2::new();
+        b.load(&mut Reader::new(&w.buf)).unwrap();
+        assert_eq!(b.fifo_out, s.fifo_out);
+        assert_eq!(b.send3, s.send3);
+    }
+}

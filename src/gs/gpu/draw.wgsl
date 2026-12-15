@@ -1,0 +1,1161 @@
+// GS drawing on the GPU: the software renderer (raster.rs, pixel.rs,
+// tex.rs) per pixel, integer for integer, with every register as data.
+//
+// Memories. `nat` is local memory at native size, swizzled like the
+// software one. `him` is the upscaled copy: k*k sample planes of local
+// memory interleaved per word (word w, plane j at w*k*k + j). Plane
+// j = sy*k + sx is a whole GS memory image whose pixels are sampled
+// (sx, sy)/k of a native pixel to the right / below; drawing at k x
+// writes each hi-res pixel into its plane, transfers write every plane,
+// copies and reinterpretations work plane by plane.
+
+struct Op {
+    p: array<vec4<u32>, 4>,
+}
+
+@group(0) @binding(0) var<storage, read_write> nat: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read_write> him: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read> tabs: array<u32>;
+@group(0) @binding(3) var<storage, read> prims: array<u32>;
+@group(0) @binding(4) var<storage, read> ctxs: array<u32>;
+@group(0) @binding(5) var<storage, read> bins: array<u32>;
+@group(0) @binding(6) var<storage, read_write> cluts: array<u32>;
+@group(0) @binding(7) var<uniform> op: Op;
+
+const PW: u32 = 40u;
+const CW: u32 = 56u;
+
+fn opw(i: u32) -> u32 {
+    return op.p[i >> 2u][i & 3u];
+}
+
+var<private> g_hi: bool;
+var<private> g_k: u32;
+var<private> g_kk: u32;
+
+fn ld(w: u32, j: u32) -> u32 {
+    if g_hi {
+        return atomicLoad(&him[w * g_kk + j]);
+    }
+    return atomicLoad(&nat[w]);
+}
+
+fn st(w: u32, j: u32, mask: u32, v: u32) {
+    if g_hi {
+        let i = w * g_kk + j;
+        if mask == 0xFFFFFFFFu {
+            atomicStore(&him[i], v);
+        } else {
+            atomicAnd(&him[i], ~mask);
+            atomicOr(&him[i], v & mask);
+        }
+    } else {
+        if mask == 0xFFFFFFFFu {
+            atomicStore(&nat[w], v);
+        } else {
+            atomicAnd(&nat[w], ~mask);
+            atomicOr(&nat[w], v & mask);
+        }
+    }
+}
+
+fn read_pixel(psm: u32, bp: u32, bw: u32, x: u32, y: u32, j: u32) -> u32 {
+    let l = locate(psm, bp, bw, x, y);
+    return (ld(l.w, j) >> l.sh) & l.mask;
+}
+
+fn write_pixel(psm: u32, bp: u32, bw: u32, x: u32, y: u32, v: u32, j: u32) {
+    let l = locate(psm, bp, bw, x, y);
+    st(l.w, j, l.mask << l.sh, (v & l.mask) << l.sh);
+}
+
+// ------------------------------------------------------------ records
+
+var<private> P: u32;
+var<private> C: u32;
+
+fn pw(i: u32) -> u32 {
+    return prims[P + i];
+}
+
+fn cw(i: u32) -> u32 {
+    return ctxs[C + i];
+}
+
+fn vx(n: u32) -> i32 {
+    return bitcast<i32>(pw(4u + n * 10u));
+}
+
+fn vy(n: u32) -> i32 {
+    return bitcast<i32>(pw(5u + n * 10u));
+}
+
+fn vz(n: u32) -> u32 {
+    return pw(6u + n * 10u);
+}
+
+fn vf(n: u32) -> i32 {
+    return i32(pw(7u + n * 10u));
+}
+
+fn vcol(n: u32) -> vec4<i32> {
+    let c = pw(8u + n * 10u);
+    return vec4<i32>(i32(c & 0xFFu), i32((c >> 8u) & 0xFFu), i32((c >> 16u) & 0xFFu), i32(c >> 24u));
+}
+
+fn vs(n: u32) -> u32 {
+    return pw(9u + n * 10u);
+}
+
+fn vt(n: u32) -> u32 {
+    return pw(10u + n * 10u);
+}
+
+fn vq(n: u32) -> u32 {
+    return pw(11u + n * 10u);
+}
+
+fn vu(n: u32) -> i32 {
+    return i32(pw(12u + n * 10u));
+}
+
+fn vv(n: u32) -> i32 {
+    return i32(pw(13u + n * 10u));
+}
+
+// ------------------------------------------------------------ integer
+
+// u32 to i64, zero-extended.
+fn u2i(x: u32) -> i64 {
+    return i64(u64(x));
+}
+
+fn divf(a: i64, b: i64) -> i64 {
+    var q = a / b;
+    if (a % b) < 0li {
+        q -= 1li;
+    }
+    return q;
+}
+
+fn divf32(a: i32, b: i32) -> i32 {
+    var q = a / b;
+    if (a % b) < 0 {
+        q -= 1;
+    }
+    return q;
+}
+
+// Z after interpolation: negative to 0, above 32 bits saturated.
+fn clampz(z: i64) -> u32 {
+    if z < 0li {
+        return 0u;
+    }
+    if z > 0xFFFFFFFFli {
+        return 0xFFFFFFFFu;
+    }
+    return u32(z);
+}
+
+fn ceil16(v: i32) -> i32 {
+    return (v + 15) >> 4u;
+}
+
+fn lerp(a: i32, b: i32, num: i64, den: i64) -> i32 {
+    return a + i32(divf(i64(b - a) * num, den));
+}
+
+fn lerp_f(a: u32, b: u32, num: i64, den: i64) -> u64 {
+    let fa = f32to64(a);
+    let d = fsub(f32to64(b), fa);
+    return fadd(fa, fdiv(fmul(d, i64to64(num)), i64to64(den)));
+}
+
+// ------------------------------------------------------- texture unit
+
+fn pack(c: vec4<u32>) -> u32 {
+    return (c.x & 0xFFu) | ((c.y & 0xFFu) << 8u) | ((c.z & 0xFFu) << 16u) | ((c.w & 0xFFu) << 24u);
+}
+
+fn unpack(c: u32) -> vec4<i32> {
+    return vec4<i32>(i32(c & 0xFFu), i32((c >> 8u) & 0xFFu), i32((c >> 16u) & 0xFFu), i32(c >> 24u));
+}
+
+fn expand16(v: u32) -> u32 {
+    var a = cw(43u);
+    if (v & 0x8000u) != 0u {
+        a = cw(45u);
+    } else if cw(44u) != 0u && (v & 0x7FFFu) == 0u {
+        a = 0u;
+    }
+    return pack(vec4<u32>((v & 0x1Fu) << 3u, ((v >> 5u) & 0x1Fu) << 3u, ((v >> 10u) & 0x1Fu) << 3u, a));
+}
+
+fn expand24(v: u32) -> u32 {
+    var a = cw(43u);
+    if cw(44u) != 0u && (v & 0xFFFFFFu) == 0u {
+        a = 0u;
+    }
+    return (v & 0xFFFFFFu) | (a << 24u);
+}
+
+fn to16(c: u32) -> u32 {
+    return ((c >> 3u) & 0x1Fu) | (((c >> 11u) & 0x1Fu) << 5u) | (((c >> 19u) & 0x1Fu) << 10u)
+        | ((c >> 31u) << 15u);
+}
+
+fn clut_lookup(idx: u32) -> u32 {
+    let base = pw(2u) * 512u;
+    let cpsm = cw(8u);
+    let csa = cw(9u);
+    if cpsm != 0x02u && cpsm != 0x0Au {
+        let e = ((csa & 15u) * 16u + idx) & 255u;
+        return (cluts[base + e] & 0xFFFFu) | ((cluts[base + 256u + e] & 0xFFFFu) << 16u);
+    }
+    return expand16(cluts[base + ((csa * 16u + idx) & 511u)] & 0xFFFFu);
+}
+
+fn fetch(bp: u32, bw: u32, x: u32, y: u32, j: u32) -> u32 {
+    let psm = cw(3u);
+    let raw = read_pixel(psm, bp, bw, x, y, j);
+    switch psm {
+        case 0x01u, 0x31u: {
+            return expand24(raw);
+        }
+        case 0x02u, 0x0Au, 0x32u, 0x3Au: {
+            return expand16(raw);
+        }
+        case 0x13u, 0x1Bu, 0x14u, 0x24u, 0x2Cu: {
+            return clut_lookup(raw);
+        }
+        default: {
+            return raw;
+        }
+    }
+}
+
+fn wrap(c: i32, mode: u32, size: i32, mn: i32, mx: i32) -> i32 {
+    switch mode {
+        case 0u: {
+            return c & (size - 1);
+        }
+        case 1u: {
+            return clamp(c, 0, size - 1);
+        }
+        case 2u: {
+            return min(max(c, mn), mx);
+        }
+        default: {
+            return (c & mn) | mx;
+        }
+    }
+}
+
+// Texel (x, y) of a level; at k x the coordinates are hi-res texels:
+// native texel floor(x / k), sample plane by the remainder.
+fn texel_at(lvl: u32, x: i32, y: i32) -> u32 {
+    let m = cw(22u + lvl);
+    let w = (1 << min(cw(4u), 10u)) >> lvl;
+    let h = (1 << min(cw(5u), 10u)) >> lvl;
+    var tx = x;
+    var ty = y;
+    var j = 0u;
+    if g_hi {
+        let k = i32(g_k);
+        tx = divf32(x, k);
+        ty = divf32(y, k);
+        j = u32(y - ty * k) * g_k + u32(x - tx * k);
+    }
+    tx = wrap(tx, cw(10u), max(w, 1), i32(cw(12u)) >> lvl, i32(cw(13u)) >> lvl);
+    ty = wrap(ty, cw(11u), max(h, 1), i32(cw(14u)) >> lvl, i32(cw(15u)) >> lvl);
+    return fetch(m & 0xFFFFu, m >> 16u, u32(tx), u32(ty), j);
+}
+
+fn filtered(lvl: u32, u0: i32, v0: i32, linear: bool) -> u32 {
+    let u = u0 >> lvl;
+    let v = v0 >> lvl;
+    if !linear {
+        return texel_at(lvl, u >> 4u, v >> 4u);
+    }
+    let uu = u - 8;
+    let vv = v - 8;
+    let x = uu >> 4u;
+    let y = vv >> 4u;
+    let fu = uu & 15;
+    let fv = vv & 15;
+    let c00 = unpack(texel_at(lvl, x, y));
+    let c10 = unpack(texel_at(lvl, x + 1, y));
+    let c01 = unpack(texel_at(lvl, x, y + 1));
+    let c11 = unpack(texel_at(lvl, x + 1, y + 1));
+    let s = c00 * (16 - fu) * (16 - fv) + c10 * fu * (16 - fv) + c01 * (16 - fu) * fv + c11 * fu * fv;
+    return pack(vec4<u32>(s >> vec4<u32>(8u)));
+}
+
+fn sample(u: i32, v: i32, lod: i32) -> u32 {
+    let mxl = i32(min(cw(17u), 6u));
+    let mmin = cw(19u);
+    if lod <= 0 {
+        return filtered(0u, u, v, cw(18u) != 0u);
+    }
+    switch mmin {
+        case 0u, 6u: {
+            return filtered(0u, u, v, false);
+        }
+        case 1u, 7u: {
+            return filtered(0u, u, v, true);
+        }
+        case 2u, 4u: {
+            let lvl = min((lod + 8) >> 4u, mxl);
+            return filtered(u32(lvl), u, v, mmin == 4u);
+        }
+        default: {
+            let linear = mmin == 5u;
+            let l0 = min(lod >> 4u, mxl);
+            if l0 >= mxl {
+                return filtered(u32(l0), u, v, linear);
+            }
+            let f = lod & 15;
+            let a = unpack(filtered(u32(l0), u, v, linear));
+            let b = unpack(filtered(u32(l0) + 1u, u, v, linear));
+            return pack(vec4<u32>((a * (16 - f) + b * f) >> vec4<u32>(4u)));
+        }
+    }
+}
+
+fn tfx(tc: u32, f: vec4<i32>) -> vec4<i32> {
+    let t = unpack(tc);
+    let tcc = cw(6u) != 0u;
+    let m = min((t * f) >> vec4<u32>(7u), vec4<i32>(255));
+    switch cw(7u) {
+        case 0u: {
+            return vec4<i32>(m.xyz, select(f.w, m.w, tcc));
+        }
+        case 1u: {
+            return vec4<i32>(t.xyz, select(f.w, t.w, tcc));
+        }
+        case 2u: {
+            let h = min(m.xyz + vec3<i32>(f.w), vec3<i32>(255));
+            return vec4<i32>(h, select(f.w, min(t.w + f.w, 255), tcc));
+        }
+        default: {
+            let h = min(m.xyz + vec3<i32>(f.w), vec3<i32>(255));
+            return vec4<i32>(h, select(f.w, t.w, tcc));
+        }
+    }
+}
+
+fn log2_recip_q(q32: u32) -> i32 {
+    let r = f64to32(fdiv(F64_ONE, f32to64(q32 & 0x7FFFFFFFu)));
+    let e = i32((r >> 23u) & 0xFFu) - 127;
+    return e * 16 + i32((r >> 19u) & 15u);
+}
+
+fn lod_of(q32: u32) -> i32 {
+    let k = bitcast<i32>(cw(21u));
+    if cw(16u) != 0u {
+        return k;
+    }
+    return (log2_recip_q(q32) << cw(20u)) + k;
+}
+
+// ------------------------------------------------------------ fragment
+
+struct Attr {
+    z: u32,
+    c: vec4<i32>,
+    f: i32,
+    s: u64,
+    t: u64,
+    q: u64,
+    u: i32,
+    v: i32,
+}
+
+// Texture coordinates (12.4 texels) and LOD (texcoord in raster.rs).
+fn texcoord(a: Attr) -> vec3<i32> {
+    if (cw(0u) & 16u) != 0u {
+        return vec3<i32>(a.u, a.v, lod_of(0x3F800000u));
+    }
+    let w = u64(1023u + min(cw(4u), 10u) + 4u) << 52u;
+    let h = u64(1023u + min(cw(5u), 10u) + 4u) << 52u;
+    let u = ffloor_i(fmul(fdiv(a.s, a.q), w));
+    let v = ffloor_i(fmul(fdiv(a.t, a.q), h));
+    return vec3<i32>(u, v, lod_of(f64to32(a.q)));
+}
+
+fn z_max(psm: u32) -> u32 {
+    switch psm {
+        case 0x31u: {
+            return 0xFFFFFFu;
+        }
+        case 0x32u, 0x3Au: {
+            return 0xFFFFu;
+        }
+        default: {
+            return 0xFFFFFFFFu;
+        }
+    }
+}
+
+fn alpha_test(atst: u32, a: i32, aref: i32) -> bool {
+    switch atst {
+        case 0u: {
+            return false;
+        }
+        case 1u: {
+            return true;
+        }
+        case 2u: {
+            return a < aref;
+        }
+        case 3u: {
+            return a <= aref;
+        }
+        case 4u: {
+            return a == aref;
+        }
+        case 5u: {
+            return a >= aref;
+        }
+        case 6u: {
+            return a > aref;
+        }
+        default: {
+            return a != aref;
+        }
+    }
+}
+
+fn bsel(s: u32, cs: i32, cd: i32) -> i32 {
+    if s == 0u {
+        return cs;
+    }
+    if s == 1u {
+        return cd;
+    }
+    return 0;
+}
+
+fn blend_channel(al: u32, cs: i32, cd: i32, as_: i32, ad: i32) -> i32 {
+    let cc = (al >> 4u) & 3u;
+    var c = i32(al >> 8u);
+    if cc == 0u {
+        c = as_;
+    } else if cc == 1u {
+        c = ad;
+    }
+    return (((bsel(al & 3u, cs, cd) - bsel((al >> 2u) & 3u, cs, cd)) * c) >> 7u) + bsel((al >> 6u) & 3u, cs, cd);
+}
+
+// One fragment through the pipeline (shade in pixel.rs). (x, y) is the
+// native pixel, (hx, hy) the pixel at the drawing resolution, j its
+// sample plane.
+fn shade(x: i32, y: i32, hx: u32, hy: u32, j: u32, a: Attr, uvl: vec3<i32>) {
+    if x < i32(cw(29u)) || x > i32(cw(30u)) || y < i32(cw(31u)) || y > i32(cw(32u)) {
+        return;
+    }
+    let sm = cw(54u);
+    if (sm == 2u && (y & 1) == 1) || (sm == 3u && (y & 1) == 0) {
+        return;
+    }
+    let ux = u32(x);
+    let uy = u32(y);
+    var c = a.c;
+    let attr = cw(0u);
+    if (attr & 2u) != 0u {
+        c = tfx(sample(uvl.x, uvl.y, uvl.z), c);
+    }
+    if (attr & 4u) != 0u {
+        let f = clamp(a.f, 0, 255);
+        let fc = cw(46u);
+        let fog = vec3<i32>(i32(fc & 0xFFu), i32((fc >> 8u) & 0xFFu), i32((fc >> 16u) & 0xFFu));
+        c = vec4<i32>((c.xyz * f + (255 - f) * fog) >> vec3<u32>(8u), c.w);
+    }
+    let te = cw(34u);
+    var w_rgb = true;
+    var w_a = true;
+    var w_z = true;
+    if (te & 1u) != 0u && !alpha_test((te >> 1u) & 7u, c.w, i32((te >> 4u) & 0xFFu)) {
+        switch (te >> 12u) & 3u {
+            case 0u: {
+                return;
+            }
+            case 1u: {
+                w_z = false;
+            }
+            case 2u: {
+                w_rgb = false;
+                w_a = false;
+            }
+            default: {
+                w_a = false;
+                w_z = false;
+            }
+        }
+    }
+    let fpsm = cw(38u);
+    let fbp = cw(36u) * 32u;
+    let fbw = cw(37u);
+    let dst = read_pixel(fpsm, fbp, fbw, ux, uy, j);
+    let is16 = fb_is16(fpsm);
+    let is24 = fb_is24(fpsm);
+    if (te & (1u << 14u)) != 0u && !is24 {
+        var abit: bool;
+        if is16 {
+            abit = (dst & 0x8000u) != 0u;
+        } else {
+            abit = (dst & 0x80000000u) != 0u;
+        }
+        if abit != ((te & (1u << 15u)) != 0u) {
+            return;
+        }
+    }
+    let zpsm = cw(41u);
+    let zbp = cw(40u) * 32u;
+    let zs = min(a.z, z_max(zpsm));
+    if (te & (1u << 16u)) != 0u {
+        let zd = read_pixel(zpsm, zbp, fbw, ux, uy, j);
+        var zpass = false;
+        switch (te >> 17u) & 3u {
+            case 0u: {
+                zpass = false;
+            }
+            case 1u: {
+                zpass = true;
+            }
+            case 2u: {
+                zpass = zs >= zd;
+            }
+            default: {
+                zpass = zs > zd;
+            }
+        }
+        if !zpass {
+            return;
+        }
+        if w_z && cw(42u) == 0u {
+            write_pixel(zpsm, zbp, fbw, ux, uy, zs, j);
+        }
+    }
+    if !w_rgb && !w_a {
+        return;
+    }
+    let d = unpack(fb_color(dst, fpsm));
+    let blend = (attr & 8u) != 0u && !(cw(53u) != 0u && (c.w & 0x80) == 0);
+    let al = cw(33u);
+    var o = vec4<u32>(0u);
+    for (var i = 0; i < 3; i++) {
+        var v = c[i];
+        if blend {
+            v = blend_channel(al, c[i], d[i], c.w, d.w);
+        }
+        if cw(51u) != 0u && is16 {
+            let row = cw(47u + (hy & 3u));
+            let n = (row >> ((hx & 3u) * 4u)) & 15u;
+            v += bitcast<i32>(n << 28u) >> 28u;
+        }
+        if cw(52u) != 0u {
+            o[i] = u32(clamp(v, 0, 255));
+        } else {
+            o[i] = u32(v & 0xFF);
+        }
+    }
+    o.w = u32(c.w) & 0xFFu;
+    if cw(35u) != 0u {
+        o.w |= 0x80u;
+    }
+    let nw = pack(o);
+    var mask = cw(39u);
+    if !w_rgb {
+        mask |= 0x00FFFFFFu;
+    }
+    if !w_a {
+        mask |= 0xFF000000u;
+    }
+    var v: u32;
+    if is16 {
+        let m = to16(mask);
+        v = (to16(nw) & ~m) | (dst & m);
+    } else {
+        var m = mask;
+        if is24 {
+            m |= 0xFF000000u;
+        }
+        v = (nw & ~m) | (dst & m);
+    }
+    write_pixel(fpsm, fbp, fbw, ux, uy, v, j);
+}
+
+// ----------------------------------------------------------- primitives
+
+fn vattr(n: u32) -> Attr {
+    return Attr(vz(n), vcol(n), vf(n), f32to64(vs(n)), f32to64(vt(n)), f32to64(vq(n)), vu(n), vv(n));
+}
+
+struct Hit {
+    ok: bool,
+    a: Attr,
+}
+
+fn point(k: i32, X: i32, Y: i32) -> Hit {
+    var h: Hit;
+    h.ok = divf32(X, k) == ceil16(vx(0u)) && divf32(Y, k) == ceil16(vy(0u));
+    if h.ok {
+        h.a = vattr(0u);
+    }
+    return h;
+}
+
+fn lin_attr(num: i64, den: i64) -> Attr {
+    var a: Attr;
+    if (cw(0u) & 1u) != 0u {
+        let c0 = vcol(0u);
+        let c1 = vcol(1u);
+        a.c = vec4<i32>(lerp(c0.x, c1.x, num, den), lerp(c0.y, c1.y, num, den), lerp(c0.z, c1.z, num, den),
+            lerp(c0.w, c1.w, num, den));
+    } else {
+        a.c = vcol(1u);
+    }
+    let z0 = u2i(vz(0u));
+    let z1 = u2i(vz(1u));
+    a.z = clampz(z0 + divf((z1 - z0) * num, den));
+    a.f = lerp(vf(0u), vf(1u), num, den);
+    a.s = lerp_f(vs(0u), vs(1u), num, den);
+    a.t = lerp_f(vt(0u), vt(1u), num, den);
+    a.q = lerp_f(vq(0u), vq(1u), num, den);
+    a.u = lerp(vu(0u), vu(1u), num, den);
+    a.v = lerp(vv(0u), vv(1u), num, den);
+    return a;
+}
+
+// Lines at k x: the major axis steps over hi-res samples; the minor axis
+// rounds to the native row / column, which is then k samples thick.
+fn line(k: i32, X: i32, Y: i32) -> Hit {
+    var h: Hit;
+    let x0 = vx(0u) * k;
+    let y0 = vy(0u) * k;
+    let x1 = vx(1u) * k;
+    let y1 = vy(1u) * k;
+    let dx = i64(x1 - x0);
+    let dy = i64(y1 - y0);
+    if dx == 0li && dy == 0li {
+        return h;
+    }
+    let half = i64(8 * k);
+    let unit = i64(16 * k);
+    if select(dx, -dx, dx < 0li) >= select(dy, -dy, dy < 0li) {
+        if X < ceil16(min(x0, x1)) || X > ceil16(max(x0, x1)) - 1 {
+            return h;
+        }
+        var sg = 1li;
+        var den = dx;
+        if dx < 0li {
+            sg = -1li;
+            den = -dx;
+        }
+        let num = (i64(X) * 16li - i64(x0)) * sg;
+        let y = i64(y0) + divf(dy * num, den);
+        let row = divf(y + half, unit);
+        if i64(divf32(Y, k)) != row {
+            return h;
+        }
+        h.ok = true;
+        h.a = lin_attr(num, den);
+    } else {
+        if Y < ceil16(min(y0, y1)) || Y > ceil16(max(y0, y1)) - 1 {
+            return h;
+        }
+        var sg = 1li;
+        var den = dy;
+        if dy < 0li {
+            sg = -1li;
+            den = -dy;
+        }
+        let num = (i64(Y) * 16li - i64(y0)) * sg;
+        let x = i64(x0) + divf(dx * num, den);
+        let col = divf(x + half, unit);
+        if i64(divf32(X, k)) != col {
+            return h;
+        }
+        h.ok = true;
+        h.a = lin_attr(num, den);
+    }
+    return h;
+}
+
+fn sprite_attr(k: i32, X: i32, Y: i32) -> Attr {
+    let x0 = vx(0u) * k;
+    let y0 = vy(0u) * k;
+    var sx = 1li;
+    var dx = i64(vx(1u) * k - x0);
+    if dx < 0li {
+        sx = -1li;
+        dx = -dx;
+    }
+    var sy = 1li;
+    var dy = i64(vy(1u) * k - y0);
+    if dy < 0li {
+        sy = -1li;
+        dy = -dy;
+    }
+    var a: Attr;
+    a.z = vz(1u);
+    a.c = vcol(1u);
+    a.f = vf(1u);
+    a.q = F64_ONE;
+    if (cw(0u) & 2u) == 0u {
+        return a;
+    }
+    // A zero extent leaves the attribute at the first vertex (never
+    // drawn natively; reachable through the anchored path only).
+    let ny = (i64(Y) * 16li - i64(y0)) * sy;
+    let nx = (i64(X) * 16li - i64(x0)) * sx;
+    if (cw(0u) & 16u) != 0u {
+        a.u = vu(0u);
+        a.v = vv(0u);
+        if dx != 0li {
+            a.u = lerp(vu(0u), vu(1u), nx, dx);
+        }
+        if dy != 0li {
+            a.v = lerp(vv(0u), vv(1u), ny, dy);
+        }
+    } else {
+        a.s = f32to64(vs(0u));
+        a.q = f32to64(vq(0u));
+        a.t = f32to64(vt(0u));
+        if dy != 0li {
+            a.t = lerp_f(vt(0u), vt(1u), ny, dy);
+        }
+        if dx != 0li {
+            a.s = lerp_f(vs(0u), vs(1u), nx, dx);
+            a.q = lerp_f(vq(0u), vq(1u), nx, dx);
+        }
+    }
+    return a;
+}
+
+fn sprite(k: i32, X: i32, Y: i32) -> Hit {
+    var h: Hit;
+    let x0 = vx(0u) * k;
+    let y0 = vy(0u) * k;
+    let x1 = vx(1u) * k;
+    let y1 = vy(1u) * k;
+    h.ok = X >= ceil16(min(x0, x1)) && X <= ceil16(max(x0, x1)) - 1 && Y >= ceil16(min(y0, y1))
+        && Y <= ceil16(max(y0, y1)) - 1;
+    if h.ok {
+        h.a = sprite_attr(k, X, Y);
+    }
+    return h;
+}
+
+struct W3 {
+    w0: i64,
+    w1: i64,
+    w2: i64,
+    area: i64,
+}
+
+fn edge(ax: i64, ay: i64, bx: i64, by: i64, px: i64, py: i64) -> i64 {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+fn tri_w(k: i32, X: i32, Y: i32) -> W3 {
+    let kk = i64(k);
+    let ax = i64(vx(0u)) * kk;
+    let ay = i64(vy(0u)) * kk;
+    let bx = i64(vx(1u)) * kk;
+    let by = i64(vy(1u)) * kk;
+    let cx = i64(vx(2u)) * kk;
+    let cy = i64(vy(2u)) * kk;
+    let px = i64(X) * 16li;
+    let py = i64(Y) * 16li;
+    let area = (u2i(pw(34u)) | (u2i(pw(35u)) << 32u)) * kk * kk;
+    return W3(edge(bx, by, cx, cy, px, py), edge(cx, cy, ax, ay, px, py), edge(ax, ay, bx, by, px, py), area);
+}
+
+fn sum3(w: W3, a: i64, b: i64, c: i64) -> i64 {
+    return divf(w.w0 * a + w.w1 * b + w.w2 * c, w.area);
+}
+
+fn fl3(w: W3, s0: u32, s1: u32, s2: u32) -> u64 {
+    let m0 = fmul(i64to64(w.w0), f32to64(s0));
+    let m1 = fmul(i64to64(w.w1), f32to64(s1));
+    let m2 = fmul(i64to64(w.w2), f32to64(s2));
+    return fdiv(fadd(fadd(m0, m1), m2), i64to64(w.area));
+}
+
+fn tri_attr(w: W3) -> Attr {
+    var a: Attr;
+    if (cw(0u) & 1u) != 0u {
+        let c0 = vcol(0u);
+        let c1 = vcol(1u);
+        let c2 = vcol(2u);
+        a.c = vec4<i32>(i32(sum3(w, i64(c0.x), i64(c1.x), i64(c2.x))), i32(sum3(w, i64(c0.y), i64(c1.y), i64(c2.y))),
+            i32(sum3(w, i64(c0.z), i64(c1.z), i64(c2.z))), i32(sum3(w, i64(c0.w), i64(c1.w), i64(c2.w))));
+    } else {
+        let p = pw(36u);
+        a.c = vec4<i32>(i32(p & 0xFFu), i32((p >> 8u) & 0xFFu), i32((p >> 16u) & 0xFFu), i32(p >> 24u));
+    }
+    // Z: the weighted sum needs 66 bits; split Z in 16-bit halves.
+    let zh = sum3(w, u2i(vz(0u) >> 16u), u2i(vz(1u) >> 16u), u2i(vz(2u) >> 16u));
+    let sh = w.w0 * u2i(vz(0u) >> 16u) + w.w1 * u2i(vz(1u) >> 16u) + w.w2 * u2i(vz(2u) >> 16u);
+    let rh = sh - zh * w.area;
+    let lo = w.w0 * u2i(vz(0u) & 0xFFFFu) + w.w1 * u2i(vz(1u) & 0xFFFFu) + w.w2 * u2i(vz(2u) & 0xFFFFu);
+    a.z = clampz((zh << 16u) + divf((rh << 16u) + lo, w.area));
+    a.f = i32(sum3(w, i64(vf(0u)), i64(vf(1u)), i64(vf(2u))));
+    a.q = F64_ONE;
+    if (cw(0u) & 2u) != 0u {
+        if (cw(0u) & 16u) != 0u {
+            a.u = i32(sum3(w, i64(vu(0u)), i64(vu(1u)), i64(vu(2u))));
+            a.v = i32(sum3(w, i64(vv(0u)), i64(vv(1u)), i64(vv(2u))));
+        } else {
+            a.s = fl3(w, vs(0u), vs(1u), vs(2u));
+            a.t = fl3(w, vt(0u), vt(1u), vt(2u));
+            a.q = fl3(w, vq(0u), vq(1u), vq(2u));
+        }
+    }
+    return a;
+}
+
+fn tri_in(w: i64, e: u32) -> bool {
+    return w > 0li || (w == 0li && ((pw(37u) >> e) & 1u) != 0u);
+}
+
+fn triangle(k: i32, X: i32, Y: i32) -> Hit {
+    var h: Hit;
+    let w = tri_w(k, X, Y);
+    h.ok = tri_in(w.w0, 0u) && tri_in(w.w1, 1u) && tri_in(w.w2, 2u);
+    if h.ok {
+        h.a = tri_attr(w);
+    }
+    return h;
+}
+
+// Brings a coordinate (12.4 texels, up to +-2^30) into +-2^25 so it can
+// be scaled by k: every wrap mode sees the same texel (the low 20 bits
+// and the side of the texture are kept; textures are at most 1024 wide).
+fn fold(u: i32) -> i32 {
+    if u >= 0x1000000 {
+        return (u & 0xFFFFF) | 0x1000000;
+    }
+    if u < -0x1000000 {
+        return (u & 0xFFFFF) - 0x2000000;
+    }
+    return u;
+}
+
+// Texture coordinates at the drawing resolution. At k x: the hi-res
+// sample's coordinate times k, except on an axis where the texture maps
+// 1:1 to pixels (sprite / affine UV triangle, see record.rs): there the
+// native pixel's own texel, subdivided by the sample position, so a
+// frame buffer copied or filtered 1:1 stays aligned to its hi-res texels.
+fn tex_uv(kind: u32, k: i32, X: i32, Y: i32, a: Attr) -> vec3<i32> {
+    var t = texcoord(a);
+    if k == 1 {
+        return t;
+    }
+    t.x = fold(t.x) * k;
+    t.y = fold(t.y) * k;
+    let fl = pw(3u);
+    if (fl & 3u) == 0u {
+        return t;
+    }
+    let px = divf32(X, k);
+    let py = divf32(Y, k);
+    var na: Attr;
+    if kind == 6u {
+        na = sprite_attr(1, px, py);
+    } else {
+        na = tri_attr(tri_w(1, px, py));
+    }
+    let n = vec2<i32>(fold(texcoord(na).x), fold(texcoord(na).y));
+    if (fl & 1u) != 0u {
+        var sub = X - px * k;
+        if (fl & 4u) != 0u {
+            sub = k - 1 - sub;
+        }
+        t.x = k * 16 * (n.x >> 4u) + 16 * sub + (n.x & 15);
+    }
+    if (fl & 2u) != 0u {
+        var sub = Y - py * k;
+        if (fl & 8u) != 0u {
+            sub = k - 1 - sub;
+        }
+        t.y = k * 16 * (n.y >> 4u) + 16 * sub + (n.y & 15);
+    }
+    return t;
+}
+
+fn raster(pi: u32, X: u32, Y: u32) {
+    P = pi * PW;
+    C = pw(1u) * CW;
+    let k = i32(g_k);
+    let kind = pw(0u);
+    let x = i32(X);
+    let y = i32(Y);
+    var h: Hit;
+    switch kind {
+        case 0u: {
+            h = point(k, x, y);
+        }
+        case 1u, 2u: {
+            h = line(k, x, y);
+        }
+        case 6u: {
+            h = sprite(k, x, y);
+        }
+        default: {
+            h = triangle(k, x, y);
+        }
+    }
+    if !h.ok {
+        return;
+    }
+    var uvl = vec3<i32>(0);
+    if (cw(0u) & 2u) != 0u {
+        uvl = tex_uv(kind, k, x, y, h.a);
+    }
+    shade(divf32(x, k), divf32(y, k), X, Y, (Y % g_k) * g_k + X % g_k, h.a, uvl);
+}
+
+// ------------------------------------------------------------- kernels
+
+fn setup(hi: bool, k: u32) {
+    g_hi = hi;
+    g_k = k;
+    g_kk = k * k;
+}
+
+// One workgroup per 8 x 8 tile of a batch; each thread owns k*k pixels
+// of the tile and walks the tile's primitives in submission order.
+@compute @workgroup_size(64)
+fn draw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
+    @builtin(local_invocation_index) li: u32) {
+    let t = wg.x + wg.y * nw.x;
+    if t >= opw(3u) {
+        return;
+    }
+    let k = opw(1u);
+    setup(opw(2u) != 0u, k);
+    let tb = opw(0u) + t * 3u;
+    let txy = bins[tb];
+    let ls = bins[tb + 1u];
+    let ln = bins[tb + 2u];
+    let side = 8u * k;
+    let ox = (txy & 0xFFFFu) * side;
+    let oy = (txy >> 16u) * side;
+    let per = k * k;
+    for (var i = 0u; i < ln; i++) {
+        let pi = bins[ls + i];
+        for (var j = 0u; j < per; j++) {
+            let p = li + 64u * j;
+            raster(pi, ox + p % side, oy + p / side);
+        }
+    }
+}
+
+// CLUT loads (load_clut in tex.rs) into snapshot slots, in order: each
+// copies its source slot, then overwrites the loaded entries.
+@compute @workgroup_size(256)
+fn clut(@builtin(local_invocation_index) li: u32) {
+    setup(false, 1u);
+    let base = opw(0u);
+    let n = opw(1u);
+    for (var l = 0u; l < n; l++) {
+        let d = base + l * 8u;
+        let src = bins[d] * 512u;
+        let dst = bins[d + 1u] * 512u;
+        cluts[dst + li] = cluts[src + li];
+        cluts[dst + li + 256u] = cluts[src + li + 256u];
+        storageBarrier();
+        let psm = bins[d + 2u];
+        let cpsm0 = bins[d + 3u];
+        let csm = bins[d + 4u] != 0u;
+        let csa = bins[d + 5u];
+        let cbp = bins[d + 6u];
+        let tc = bins[d + 7u];
+        let t8 = psm == 0x13u || psm == 0x1Bu;
+        let count = select(16u, 256u, t8);
+        if li < count {
+            var cpsm = 0u;
+            if cpsm0 == 0x02u || cpsm0 == 0x0Au {
+                cpsm = cpsm0;
+            }
+            var v: u32;
+            if csm {
+                v = read_pixel(cpsm, cbp, tc & 0xFFu, ((tc >> 8u) & 0xFFu) * 16u + li, tc >> 16u, 0u);
+            } else {
+                var x: u32;
+                var y: u32;
+                if t8 {
+                    let p = (li & 0xE7u) | ((li & 8u) << 1u) | ((li & 0x10u) >> 1u);
+                    x = p & 15u;
+                    y = p >> 4u;
+                } else {
+                    x = li & 7u;
+                    y = li >> 3u;
+                }
+                v = read_pixel(cpsm, cbp, 1u, x, y, 0u);
+            }
+            if cpsm == 0u {
+                let e = ((csa & 15u) * 16u + li) & 255u;
+                cluts[dst + e] = v & 0xFFFFu;
+                cluts[dst + 256u + e] = v >> 16u;
+            } else {
+                cluts[dst + ((csa * 16u + li) & 511u)] = v & 0xFFFFu;
+            }
+        }
+        storageBarrier();
+    }
+}
+
+fn gid(id: vec3<u32>, nw: vec3<u32>) -> u32 {
+    return id.x + id.y * nw.x * 64u;
+}
+
+// Host -> local pixels: native memory and every sample plane.
+@compute @workgroup_size(64)
+fn upload(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let g = gid(id, nw);
+    let n = opw(3u);
+    let serial = opw(10u) != 0u;
+    var i0 = g;
+    var i1 = g + 1u;
+    if serial {
+        if g != 0u {
+            return;
+        }
+        i0 = 0u;
+        i1 = n;
+    } else if g >= n {
+        return;
+    }
+    let base = opw(0u);
+    let start = opw(1u);
+    let p0 = opw(2u);
+    let bp = opw(4u);
+    let bw = opw(5u);
+    let psm = opw(6u);
+    let w = opw(7u);
+    let sx = opw(8u);
+    let sy = opw(9u);
+    let kk = opw(15u);
+    let bits = psm_bits(psm);
+    for (var i = i0; i < i1; i++) {
+        let b = start + i * bits;
+        let wi = base + b / 32u;
+        let off = b % 32u;
+        var v = bins[wi] >> off;
+        if off + bits > 32u {
+            v |= bins[wi + 1u] << (32u - off);
+        }
+        if bits < 32u {
+            v &= (1u << bits) - 1u;
+        }
+        let p = p0 + i;
+        let x = (sx + p % w) & 2047u;
+        let y = (sy + p / w) & 2047u;
+        setup(false, 1u);
+        write_pixel(psm, bp, bw, x, y, v, 0u);
+        if kk > 0u {
+            g_hi = true;
+            g_kk = kk;
+            for (var j = 0u; j < kk; j++) {
+                write_pixel(psm, bp, bw, x, y, v, j);
+            }
+        }
+    }
+}
+
+fn copy_one(xx: u32, yy: u32, kk: u32) {
+    let sbp = opw(0u);
+    let sbw = opw(1u);
+    let spsm = opw(2u);
+    let dbp = opw(3u);
+    let dbw = opw(4u);
+    let dpsm = opw(5u);
+    let sx = (opw(6u) + xx) & 2047u;
+    let sy = (opw(7u) + yy) & 2047u;
+    let dx = (opw(8u) + xx) & 2047u;
+    let dy = (opw(9u) + yy) & 2047u;
+    setup(false, 1u);
+    write_pixel(dpsm, dbp, dbw, dx, dy, read_pixel(spsm, sbp, sbw, sx, sy, 0u), 0u);
+    if kk > 0u {
+        g_hi = true;
+        g_kk = kk;
+        for (var j = 0u; j < kk; j++) {
+            write_pixel(dpsm, dbp, dbw, dx, dy, read_pixel(spsm, sbp, sbw, sx, sy, j), j);
+        }
+    }
+}
+
+// Local -> local copy (local_copy in transfer.rs); serial in TRXPOS.DIR
+// order when source and destination share pages.
+@compute @workgroup_size(64)
+fn copy(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let g = gid(id, nw);
+    let w = opw(10u);
+    let h = opw(11u);
+    let dir = opw(12u);
+    let kk = opw(15u);
+    if opw(13u) != 0u {
+        if g != 0u {
+            return;
+        }
+        for (var j = 0u; j < h; j++) {
+            var yy = j;
+            if (dir & 1u) != 0u {
+                yy = h - 1u - j;
+            }
+            for (var i = 0u; i < w; i++) {
+                var xx = i;
+                if (dir & 2u) != 0u {
+                    xx = w - 1u - i;
+                }
+                copy_one(xx, yy, kk);
+            }
+        }
+        return;
+    }
+    if g >= w * h {
+        return;
+    }
+    copy_one(g % w, g / w, kk);
+}
+
+// Native memory into every sample plane (scale change, state load).
+@compute @workgroup_size(64)
+fn expand(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let w = gid(id, nw);
+    let kk = opw(15u);
+    if w >= 1048576u {
+        return;
+    }
+    let v = atomicLoad(&nat[w]);
+    for (var j = 0u; j < kk; j++) {
+        atomicStore(&him[w * kk + j], v);
+    }
+}
+
+// Soft-float self test: pairs of operands in `bins`, results in `cluts`.
+@compute @workgroup_size(64)
+fn f64test(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if i >= opw(0u) {
+        return;
+    }
+    let b = i * 4u;
+    let a = u64(bins[b]) | (u64(bins[b + 1u]) << 32u);
+    let c = u64(bins[b + 2u]) | (u64(bins[b + 3u]) << 32u);
+    let o = i * 12u;
+    let r = array<u64, 4>(fadd(a, c), fmul(a, c), fdiv(a, c), fsub(a, c));
+    for (var n = 0u; n < 4u; n++) {
+        cluts[o + n * 2u] = u32(r[n] & 0xFFFFFFFFlu);
+        cluts[o + n * 2u + 1u] = u32(r[n] >> 32u);
+    }
+    let a32 = bins[b];
+    cluts[o + 8u] = u32(f32to64(a32) & 0xFFFFFFFFlu);
+    cluts[o + 9u] = u32(f32to64(a32) >> 32u);
+    cluts[o + 10u] = f64to32(a);
+    cluts[o + 11u] = bitcast<u32>(ffloor_i(a));
+}

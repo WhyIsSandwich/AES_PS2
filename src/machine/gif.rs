@@ -1,0 +1,401 @@
+//! GIF path arbitration (EE User's Manual, GIF chapter): PATH1 (VU1
+//! XGKICK), PATH2 (VIF1 DIRECT / DIRECTHL) and PATH3 (GIF DMA ch2 or the
+//! GIF FIFO window) share one packet parser ([`Gif`], a state per path)
+//! and the GS.
+//!
+//! Rules: a path owns the GIF from its first tag until the end of the
+//! packet (EOP); when the GIF is free the highest priority path with
+//! data wins (PATH1 > PATH2 > PATH3). PATH3 IMAGE data in intermittent
+//! mode (MODE.IMT) is given up every [`IMT_SLICE_QW`] quadwords when
+//! PATH1 / PATH2 wait (STAT.IP3); DIRECTHL never interrupts it (the VIF
+//! holds it back). PATH3 cannot start a new packet while masked (MODE.M3R
+//! or VIF1 MSKPATH3); a packet already started is finished. CTRL.PSE
+//! pauses the GIF; a held SIGNAL (`Gs::stalled`) stops it too.
+
+use std::collections::VecDeque;
+
+use aruan_snap::{Reader, Writer};
+
+use crate::gs::gif::{FLG_IMAGE, FLG_PACKED, FLG_REGLIST};
+use crate::gs::{Gif, GifEvent, Gs};
+
+pub const GIF_CTRL: u32 = 0x1000_3000;
+pub const GIF_MODE: u32 = 0x1000_3010;
+pub const GIF_STAT: u32 = 0x1000_3020;
+pub const GIF_TAG0: u32 = 0x1000_3040;
+pub const GIF_TAG1: u32 = 0x1000_3050;
+pub const GIF_TAG2: u32 = 0x1000_3060;
+pub const GIF_TAG3: u32 = 0x1000_3070;
+pub const GIF_CNT: u32 = 0x1000_3080;
+pub const GIF_P3CNT: u32 = 0x1000_3090;
+pub const GIF_P3TAG: u32 = 0x1000_30A0;
+pub const GIF_FIFO: u32 = 0x1000_6000;
+
+pub const CTRL_RST: u32 = 1 << 0;
+pub const CTRL_PSE: u32 = 1 << 3;
+pub const MODE_M3R: u32 = 1 << 0;
+pub const MODE_IMT: u32 = 1 << 2;
+
+/// Intermittent-mode slice of PATH3 IMAGE data, in quadwords.
+pub const IMT_SLICE_QW: u32 = 8;
+/// GIF FIFO depth (PATH3), in quadwords.
+pub const GIF_FIFO_QW: usize = 16;
+/// Assumption: PATH2 data buffered between VIF1 and the GIF, in
+/// quadwords (the VIF waits when it is full).
+pub const PATH2_QUEUE_QW: usize = 16;
+
+/// The GIF: arbitration, registers, per-path input queues.
+pub struct GifUnit {
+    pub parser: Gif,
+    /// PATH1: packets copied out of VU1 data memory by XGKICK.
+    pub p1: VecDeque<[u32; 4]>,
+    /// PATH2: VIF1 DIRECT data.
+    pub p2: VecDeque<[u32; 4]>,
+    /// PATH3: the GIF FIFO (DMA ch2, 0x1000_6000).
+    pub p3: VecDeque<[u32; 4]>,
+    /// Path holding the GIF: 0 none, 1..=3.
+    pub owner: u8,
+    pub ctrl: u32,
+    pub mode: u32,
+    /// Last GIFtag read (TAG0-TAG3).
+    pub tag: [u32; 4],
+    /// VIF1 MSKPATH3, mirrored by the machine.
+    pub vif_mask: bool,
+    /// PATH3 was interrupted inside IMAGE data (STAT.IP3).
+    pub ip3: bool,
+    /// Per path: the next quadword is a GIFtag.
+    expect_tag: [bool; 3],
+    /// Per path: FLG, NREG and data units left of the current tag (the
+    /// parser's view, kept here for STAT / CNT / P3CNT).
+    flg: [u32; 3],
+    nreg: [u32; 3],
+    left: [u32; 3],
+    eop: [bool; 3],
+    /// PATH3 IMAGE quadwords since the last slice boundary.
+    slice: u32,
+}
+
+impl Default for GifUnit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GifUnit {
+    pub fn new() -> Self {
+        GifUnit {
+            parser: Gif::new(),
+            p1: VecDeque::new(),
+            p2: VecDeque::new(),
+            p3: VecDeque::new(),
+            owner: 0,
+            ctrl: 0,
+            mode: 0,
+            tag: [0; 4],
+            vif_mask: false,
+            ip3: false,
+            expect_tag: [true; 3],
+            flg: [0; 3],
+            nreg: [0; 3],
+            left: [0; 3],
+            eop: [false; 3],
+            slice: 0,
+        }
+    }
+
+    /// CTRL.RST: parser, queues and arbitration back to idle.
+    /// Assumption: queued PATH1 / PATH2 data is dropped too.
+    pub fn reset(&mut self) {
+        let mask = self.vif_mask;
+        *self = GifUnit::new();
+        self.vif_mask = mask;
+    }
+
+    pub fn p3_masked(&self) -> bool {
+        self.mode & MODE_M3R != 0 || self.vif_mask
+    }
+
+    /// Room in the GIF FIFO (PATH3) for a quadword.
+    pub fn p3_can_accept(&self) -> bool {
+        self.p3.len() < GIF_FIFO_QW
+    }
+
+    /// PATH1 / PATH2 have data queued or own the GIF (FLUSH, MSCALF).
+    pub fn p12_busy(&self) -> bool {
+        !self.p1.is_empty() || self.parser.in_packet(0) || self.owner == 2
+    }
+
+    /// Anything queued or in flight on any path (FLUSHA).
+    pub fn busy(&self) -> bool {
+        !self.p1.is_empty()
+            || !self.p2.is_empty()
+            || !self.p3.is_empty()
+            || (0..3).any(|p| self.parser.in_packet(p))
+    }
+
+    /// PATH3 is inside IMAGE data.
+    pub fn p3_image(&self) -> bool {
+        !self.expect_tag[2] && self.flg[2] == FLG_IMAGE
+    }
+
+    /// XGKICK: copies the packet starting at quadword `qaddr` of VU1's
+    /// data memory into the PATH1 queue (tags followed to EOP).
+    /// Assumption: the packet is taken at the kick (a VU program that
+    /// rewrites the area before the GIF has read it would see the old
+    /// data go out); a packet longer than the memory is cut there.
+    pub fn xgkick(&mut self, data: &[u8], qaddr: u16) {
+        let nq = (data.len() / 16) as u32;
+        let rd = |q: u32| -> [u32; 4] {
+            let o = ((q % nq) * 16) as usize;
+            std::array::from_fn(|i| {
+                u32::from_le_bytes(data[o + i * 4..o + i * 4 + 4].try_into().unwrap())
+            })
+        };
+        let mut a = qaddr as u32;
+        let mut total = 0u32;
+        loop {
+            let t = rd(a);
+            self.p1.push_back(t);
+            total += 1;
+            a += 1;
+            let lo = t[0] as u64 | (t[1] as u64) << 32;
+            let nloop = (lo & 0x7FFF) as u32;
+            let eop = lo >> 15 & 1 != 0;
+            let flg = ((lo >> 58) & 3) as u32;
+            let nreg = match (lo >> 60) as u32 & 0xF {
+                0 => 16,
+                n => n,
+            };
+            let size = match flg {
+                FLG_PACKED => nloop * nreg,
+                FLG_REGLIST => (nloop * nreg).div_ceil(2),
+                _ => nloop,
+            };
+            for _ in 0..size {
+                if total >= nq {
+                    return;
+                }
+                self.p1.push_back(rd(a));
+                total += 1;
+                a += 1;
+            }
+            if eop || total >= nq {
+                return;
+            }
+        }
+    }
+
+    fn source(&mut self, path: u8) -> &mut VecDeque<[u32; 4]> {
+        match path {
+            1 => &mut self.p1,
+            2 => &mut self.p2,
+            _ => &mut self.p3,
+        }
+    }
+
+    /// Moves data from the path queues into the GS as far as the rules
+    /// allow; true when anything moved. Every drawn primitive happens
+    /// inside the GS here.
+    pub fn service(&mut self, gs: &mut Gs) -> bool {
+        let mut progress = false;
+        loop {
+            if self.ctrl & CTRL_PSE != 0 || gs.stalled() {
+                break;
+            }
+            if self.owner == 0 {
+                self.owner = if !self.p1.is_empty() {
+                    1
+                } else if !self.p2.is_empty() {
+                    2
+                } else if !self.p3.is_empty() && (self.parser.in_packet(2) || !self.p3_masked()) {
+                    3
+                } else {
+                    break;
+                };
+                if self.owner == 3 {
+                    self.ip3 = false;
+                }
+            }
+            let path = self.owner;
+            let Some(q) = self.source(path).pop_front() else {
+                break;
+            };
+            progress = true;
+            let p = (path - 1) as usize;
+            let was_tag = self.expect_tag[p];
+            if was_tag {
+                self.tag = q;
+                let lo = q[0] as u64 | (q[1] as u64) << 32;
+                self.flg[p] = ((lo >> 58) & 3).min(FLG_IMAGE as u64) as u32;
+                self.nreg[p] = match (lo >> 60) as u32 & 0xF {
+                    0 => 16,
+                    n => n,
+                };
+                let nloop = (lo & 0x7FFF) as u32;
+                self.eop[p] = lo >> 15 & 1 != 0;
+                self.left[p] = match self.flg[p] {
+                    FLG_IMAGE => nloop,
+                    _ => nloop * self.nreg[p],
+                };
+                if path == 3 {
+                    self.slice = 0;
+                }
+            } else {
+                let used = if self.flg[p] == FLG_REGLIST { 2 } else { 1 };
+                self.left[p] = self.left[p].saturating_sub(used);
+            }
+            match self.parser.qword(p, q, gs) {
+                GifEvent::InTag => self.expect_tag[p] = false,
+                GifEvent::TagEnd => self.expect_tag[p] = true,
+                GifEvent::PacketEnd => {
+                    self.expect_tag[p] = true;
+                    self.owner = 0;
+                    continue;
+                }
+            }
+            if path == 3 && !was_tag && self.flg[2] == FLG_IMAGE && self.mode & MODE_IMT != 0 {
+                self.slice += 1;
+                if self.slice >= IMT_SLICE_QW {
+                    self.slice = 0;
+                    if !self.expect_tag[2] && (!self.p1.is_empty() || !self.p2.is_empty()) {
+                        self.ip3 = true;
+                        self.owner = 0;
+                    }
+                }
+            }
+        }
+        progress
+    }
+
+    pub fn stat(&self) -> u32 {
+        let mut s = 0;
+        s |= (self.mode & MODE_M3R != 0) as u32;
+        s |= (self.vif_mask as u32) << 1;
+        s |= ((self.mode & MODE_IMT != 0) as u32) << 2;
+        s |= ((self.ctrl & CTRL_PSE != 0) as u32) << 3;
+        s |= (self.ip3 as u32) << 5;
+        s |= (!self.p3.is_empty() as u32) << 6;
+        s |= (!self.p2.is_empty() as u32) << 7;
+        s |= (!self.p1.is_empty() as u32) << 8;
+        s |= ((self.owner != 0) as u32) << 9;
+        s |= (self.owner as u32) << 10;
+        s |= (self.p3.len().min(31) as u32) << 24;
+        s
+    }
+
+    fn loopcnt(&self, p: usize) -> u32 {
+        match self.flg[p] {
+            FLG_IMAGE => self.left[p],
+            _ => self.left[p].div_ceil(self.nreg[p].max(1)),
+        }
+    }
+
+    pub fn read(&self, addr: u32) -> u32 {
+        match addr & !0xF {
+            GIF_CTRL => self.ctrl & CTRL_PSE,
+            GIF_MODE => self.mode,
+            GIF_STAT => self.stat(),
+            GIF_TAG0 => self.tag[0],
+            GIF_TAG1 => self.tag[1],
+            GIF_TAG2 => self.tag[2],
+            GIF_TAG3 => self.tag[3],
+            GIF_CNT => {
+                let p = self.owner.max(1) as usize - 1;
+                let regcnt = if self.flg[p] == FLG_IMAGE {
+                    0
+                } else {
+                    let n = self.nreg[p].max(1);
+                    (n - self.left[p] % n) % n
+                };
+                (self.loopcnt(p) & 0x7FFF) | (regcnt & 0xF) << 16
+            }
+            GIF_P3CNT => {
+                if self.ip3 {
+                    self.loopcnt(2) & 0x7FFF
+                } else {
+                    0
+                }
+            }
+            GIF_P3TAG => (self.loopcnt(2) & 0x7FFF) | (self.eop[2] as u32) << 15,
+            _ => 0,
+        }
+    }
+
+    pub fn write(&mut self, addr: u32, v: u32) {
+        match addr & !0xF {
+            GIF_CTRL => {
+                if v & CTRL_RST != 0 {
+                    self.reset();
+                }
+                self.ctrl = v & CTRL_PSE;
+            }
+            GIF_MODE => self.mode = v & (MODE_M3R | MODE_IMT),
+            _ => {}
+        }
+    }
+
+    pub fn save(&self, w: &mut Writer) {
+        self.parser.save(w);
+        for q in [&self.p1, &self.p2, &self.p3] {
+            w.u32(q.len() as u32);
+            for x in q {
+                w.u32s(x);
+            }
+        }
+        w.u8(self.owner);
+        w.u32(self.ctrl);
+        w.u32(self.mode);
+        w.u32s(&self.tag);
+        w.bool(self.vif_mask);
+        w.bool(self.ip3);
+        for p in 0..3 {
+            w.bool(self.expect_tag[p]);
+            w.u32(self.flg[p]);
+            w.u32(self.nreg[p]);
+            w.u32(self.left[p]);
+            w.bool(self.eop[p]);
+        }
+        w.u32(self.slice);
+    }
+
+    pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
+        self.parser.load(r)?;
+        for i in 0..3 {
+            let n = r.u32()? as usize;
+            if n > 1 << 20 {
+                return Err("gif: bad queue length".into());
+            }
+            let mut q = VecDeque::with_capacity(n);
+            for _ in 0..n {
+                let v = r.u32s()?;
+                if v.len() != 4 {
+                    return Err("gif: bad queue entry".into());
+                }
+                q.push_back([v[0], v[1], v[2], v[3]]);
+            }
+            *self.source(i as u8 + 1) = q;
+        }
+        self.owner = r.u8()?;
+        if self.owner > 3 {
+            return Err("gif: bad owner".into());
+        }
+        self.ctrl = r.u32()?;
+        self.mode = r.u32()?;
+        let t = r.u32s()?;
+        if t.len() != 4 {
+            return Err("gif: bad tag".into());
+        }
+        self.tag.copy_from_slice(&t);
+        self.vif_mask = r.bool()?;
+        self.ip3 = r.bool()?;
+        for p in 0..3 {
+            self.expect_tag[p] = r.bool()?;
+            self.flg[p] = r.u32()?.min(FLG_IMAGE);
+            self.nreg[p] = r.u32()?;
+            self.left[p] = r.u32()?;
+            self.eop[p] = r.bool()?;
+        }
+        self.slice = r.u32()?;
+        Ok(())
+    }
+}

@@ -1,0 +1,1464 @@
+//! The whole PlayStation 2: [`Ps2`] ties the EE core, the EE-side bus
+//! ([`Bus`]: memory, DMAC, VIF0 / VIF1, GIF, GS, VU0 / VU1, timers, INTC,
+//! SIF), the IOP side ([`IopSide`]) and the video timing together on one
+//! deterministic schedule.
+//!
+//! # Schedule
+//!
+//! Time is the EE core clock ([`EE_HZ`], 294.912 MHz; BUSCLK is half of
+//! it, the IOP an eighth). The EE runs in slices of at most [`QUANTUM`]
+//! cycles; a slice also ends at the next video event (line start,
+//! H-BLANK end) and early when the EE starts something that needs
+//! service (DMA start, FIFO write, VU start: `Bus::kick`). After each
+//! slice every other unit is brought up to the EE's clock in a fixed
+//! order: EE timers, VU0 and VU1 micro mode (same clock as the EE), the
+//! DMAC / VIF / GIF pump ([`dmac::QW_PER_BUSCLK`] quadwords per BUSCLK),
+//! then the IOP side. Nothing depends on host time or threads.
+//!
+//! # Video
+//!
+//! Line timing follows the broadcast standards: NTSC lines at
+//! 4.5 MHz / 286 (15734.27 Hz), PAL lines at 15625 Hz; fields of 262 /
+//! 263 lines (NTSC, interlaced; 262 progressive) or 312 / 313 (PAL; 312
+//! progressive). The mode comes from the GS (SMODE1.CMOD = 3 is PAL,
+//! SMODE2.INT interlace), read at each field start. Each field starts
+//! with V-BLANK end (VBOF) at line 0; V-BLANK starts (VBON, GS VSINT and
+//! CSR.FIELD, the picture is taken) at [`VBLANK_LINE_NTSC`] /
+//! [`VBLANK_LINE_PAL`]. Every line starts with H-BLANK (GS HSINT,
+//! H-BLANK-clocked timers), which lasts [`HBLANK_EE_NTSC`] /
+//! [`HBLANK_EE_PAL`] cycles. `run_frame` runs one field and returns right
+//! after V-BLANK start.
+
+pub mod gif;
+#[cfg(feature = "host-gpu")]
+pub mod gpu;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use aruan_snap::{Reader, Writer};
+use aruanps2_ee::Ee;
+use aruanps2_vu::VuStop;
+
+use crate::bus::{Bus, VPU_STOP_D, VPU_STOP_T, Vu0Host, Vu1Host};
+use crate::disc::Disc;
+use crate::dmac::{self, CH_NAMES};
+use crate::gs::{Gs, GsEvent};
+use crate::hle::EeHle;
+use crate::intc::{self, LINE_NAMES};
+use crate::iop_bus::{IopCtx, IopSide, RealIop};
+use crate::pad::{PRESSURE_ORDER, Pad};
+use crate::vif::{Vif, VifEnv};
+
+pub use gif::GifUnit;
+
+// Presentation choices and the PCRTC snapshot: the GPU renderer's own
+// types; the CPU-only build compiles the same file for them.
+#[cfg(feature = "host-gpu")]
+pub use crate::gs::gpu::present;
+#[cfg(not(feature = "host-gpu"))]
+#[path = "../gs/gpu/present.rs"]
+pub mod present;
+pub use present::{Crtc, Deinterlace, Post, PresentOpts};
+
+/// EE core clock.
+pub const EE_HZ: u64 = 294_912_000;
+/// EE cycles per IOP cycle (IOP 36.864 MHz).
+pub const IOP_DIV: u64 = 8;
+/// Longest EE slice between two services of the other units.
+/// Assumption (interrupt / DMA latency): 128 EE cycles = 64 BUSCLK.
+pub const QUANTUM: u64 = 128;
+/// Audio output rate (stereo).
+pub const AUDIO_HZ: u64 = 48_000;
+/// EE cycles per output sample frame (294 912 000 / 48 000).
+pub const EE_PER_SAMPLE: u64 = EE_HZ / AUDIO_HZ;
+
+/// NTSC line period in EE cycles = EE_HZ * 286 / 4 500 000, as a
+/// fraction (numerator, denominator).
+pub const LINE_NTSC: (u64, u64) = (EE_HZ * 286, 4_500_000);
+/// PAL line period = EE_HZ / 15 625.
+pub const LINE_PAL: (u64, u64) = (EE_HZ, 15_625);
+/// Assumption: V-BLANK starts after 240 (NTSC) / 288 (PAL) lines of the
+/// field.
+pub const VBLANK_LINE_NTSC: u32 = 240;
+pub const VBLANK_LINE_PAL: u32 = 288;
+/// Assumption: H-BLANK length (NTSC 10.9 us, PAL 12 us) in EE cycles.
+pub const HBLANK_EE_NTSC: u64 = 3215;
+pub const HBLANK_EE_PAL: u64 = 3539;
+/// Assumption: in interlaced modes the field shown with CSR.FIELD = 0
+/// is the one with the extra line.
+pub const LONG_FIELD_IS_EVEN: bool = true;
+/// Picture shown before the first V-BLANK and while both read circuits
+/// are off (assumption: black, 640 x 448).
+pub const BLANK_PICTURE: (usize, usize) = (640, 448);
+/// GS events buffered for the GPU renderer before they are submitted
+/// mid-frame (bounds the buffer during big uploads; otherwise everything
+/// goes at the vertical blank or at a sync point).
+pub const GPU_FLUSH_EVENTS: usize = 1 << 16;
+
+const STATE_MAGIC: &[u8; 8] = b"APS2ST01";
+/// 2: the RDRAM controller, CDVD, SIO2 and SPU2 joined the state.
+const STATE_VERSION: u32 = 3;
+
+/// Host time per block, for the front end's Auto resolution logic.
+/// Every field is nanoseconds except `frames`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Profile {
+    pub frames: u64,
+    pub total: u64,
+    pub ee: u64,
+    pub vu0: u64,
+    pub vu1: u64,
+    /// DMAC / VIF / GIF pump including GS drawing.
+    pub gs: u64,
+    pub iop: u64,
+    pub spu2: u64,
+    pub ipu: u64,
+    pub gpu_wait: u64,
+}
+
+impl Profile {
+    /// One line: milliseconds per frame for each part.
+    pub fn line(&self) -> String {
+        let f = self.frames.max(1) as f64 * 1e6;
+        let parts = self.ee + self.vu0 + self.vu1 + self.gs + self.iop + self.spu2 + self.ipu;
+        let other = self.total.saturating_sub(parts + self.gpu_wait);
+        format!(
+            "ms/frame: total {:.2} ee {:.2} vu0 {:.2} vu1 {:.2} gs {:.2} iop {:.2} spu2 {:.2} ipu {:.2} gpu-wait {:.2} other {:.2} ({} frames)",
+            self.total as f64 / f,
+            self.ee as f64 / f,
+            self.vu0 as f64 / f,
+            self.vu1 as f64 / f,
+            self.gs as f64 / f,
+            self.iop as f64 / f,
+            self.spu2 as f64 / f,
+            self.ipu as f64 / f,
+            self.gpu_wait as f64 / f,
+            other as f64 / f,
+            self.frames
+        )
+    }
+}
+
+/// A renderer's picture: 0x00RRGGBB, `w` x `h`, drawn at `k` x the
+/// native size (presentation filters may resize it further).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedPicture {
+    pub pixels: Arc<Vec<u32>>,
+    pub w: usize,
+    pub h: usize,
+    pub k: u32,
+}
+
+/// Who draws the GS's work for presentation.
+///
+/// The software reference renderer lives inside `Gs` (it draws into
+/// `Gs::mem` as primitives arrive). A renderer installed here and turned
+/// on with [`Ps2::set_renderer_gpu`] is *attached*: it receives the GS
+/// event stream (`GsEvent`: primitives, CLUT loads, transfers, image
+/// data) in order through `submit`, and presents at every V-BLANK. When
+/// it `owns_memory`, `Gs::local_draw` is off while it is attached:
+/// `Gs::mem` / `Gs::clut` are only brought up to date at the sync points
+/// (`sync_to`: a local -> host transfer, a savestate, a dump, detaching)
+/// and handed over again with `upload_all` (attach, state load).
+///
+/// Every method that waits for the device adds its time to what
+/// `take_waited` returns (reported as `Profile::gpu_wait`).
+pub trait Renderer: Send {
+    fn name(&self) -> &str;
+    fn is_gpu(&self) -> bool;
+    /// True when the renderer keeps local memory itself (`Gs::local_draw`
+    /// off while attached).
+    fn owns_memory(&self) -> bool {
+        false
+    }
+    /// Takes local memory, the CLUT and a host transfer in progress from
+    /// `gs` (attach, state load).
+    fn upload_all(&mut self, _gs: &Gs) {}
+    /// GS work in submission order since the last call.
+    fn submit(&mut self, _events: &[GsEvent]) {}
+    /// Writes local memory and the CLUT back into `gs` (waits).
+    fn sync_to(&mut self, _gs: &mut Gs) {}
+    /// Internal resolution 1..=4.
+    fn set_scale(&mut self, _k: u32) {}
+    /// Starts the picture of this V-BLANK from `gs`'s PCRTC registers;
+    /// false when there is none (both circuits off).
+    fn present(&mut self, _gs: &Gs, _opts: &PresentOpts) -> bool {
+        false
+    }
+    /// The newest finished picture (never waits).
+    fn take_picture(&mut self) -> Option<RenderedPicture> {
+        None
+    }
+    /// Waits for every picture in flight; the newest.
+    fn finish(&mut self) -> Option<RenderedPicture> {
+        None
+    }
+    /// The device error that disabled the renderer, if any.
+    fn error(&self) -> Option<String> {
+        None
+    }
+    /// Nanoseconds spent waiting for the device since the last call.
+    fn take_waited(&mut self) -> u64 {
+        0
+    }
+    /// Lines for `Ps2::debug_report`.
+    fn report(&self) -> String {
+        format!("renderer {}\n", self.name())
+    }
+}
+
+/// The software renderer: the GS's own local memory is the picture.
+/// Installing it detaches any GPU renderer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SoftwareRenderer;
+
+impl Renderer for SoftwareRenderer {
+    fn name(&self) -> &str {
+        "software"
+    }
+    fn is_gpu(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Video {
+    pal: bool,
+    interlaced: bool,
+    /// Line of the current field.
+    line: u32,
+    /// The current field is the odd one (CSR.FIELD).
+    odd: bool,
+    field_lines: u32,
+    vblank_line: u32,
+    /// Next event: false = line start, true = H-BLANK end.
+    in_hblank: bool,
+    /// EE cycle of the next event.
+    next: u64,
+    /// EE cycle the current line ends.
+    line_end: u64,
+    /// Line-period remainder (in 1 / denominator cycles).
+    frac: u64,
+}
+
+impl Video {
+    fn save(&self, w: &mut Writer) {
+        w.bool(self.pal);
+        w.bool(self.interlaced);
+        w.u32(self.line);
+        w.bool(self.odd);
+        w.u32(self.field_lines);
+        w.u32(self.vblank_line);
+        w.bool(self.in_hblank);
+        w.u64(self.next);
+        w.u64(self.line_end);
+        w.u64(self.frac);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Result<(), String> {
+        self.pal = r.bool()?;
+        self.interlaced = r.bool()?;
+        self.line = r.u32()?;
+        self.odd = r.bool()?;
+        self.field_lines = r.u32()?;
+        self.vblank_line = r.u32()?;
+        self.in_hblank = r.bool()?;
+        self.next = r.u64()?;
+        self.line_end = r.u64()?;
+        self.frac = r.u64()?;
+        if self.field_lines == 0 || self.line >= self.field_lines {
+            return Err("video: bad line counters".into());
+        }
+        Ok(())
+    }
+}
+
+pub struct Ps2 {
+    pub ee: Ee,
+    pub bus: Bus,
+    pub iop: Box<dyn IopSide>,
+    pub disc: Option<Disc>,
+    pub pads: [Pad; 2],
+    video: Video,
+    frames: u64,
+    pic: Vec<u32>,
+    pic_w: usize,
+    pic_h: usize,
+    /// The attached renderer's newest picture (k x).
+    hires: Option<RenderedPicture>,
+    audio_done: u64,
+    /// EE cycle the other units are synced to.
+    synced: u64,
+    gs_irq: bool,
+    scale: u32,
+    want_gpu: bool,
+    lazy: bool,
+    /// The GPU renderer (installed or opened); used while `attached`.
+    renderer: Option<Box<dyn Renderer>>,
+    attached: bool,
+    /// Events already searched for local -> host transfers.
+    scanned: usize,
+    /// Why the GPU renderer is not in use (empty: no reason recorded).
+    gpu_note: String,
+    present_opts: PresentOpts,
+    title: Option<String>,
+    prof: Profile,
+    /// Why the machine runs the way it does (a chosen BIOS that was
+    /// missing / invalid, ...); empty when nothing to say.
+    pub(crate) boot_note: String,
+    /// The real BIOS's file stem when booted through one (names the
+    /// NVRAM copy in the saves folder).
+    pub(crate) bios_stem: Option<String>,
+    /// Debug only (`PS2_JUMPS=n`, not state): the last n changes of the
+    /// EE's control flow (from, to, repeats), for `debug_report`.
+    jumps: Option<JumpRing>,
+}
+
+/// Recent non-sequential EE program counter changes (debug only).
+struct JumpRing {
+    cap: usize,
+    ring: std::collections::VecDeque<(u32, u32, u32)>,
+}
+
+impl JumpRing {
+    fn from_env() -> Option<Self> {
+        let n: usize = std::env::var("PS2_JUMPS").ok()?.parse().ok()?;
+        (n > 0).then(|| JumpRing {
+            cap: n,
+            ring: std::collections::VecDeque::with_capacity(n),
+        })
+    }
+
+    fn note(&mut self, from: u32, to: u32) {
+        // Tight loops alternate between a few jumps: fold repeats of the
+        // last four entries into their counts.
+        let n = self.ring.len();
+        for e in self.ring.range_mut(n.saturating_sub(4)..) {
+            if e.0 == from && e.1 == to {
+                e.2 += 1;
+                return;
+            }
+        }
+        if self.ring.len() == self.cap {
+            self.ring.pop_front();
+        }
+        self.ring.push_back((from, to, 1));
+    }
+}
+
+impl Default for Ps2 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ps2 {
+    /// Power-on: no disc, empty boot ROM, the real IOP CPU, no HLE hook.
+    pub fn new() -> Self {
+        let (bw, bh) = BLANK_PICTURE;
+        let mut p = Ps2 {
+            ee: Ee::new(),
+            bus: Bus::new(),
+            iop: Box::new(RealIop::new()),
+            disc: None,
+            pads: [Pad::new(), Pad::new()],
+            video: Video::default(),
+            frames: 0,
+            pic: vec![0; bw * bh],
+            pic_w: bw,
+            pic_h: bh,
+            hires: None,
+            audio_done: 0,
+            synced: 0,
+            gs_irq: false,
+            scale: 1,
+            want_gpu: false,
+            lazy: false,
+            renderer: None,
+            attached: false,
+            scanned: 0,
+            gpu_note: String::new(),
+            present_opts: PresentOpts::default(),
+            title: None,
+            prof: Profile::default(),
+            boot_note: String::new(),
+            bios_stem: None,
+            jumps: JumpRing::from_env(),
+        };
+        p.start_field();
+        p.video.next = 0;
+        p
+    }
+
+    pub fn insert_disc(&mut self, disc: Disc) {
+        self.disc = Some(disc);
+    }
+
+    /// Installs a boot ROM image at 0x1FC0_0000 (EE and IOP).
+    pub fn set_bios(&mut self, rom: Vec<u8>) {
+        self.bus.set_rom(rom);
+    }
+
+    /// Installs the EE-side HLE hook (see [`crate::hle`]).
+    pub fn set_hle(&mut self, h: Box<dyn EeHle>) {
+        self.bus.hle = Some(h);
+    }
+
+    /// Replaces the IOP side (the real CPU by default).
+    pub fn set_iop_side(&mut self, side: Box<dyn IopSide>) {
+        self.iop = side;
+    }
+
+    /// Installs a renderer. A GPU renderer replaces the one
+    /// `set_renderer_gpu` would open and is attached at once while the
+    /// GPU renderer is on; a non-GPU one ([`SoftwareRenderer`]) detaches
+    /// and drops the current one and turns the GPU renderer off (like
+    /// `set_renderer_gpu(false)`).
+    pub fn install_renderer(&mut self, r: Box<dyn Renderer>) {
+        self.detach();
+        if r.is_gpu() {
+            self.renderer = Some(r);
+            if self.want_gpu {
+                self.attach();
+            }
+        } else {
+            self.renderer = None;
+            self.want_gpu = false;
+        }
+    }
+
+    /// Name for dump folders (the game's title or serial); not machine
+    /// state.
+    pub fn set_title(&mut self, title: &str) {
+        self.title = (!title.is_empty()).then(|| title.to_string());
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    pub fn refresh_rate(&self) -> f64 {
+        let (num, den) = if self.video.pal { LINE_PAL } else { LINE_NTSC };
+        let line_hz = EE_HZ as f64 * den as f64 / num as f64;
+        let base = if self.video.pal { 312.0 } else { 262.0 };
+        line_hz
+            / if self.video.interlaced {
+                base + 0.5
+            } else {
+                base
+            }
+    }
+
+    pub fn frame_count(&self) -> u64 {
+        self.frames
+    }
+
+    /// The picture on screen, 0x00RRGGBB: the GPU renderer's newest
+    /// finished picture (k x, after the presentation filters) while it
+    /// is in use, else the native picture taken at the last V-BLANK.
+    pub fn framebuffer(&self) -> (&[u32], usize, usize) {
+        if let Some(p) = &self.hires {
+            return (&p.pixels[..p.w * p.h], p.w, p.h);
+        }
+        (&self.pic[..self.pic_w * self.pic_h], self.pic_w, self.pic_h)
+    }
+
+    /// `framebuffer` without a copy, when it is a renderer's picture
+    /// (None: use `framebuffer`). Drop the `Arc` soon.
+    pub fn framebuffer_shared(&self) -> Option<(Arc<Vec<u32>>, usize, usize)> {
+        self.hires.as_ref().map(|p| (p.pixels.clone(), p.w, p.h))
+    }
+
+    /// The picture on screen at the native size (savestate thumbnails):
+    /// a k x picture is boxed down (k x k averages).
+    pub fn native_preview(&self) -> (Vec<u32>, usize, usize) {
+        match &self.hires {
+            Some(p) if p.k > 1 => box_down(&p.pixels[..p.w * p.h], p.w, p.h, p.k as usize),
+            Some(p) => (p.pixels[..p.w * p.h].to_vec(), p.w, p.h),
+            None => (self.pic[..self.pic_w * self.pic_h].to_vec(), self.pic_w, self.pic_h),
+        }
+    }
+
+    /// Internal resolution 1..=4, live between frames (the GPU renderer
+    /// draws at k x; the software renderer always draws 1x). GS memory
+    /// as the game sees it stays native.
+    pub fn set_scale(&mut self, k: u32) {
+        self.scale = k.clamp(1, 4);
+        if self.attached {
+            self.gpu_flush();
+            if let Some(r) = self.renderer.as_mut() {
+                r.set_scale(self.scale);
+            }
+            self.gpu_check();
+        }
+    }
+
+    /// The scale asked for (1..=4).
+    pub fn scale(&self) -> u32 {
+        self.scale
+    }
+
+    /// The scale pictures are drawn at now (1 with the software renderer).
+    pub fn active_scale(&self) -> u32 {
+        if self.gpu_active() { self.scale } else { 1 }
+    }
+
+    /// Chooses the GPU renderer (opened at the next frame: lazily, from
+    /// the warm-up thread's device; falls back to software when there is
+    /// no usable adapter, `AES_PS2_RENDERER=software` or a device error,
+    /// see `gpu_note`) or the software reference renderer.
+    pub fn set_renderer_gpu(&mut self, on: bool) {
+        if on {
+            if !self.want_gpu {
+                self.gpu_note.clear();
+            }
+            self.want_gpu = true;
+            if self.renderer.is_some() && !self.attached {
+                self.attach();
+            }
+        } else {
+            self.detach();
+            self.want_gpu = false;
+        }
+    }
+
+    /// True while the GPU renderer draws.
+    pub fn gpu_active(&self) -> bool {
+        self.attached
+    }
+
+    /// Why the GPU renderer is not drawing (no adapter, forced software,
+    /// a device error); empty when nothing went wrong.
+    pub fn gpu_note(&self) -> &str {
+        &self.gpu_note
+    }
+
+    /// Opens the GPU and builds every kernel on a thread (call at
+    /// start-up, after `gs::gpu::set_gpu_cache_dir`). While it runs, a
+    /// machine with lazy presentation draws in software instead of
+    /// waiting for it.
+    pub fn warm_up_gpu() -> std::thread::JoinHandle<Result<String, String>> {
+        #[cfg(feature = "host-gpu")]
+        {
+            crate::gs::gpu::warm_up_thread()
+        }
+        #[cfg(not(feature = "host-gpu"))]
+        {
+            std::thread::spawn(|| Err("built without the host-gpu feature".to_string()))
+        }
+    }
+
+    /// How the GPU renderer's picture reaches `framebuffer`. Off (the
+    /// default): the V-BLANK waits for its own picture (tools, tests).
+    /// On: the emulation thread never waits for the GPU; the V-BLANK
+    /// starts the picture and shows the newest finished one, and
+    /// `refresh_picture` picks up a picture finished since. Emulation is
+    /// the same either way.
+    pub fn set_lazy_present(&mut self, on: bool) {
+        self.lazy = on;
+    }
+
+    /// Shows the newest picture the GPU has finished (never waits). Call
+    /// it right before `framebuffer`.
+    pub fn refresh_picture(&mut self) {
+        if !self.attached {
+            return;
+        }
+        if let Some(p) = self.renderer.as_mut().and_then(|r| r.take_picture()) {
+            self.hires = Some(p);
+        }
+        self.gpu_check();
+    }
+
+    /// Presentation filters of the GPU renderer (deinterlacing, field
+    /// offset, smooth resampling, AA / sharpening). Front-end settings:
+    /// not emulated state, never in savestates or dumps.
+    pub fn set_present_opts(&mut self, o: PresentOpts) {
+        self.present_opts = o;
+    }
+
+    pub fn present_opts(&self) -> PresentOpts {
+        self.present_opts
+    }
+
+    /// Code that wrote `bus.gs.mem` / `clut` directly (not through the
+    /// GIF) calls this so an attached GPU renderer takes them over.
+    pub fn gs_memory_changed(&mut self) {
+        if self.attached {
+            self.gpu_flush();
+            if let Some(r) = self.renderer.as_mut() {
+                r.upload_all(&self.bus.gs);
+            }
+            self.gpu_check();
+        }
+    }
+
+    // ---- GPU renderer plumbing -------------------------------------------
+
+    /// Opens the GPU renderer when it is wanted and not attached yet.
+    fn ensure_gpu(&mut self) {
+        if !self.want_gpu || self.attached {
+            return;
+        }
+        if self.renderer.is_none() {
+            if !self.gpu_note.is_empty() {
+                return;
+            }
+            #[cfg(feature = "host-gpu")]
+            {
+                // The warm-up thread is still opening the device: draw in
+                // software meanwhile instead of waiting for it.
+                if self.lazy && crate::gs::gpu::warming() {
+                    return;
+                }
+                match gpu::GpuRenderer::open() {
+                    Ok(r) => self.renderer = Some(Box::new(r)),
+                    Err(e) => {
+                        self.gpu_note = e;
+                        return;
+                    }
+                }
+            }
+            #[cfg(not(feature = "host-gpu"))]
+            {
+                self.gpu_note = "built without the host-gpu feature".into();
+                return;
+            }
+        }
+        self.attach();
+    }
+
+    fn attach(&mut self) {
+        let Some(r) = self.renderer.as_mut() else {
+            return;
+        };
+        r.set_scale(self.scale);
+        r.upload_all(&self.bus.gs);
+        self.bus.gs.local_draw = !r.owns_memory();
+        self.bus.gs.events = Some(Vec::new());
+        self.attached = true;
+        self.scanned = 0;
+        self.hires = None;
+        self.gpu_check();
+    }
+
+    /// Back to the software renderer, with local memory written back.
+    fn detach(&mut self) {
+        if !self.attached {
+            return;
+        }
+        self.gpu_sync();
+        self.bus.gs.events = None;
+        self.bus.gs.local_draw = true;
+        self.attached = false;
+        self.scanned = 0;
+        self.hires = None;
+    }
+
+    /// A device error: back to software from the last synced memory.
+    fn gpu_failed(&mut self, e: String) {
+        self.gpu_note = e;
+        self.renderer = None;
+        self.attached = false;
+        self.scanned = 0;
+        self.hires = None;
+        self.bus.gs.events = None;
+        self.bus.gs.local_draw = true;
+    }
+
+    fn gpu_check(&mut self) {
+        if let Some(e) = self.renderer.as_ref().and_then(|r| r.error()) {
+            self.gpu_failed(e);
+        }
+    }
+
+    /// Submits the first `n` buffered events.
+    fn gpu_submit(&mut self, n: usize) {
+        if n == 0 || !self.attached {
+            return;
+        }
+        let (Some(r), Some(ev)) = (self.renderer.as_mut(), self.bus.gs.events.as_mut()) else {
+            return;
+        };
+        r.submit(&ev[..n]);
+        ev.drain(..n);
+        self.scanned = self.scanned.saturating_sub(n);
+        self.gpu_check();
+    }
+
+    fn gpu_flush(&mut self) {
+        let n = self.bus.gs.events.as_ref().map_or(0, |e| e.len());
+        self.gpu_submit(n);
+    }
+
+    /// Submits everything and writes local memory back into `Gs` (waits
+    /// for the GPU).
+    fn gpu_sync(&mut self) {
+        if !self.attached {
+            return;
+        }
+        self.gpu_flush();
+        if !self.attached || self.bus.gs.local_draw {
+            return;
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            r.sync_to(&mut self.bus.gs);
+        }
+        self.gpu_check();
+    }
+
+    /// After GIF service: a local -> host transfer reads `Gs::mem`, so
+    /// the work up to its TRXDIR is drawn and synced before the first
+    /// word can be read (work after it stays queued: the transfer sees
+    /// memory as it was at TRXDIR). Big event buffers are submitted
+    /// early.
+    fn gpu_watch(&mut self) {
+        while self.attached {
+            let Some(ev) = self.bus.gs.events.as_ref() else {
+                return;
+            };
+            let from = self.scanned.min(ev.len());
+            let hit = ev[from..]
+                .iter()
+                .position(|e| matches!(e, GsEvent::Transfer { xdir: 1, .. }));
+            match hit {
+                Some(i) => {
+                    self.gpu_submit(from + i + 1);
+                    if self.attached && !self.bus.gs.local_draw {
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.sync_to(&mut self.bus.gs);
+                        }
+                        self.gpu_check();
+                    }
+                }
+                None => {
+                    self.scanned = ev.len();
+                    break;
+                }
+            }
+        }
+        if self
+            .bus
+            .gs
+            .events
+            .as_ref()
+            .is_some_and(|e| e.len() >= GPU_FLUSH_EVENTS)
+        {
+            self.gpu_flush();
+        }
+    }
+
+    fn take_waited(&mut self) -> u64 {
+        self.renderer.as_mut().map_or(0, |r| r.take_waited())
+    }
+
+    /// The V-BLANK picture through the renderer; `wait` collects it now.
+    fn gpu_present(&mut self, wait: bool) {
+        self.gpu_flush();
+        let Some(r) = self.renderer.as_mut().filter(|_| self.attached) else {
+            return;
+        };
+        if !r.present(&self.bus.gs, &self.present_opts) {
+            self.hires = None;
+            if r.owns_memory() {
+                let (bw, bh) = BLANK_PICTURE;
+                self.pic.clear();
+                self.pic.resize(bw * bh, 0);
+                self.pic_w = bw;
+                self.pic_h = bh;
+            }
+        } else if wait {
+            if let Some(p) = r.finish() {
+                self.hires = Some(p);
+            }
+        } else if let Some(p) = r.take_picture() {
+            self.hires = Some(p);
+        }
+        self.gpu_check();
+    }
+
+    /// 48 kHz stereo samples for the time run since the last call: the
+    /// SPU2's output with the real IOP, else silence of exactly the
+    /// elapsed length (HLE IOP, or nothing produced yet).
+    pub fn take_audio(&mut self) -> Vec<i16> {
+        let due = self.ee.cycles / EE_PER_SAMPLE;
+        let n = due.saturating_sub(self.audio_done);
+        self.audio_done = due;
+        if let Some(r) = self.iop.as_real() {
+            let a = r.hw.spu2.0.take_audio();
+            if !a.is_empty() {
+                return a;
+            }
+        }
+        vec![0; n as usize * 2]
+    }
+
+    /// Pad input: `buttons` active HIGH (1 = pressed) with the
+    /// `pad::BTN_*` bits; sticks 0x00 left / up .. 0xFF right / down.
+    /// Pressure bytes are 0xFF for pressed buttons, 0 otherwise.
+    pub fn set_pad(&mut self, port: usize, buttons: u16, lx: u8, ly: u8, rx: u8, ry: u8) {
+        let Some(p) = self.pads.get_mut(port) else {
+            return;
+        };
+        let pressure = PRESSURE_ORDER.map(|b| if buttons & b != 0 { 0xFF } else { 0 });
+        p.set_state(!buttons, lx, ly, rx, ry, pressure);
+    }
+
+    pub fn take_profile(&mut self) -> Profile {
+        std::mem::take(&mut self.prof)
+    }
+
+    /// Runs one video field; returns right after V-BLANK start.
+    pub fn run_frame(&mut self) {
+        let t = Instant::now();
+        self.ensure_gpu();
+        self.run_to(u64::MAX, true);
+        self.prof.total += t.elapsed().as_nanos() as u64;
+        self.prof.frames += 1;
+    }
+
+    /// Runs at least `ee_cycles` EE cycles.
+    pub fn run_cycles(&mut self, ee_cycles: u64) {
+        let t = Instant::now();
+        self.ensure_gpu();
+        let end = self.ee.cycles + ee_cycles;
+        self.run_to(end, false);
+        self.prof.total += t.elapsed().as_nanos() as u64;
+    }
+
+    fn run_to(&mut self, end: u64, stop_at_vblank: bool) {
+        loop {
+            let now = self.ee.cycles;
+            if now >= self.video.next {
+                if self.video_event() && stop_at_vblank {
+                    return;
+                }
+                continue;
+            }
+            if now >= end {
+                return;
+            }
+            let slice_end = end.min(self.video.next).min(now + QUANTUM);
+            let t = Instant::now();
+            self.bus.kick = false;
+            self.lend_iop_ram();
+            if let Some(j) = self.jumps.as_mut() {
+                while self.ee.cycles < slice_end && !self.bus.kick {
+                    let pc = self.ee.pc;
+                    self.ee.step(&mut self.bus);
+                    let to = self.ee.pc;
+                    if to != pc.wrapping_add(4) && to != pc {
+                        j.note(pc, to);
+                    }
+                }
+            } else {
+                while self.ee.cycles < slice_end && !self.bus.kick {
+                    self.ee.step(&mut self.bus);
+                }
+            }
+            self.lend_iop_ram();
+            self.prof.ee += t.elapsed().as_nanos() as u64;
+            self.sync();
+        }
+    }
+
+    /// Moves the real IOP's RAM into the EE's map for one EE slice and
+    /// back (a pointer swap; called before and after the slice).
+    fn lend_iop_ram(&mut self) {
+        if let Some(r) = self.iop.as_real() {
+            std::mem::swap(&mut r.hw.ram, &mut self.bus.iop_ram);
+        }
+    }
+
+    /// Brings every unit up to the EE's clock.
+    fn sync(&mut self) {
+        let now = self.ee.cycles;
+        let dt = now - self.synced;
+        self.synced = now;
+        self.bus.now = now;
+        let b = &mut self.bus;
+        let tirq = b.timers.advance(dt);
+        raise_timers(b, tirq);
+
+        let t = Instant::now();
+        self.run_vu(0, now);
+        let t1 = Instant::now();
+        self.prof.vu0 += (t1 - t).as_nanos() as u64;
+        self.run_vu(1, now);
+        let t2 = Instant::now();
+        self.prof.vu1 += (t2 - t1).as_nanos() as u64;
+
+        let b = &mut self.bus;
+        b.dmac.frac += dt * dmac::QW_PER_BUSCLK;
+        let slots = b.dmac.frac / crate::timer::EE_PER_BUSCLK;
+        b.dmac.frac %= crate::timer::EE_PER_BUSCLK;
+        self.pump(slots);
+        let t3 = Instant::now();
+        let waited = self.take_waited();
+        self.prof.gpu_wait += waited;
+        self.prof.gs += ((t3 - t2).as_nanos() as u64).saturating_sub(waited);
+
+        self.run_iop(now);
+        self.prof.iop += t3.elapsed().as_nanos() as u64;
+        self.lines();
+    }
+
+    /// Interrupt lines sampled after a sync.
+    fn lines(&mut self) {
+        let b = &mut self.bus;
+        let g = b.gs.irq();
+        if g && !self.gs_irq {
+            b.intc.raise(intc::INT_GS);
+        }
+        self.gs_irq = g;
+        if std::mem::take(&mut b.vif0.irq) {
+            b.intc.raise(intc::INT_VIF0);
+        }
+        if std::mem::take(&mut b.vif1.irq) {
+            b.intc.raise(intc::INT_VIF1);
+        }
+        if std::mem::take(&mut b.sif.sbus_to_ee) {
+            b.intc.raise(intc::INT_SBUS);
+            b.timers.latch_hold();
+        }
+    }
+
+    fn run_vu(&mut self, unit: usize, now: u64) {
+        let b = &mut self.bus;
+        let vu = if unit == 0 { &mut b.vu0 } else { &mut b.vu1 };
+        if vu.running() && vu.cycle < now {
+            let budget = now - vu.cycle;
+            let stop = if unit == 0 {
+                b.vu0.run(budget, &mut Vu0Host { vu1: &mut b.vu1 })
+            } else {
+                b.vu1.run(budget, &mut Vu1Host { gif: &mut b.gif })
+            };
+            let line = if unit == 0 {
+                intc::INT_VU0
+            } else {
+                intc::INT_VU1
+            };
+            match stop {
+                VuStop::DBit => {
+                    b.vpu_stop[unit] = VPU_STOP_D;
+                    b.intc.raise(line);
+                }
+                VuStop::TBit => {
+                    b.vpu_stop[unit] = VPU_STOP_T;
+                    b.intc.raise(line);
+                }
+                _ => {}
+            }
+        }
+        let vu = if unit == 0 { &mut b.vu0 } else { &mut b.vu1 };
+        if !vu.running() && vu.cycle < now {
+            vu.idle(now - vu.cycle);
+        }
+    }
+
+    /// DMAC, VIF0 / VIF1 and GIF until nothing moves.
+    fn pump(&mut self, mut slots: u64) {
+        loop {
+            let mut progress = false;
+            if slots > 0 {
+                let used = self.bus.dma_run(&mut self.ee.scratchpad[..], slots);
+                slots -= used;
+                progress |= used > 0;
+            }
+            progress |= vif_run(&mut self.bus, 0);
+            progress |= vif_run(&mut self.bus, 1);
+            let b = &mut self.bus;
+            b.gif.vif_mask = b.vif1.mskpath3;
+            progress |= b.gif.service(&mut b.gs);
+            if self.attached {
+                self.gpu_watch();
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    fn run_iop(&mut self, now: u64) {
+        let b = &mut self.bus;
+        let mut ctx = IopCtx {
+            sif: &mut b.sif,
+            rom: &b.rom,
+            rom1: &b.rom1,
+            rom2: &b.rom2,
+            cdvd: Some(&mut b.cdvd),
+            disc: self.disc.as_mut(),
+            pads: &mut self.pads,
+        };
+        self.iop.run(now / IOP_DIV, &mut ctx);
+    }
+
+    fn start_field(&mut self) {
+        let v = &mut self.video;
+        v.pal = (self.bus.gs.smode1 >> 13) & 3 == 3;
+        v.interlaced = self.bus.gs.smode2 & 1 != 0;
+        let base = if v.pal { 312 } else { 262 };
+        let long = v.interlaced && (v.odd != LONG_FIELD_IS_EVEN);
+        v.field_lines = base + long as u32;
+        v.vblank_line = if v.pal {
+            VBLANK_LINE_PAL
+        } else {
+            VBLANK_LINE_NTSC
+        };
+    }
+
+    /// Processes the video event due now; true at V-BLANK start.
+    fn video_event(&mut self) -> bool {
+        let at = self.video.next;
+        if self.video.in_hblank {
+            self.bus.timers.hblank_end();
+            self.video.in_hblank = false;
+            self.video.next = self.video.line_end;
+            self.video.line += 1;
+            if self.video.line >= self.video.field_lines {
+                self.video.line = 0;
+                self.video.odd = !self.video.odd;
+            }
+            return false;
+        }
+        let mut vblank = false;
+        if self.video.line == 0 {
+            self.start_field();
+            self.bus.intc.raise(intc::INT_VBOF);
+            self.bus.timers.set_vblank(false);
+            self.iop.vblank(false);
+        }
+        if self.video.line == self.video.vblank_line {
+            self.vblank_start();
+            vblank = true;
+        }
+        let b = &mut self.bus;
+        let tirq = b.timers.hblank_start();
+        raise_timers(b, tirq);
+        b.gs.hsync();
+        self.iop.hblank();
+        let (num, den) = if self.video.pal { LINE_PAL } else { LINE_NTSC };
+        let total = self.video.frac + num;
+        self.video.frac = total % den;
+        self.video.line_end = at + total / den;
+        let hb = if self.video.pal {
+            HBLANK_EE_PAL
+        } else {
+            HBLANK_EE_NTSC
+        };
+        self.video.next = at + hb;
+        self.video.in_hblank = true;
+        self.lines();
+        vblank
+    }
+
+    fn vblank_start(&mut self) {
+        let b = &mut self.bus;
+        b.intc.raise(intc::INT_VBON);
+        b.timers.set_vblank(true);
+        b.gs.vsync(self.video.odd);
+        self.iop.vblank(true);
+        self.take_picture();
+        self.frames += 1;
+        if let Some(mut h) = self.bus.hle.take() {
+            h.vblank(&mut self.bus);
+            if self.bus.hle.is_none() {
+                self.bus.hle = Some(h);
+            }
+        }
+    }
+
+    fn take_picture(&mut self) {
+        let owned = self.attached && self.renderer.as_ref().is_some_and(|r| r.owns_memory());
+        if !owned {
+            self.take_native_picture();
+        }
+        if self.attached {
+            let t = Instant::now();
+            self.gpu_present(!self.lazy);
+            let waited = self.take_waited();
+            self.prof.gpu_wait += waited;
+            self.prof.gs += (t.elapsed().as_nanos() as u64).saturating_sub(waited);
+        }
+    }
+
+    /// The PCRTC picture of `Gs::mem` (the software renderer's picture).
+    fn take_native_picture(&mut self) {
+        let mut out = std::mem::take(&mut self.pic);
+        let (w, h) = self.bus.gs.output(&mut out);
+        if w == 0 || h == 0 {
+            let (bw, bh) = BLANK_PICTURE;
+            out.clear();
+            out.resize(bw * bh, 0);
+            self.pic_w = bw;
+            self.pic_h = bh;
+        } else {
+            self.pic_w = w;
+            self.pic_h = h;
+        }
+        self.pic = out;
+    }
+
+    // ---- savestates ----------------------------------------------------
+
+    /// The whole machine (EE incl. TLB / scratchpad, IOP, VUs, GS memory
+    /// and registers, GIF, DMAC, INTC, timers, VIFs, SIF, the picture on
+    /// screen, the HLE hook's state). Not included: the boot ROM image
+    /// and the disc (the front end installs them again).
+    ///
+    /// With the GPU renderer, its local memory is synced into `Gs` first
+    /// (waits) and the picture stored is the PCRTC output of that memory:
+    /// native, exactly the software renderer's, so states are the same
+    /// bytes at every scale.
+    pub fn save_state(&mut self) -> Vec<u8> {
+        if self.attached && !self.bus.gs.local_draw {
+            self.gpu_sync();
+            if self.attached {
+                self.take_native_picture();
+            }
+        }
+        let mut w = Writer::new();
+        for &b in STATE_MAGIC {
+            w.u8(b);
+        }
+        w.u32(STATE_VERSION);
+        self.ee.save(&mut w);
+        self.bus.save(&mut w);
+        self.iop.save(&mut w);
+        for p in &self.pads {
+            p.save(&mut w);
+        }
+        self.video.save(&mut w);
+        w.u64(self.frames);
+        w.u32(self.pic_w as u32);
+        w.u32(self.pic_h as u32);
+        w.u32s(&self.pic[..self.pic_w * self.pic_h]);
+        w.u64(self.synced);
+        w.bool(self.gs_irq);
+        match &self.bus.hle {
+            Some(h) => {
+                w.bool(true);
+                h.save(&mut w);
+            }
+            None => w.bool(false),
+        }
+        w.buf
+    }
+
+    /// Restores a state from [`Ps2::save_state`]. A wrong magic, an old
+    /// version, a truncated or corrupt state is refused with an error and
+    /// the machine is left unchanged.
+    pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        if data.len() < 12 || &data[..8] != STATE_MAGIC {
+            return Err("not an AruanPS2 savestate".into());
+        }
+        let mut r = Reader::new(&data[8..]);
+        let v = r.u32()?;
+        if v != STATE_VERSION {
+            return Err(format!("AruanPS2 savestate version {v} is not supported"));
+        }
+        let mut ee = Ee::new();
+        ee.load(&mut r)?;
+        let mut bus = Bus::new();
+        bus.load(&mut r)?;
+        let mut iop = self.iop.clone_box();
+        iop.load(&mut r)?;
+        let mut pads = [Pad::new(), Pad::new()];
+        for p in pads.iter_mut() {
+            p.load(&mut r)?;
+        }
+        let mut video = Video::default();
+        video.load(&mut r)?;
+        let frames = r.u64()?;
+        let pw = r.u32()? as usize;
+        let ph = r.u32()? as usize;
+        let pic = r.u32s()?;
+        if pw == 0 || ph == 0 || pw > 4096 || ph > 4096 || pic.len() != pw * ph {
+            return Err("savestate: bad picture".into());
+        }
+        let synced = r.u64()?;
+        let gs_irq = r.bool()?;
+        let has_hle = r.bool()?;
+        let hle = match (has_hle, &self.bus.hle) {
+            (false, _) => None,
+            (true, Some(h)) => {
+                let mut h = h.clone_box();
+                h.load(&mut r)?;
+                Some(h)
+            }
+            (true, None) => return Err("savestate needs the HLE layer".into()),
+        };
+        if r.remaining() != 0 {
+            return Err("savestate: trailing data".into());
+        }
+        if synced > ee.cycles {
+            return Err("savestate: bad schedule".into());
+        }
+        bus.rom = std::mem::take(&mut self.bus.rom);
+        bus.rom1 = std::mem::take(&mut self.bus.rom1);
+        bus.rom2 = std::mem::take(&mut self.bus.rom2);
+        bus.trace = self.bus.trace.take();
+        bus.hle = hle;
+        self.ee = ee;
+        self.bus = bus;
+        self.iop = iop;
+        self.pads = pads;
+        self.video = video;
+        self.frames = frames;
+        self.pic = pic;
+        self.pic_w = pw;
+        self.pic_h = ph;
+        self.hires = None;
+        // The new bus draws in software until the renderer takes it over
+        // again: re-upload, then show the restored picture at once.
+        if self.attached {
+            self.attached = false;
+            self.scanned = 0;
+            self.attach();
+            if self.attached {
+                self.gpu_present(true);
+                self.take_waited();
+            }
+        }
+        // Audio already handed out is not machine state: start counting
+        // from the loaded time.
+        self.audio_done = self.ee.cycles / EE_PER_SAMPLE;
+        self.synced = synced;
+        self.gs_irq = gs_irq;
+        Ok(())
+    }
+
+    // ---- reports -------------------------------------------------------
+
+    /// EE / IOP registers and the DMAC / VIF / GIF / INTC / timer state.
+    pub fn debug_report(&self) -> String {
+        use aruanps2_ee::reg;
+        let e = &self.ee;
+        let mut s = format!(
+            "frame {} line {} ({}{}) EE cycles {}\n",
+            self.frames,
+            self.video.line,
+            if self.video.pal { "PAL" } else { "NTSC" },
+            if self.video.interlaced {
+                ", interlaced"
+            } else {
+                ""
+            },
+            e.cycles
+        );
+        s += &format!(
+            "EE pc {:08X} next {:08X}{} Status {:08X} Cause {:08X} EPC {:08X} ErrorEPC {:08X} BadVAddr {:08X}\n",
+            e.pc,
+            e.next_pc,
+            if e.in_delay { " (delay slot)" } else { "" },
+            e.cop0[reg::STATUS],
+            e.cop0[reg::CAUSE],
+            e.cop0[reg::EPC],
+            e.cop0[reg::ERROREPC],
+            e.cop0[reg::BADVADDR]
+        );
+        if let Some(j) = &self.jumps {
+            s += "EE jumps (oldest first):\n";
+            for &(a, b, n) in &j.ring {
+                s += &format!("  {a:08X} -> {b:08X} x{n}\n");
+            }
+        }
+        for row in 0..16 {
+            for k in 0..2 {
+                let r = row * 2 + k;
+                s += &format!("r{r:<2} {:032X}  ", e.gpr[r]);
+            }
+            s += "\n";
+        }
+        s += &format!("HI {:032X} LO {:032X} SA {}\n", e.hi, e.lo, e.sa);
+        s += &self.iop.report();
+        let b = &self.bus;
+        let names: Vec<&str> = (0..15)
+            .filter(|&i| b.intc.stat & (1 << i) != 0)
+            .map(|i| LINE_NAMES[i])
+            .collect();
+        s += &format!(
+            "INTC stat {:04X} mask {:04X} [{}] INT0 {} INT1 {}\n",
+            b.intc.stat,
+            b.intc.mask,
+            names.join(" "),
+            b.intc.int0(),
+            b.dmac.int1()
+        );
+        let d = &b.dmac;
+        s += &format!(
+            "DMAC CTRL {:08X} STAT {:08X} PCR {:08X} SQWC {:08X} RBSR {:08X} RBOR {:08X} STADR {:08X} ENABLE {:08X}\n",
+            d.ctrl, d.stat, d.pcr, d.sqwc, d.rbsr, d.rbor, d.stadr, d.enable
+        );
+        for (i, ch) in d.ch.iter().enumerate() {
+            s += &format!(
+                "  {:<7} CHCR {:08X} MADR {:08X} QWC {:04X} TADR {:08X} ASR {:08X} {:08X} SADR {:04X}\n",
+                CH_NAMES[i], ch.chcr, ch.madr, ch.qwc, ch.tadr, ch.asr[0], ch.asr[1], ch.sadr
+            );
+        }
+        for (n, v) in [("VIF0", &b.vif0), ("VIF1", &b.vif1)] {
+            s += &vif_report(n, v);
+        }
+        s += &format!(
+            "GIF STAT {:08X} CTRL {:X} MODE {:X} owner PATH{} queues P1 {} P2 {} P3 {} TAG {:08X} {:08X} {:08X} {:08X}\n",
+            b.gif.stat(),
+            b.gif.ctrl,
+            b.gif.mode,
+            b.gif.owner,
+            b.gif.p1.len(),
+            b.gif.p2.len(),
+            b.gif.p3.len(),
+            b.gif.tag[0],
+            b.gif.tag[1],
+            b.gif.tag[2],
+            b.gif.tag[3]
+        );
+        s += &format!(
+            "VU0 {} tpc {:04X} cycle {}  VU1 {} tpc {:04X} cycle {}  VPU-STAT {:08X} FBRST {:08X}\n",
+            if b.vu0.running() { "running" } else { "idle" },
+            b.vu0.tpc,
+            b.vu0.cycle,
+            if b.vu1.running() { "running" } else { "idle" },
+            b.vu1.tpc,
+            b.vu1.cycle,
+            b.vpu_stat(),
+            b.fbrst()
+        );
+        for (i, t) in b.timers.t.iter().enumerate() {
+            s += &format!(
+                "T{i} COUNT {:04X} MODE {:04X} COMP {:04X} HOLD {:04X}\n",
+                t.count, t.mode, t.comp, t.hold
+            );
+        }
+        s += &format!(
+            "SIF MSCOM {:08X} SMCOM {:08X} MSFLG {:08X} SMFLG {:08X} CTRL {:08X} FIFO0 {} FIFO1 {}\n",
+            b.sif.mscom,
+            b.sif.smcom,
+            b.sif.msflg,
+            b.sif.smflg,
+            b.sif.ctrl,
+            b.sif.fifo0.len(),
+            b.sif.fifo1.len()
+        );
+        s += &format!(
+            "GS CSR {:016X} IMR {:016X} SMODE1 {:016X} SMODE2 {:016X} PMODE {:016X}\n",
+            b.gs.csr, b.gs.imr, b.gs.smode1, b.gs.smode2, b.gs.pmode
+        );
+        match (&self.renderer, self.attached) {
+            (Some(r), true) => s += &r.report(),
+            _ => s += "renderer software (1x)\n",
+        }
+        if !self.gpu_note.is_empty() {
+            s += &format!("GPU note: {}\n", self.gpu_note);
+        }
+        if let Some(h) = &b.hle {
+            s += &h.report();
+        }
+        s
+    }
+
+    // ---- for the debug dump ---------------------------------------------
+
+    /// Writes an attached GPU renderer's local memory back into `Gs`.
+    pub(crate) fn sync_gs(&mut self) {
+        self.gpu_sync();
+    }
+}
+
+/// Averages k x k blocks (0x00RRGGBB): a k x picture at the native size.
+pub fn box_down(px: &[u32], w: usize, h: usize, k: usize) -> (Vec<u32>, usize, usize) {
+    let (nw, nh) = (w / k, h / k);
+    if k <= 1 || nw == 0 || nh == 0 {
+        return (px[..w * h].to_vec(), w, h);
+    }
+    let n = (k * k) as u32;
+    let mut out = Vec::with_capacity(nw * nh);
+    for y in 0..nh {
+        for x in 0..nw {
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for j in 0..k {
+                let row = &px[(y * k + j) * w + x * k..][..k];
+                for &c in row {
+                    r += c >> 16 & 0xFF;
+                    g += c >> 8 & 0xFF;
+                    b += c & 0xFF;
+                }
+            }
+            out.push((r + n / 2) / n << 16 | (g + n / 2) / n << 8 | (b + n / 2) / n);
+        }
+    }
+    (out, nw, nh)
+}
+
+fn vif_report(name: &str, v: &Vif) -> String {
+    format!(
+        "{name} STAT {:08X} ERR {:X} MARK {:04X} CYCLE {:04X} MODE {} NUM {} MASK {:08X} CODE {:08X} ITOPS {:03X} BASE {:03X} OFST {:03X} TOPS {:03X} ITOP {:03X} TOP {:03X} R {:08X?} C {:08X?} FIFO {} words\n",
+        v.read(crate::vif::R_STAT),
+        v.err,
+        v.mark,
+        v.cycle,
+        v.mode,
+        v.num,
+        v.mask,
+        v.code,
+        v.itops,
+        v.base,
+        v.ofst,
+        v.tops,
+        v.itop,
+        v.top,
+        v.r,
+        v.c,
+        v.fifo.len()
+    )
+}
+
+fn raise_timers(b: &mut Bus, mask: u32) {
+    for i in 0..4 {
+        if mask & (1 << i) != 0 {
+            b.intc.raise(intc::INT_TIM0 + i);
+        }
+    }
+}
+
+/// One VIF run with the machine's state lent to it.
+fn vif_run(b: &mut Bus, unit: usize) -> bool {
+    let p12 = b.gif.p12_busy();
+    let busy = b.gif.busy();
+    let p3i = b.gif.p3_image();
+    let progress;
+    let written;
+    if unit == 0 {
+        let mut env = VifEnv {
+            vu: &mut b.vu0,
+            path2: None,
+            path2_cap: 0,
+            p12_busy: p12,
+            gif_busy: busy,
+            p3_image: p3i,
+            micro_written: None,
+        };
+        progress = b.vif0.run(&mut env);
+        written = env.micro_written.is_some();
+    } else {
+        let mut env = VifEnv {
+            vu: &mut b.vu1,
+            path2: Some(&mut b.gif.p2),
+            path2_cap: gif::PATH2_QUEUE_QW,
+            p12_busy: p12,
+            gif_busy: busy,
+            p3_image: p3i,
+            micro_written: None,
+        };
+        progress = b.vif1.run(&mut env);
+        written = env.micro_written.is_some();
+    }
+    if written {
+        b.micro_gen[unit] += 1;
+    }
+    if progress {
+        b.kick = true;
+    }
+    progress
+}

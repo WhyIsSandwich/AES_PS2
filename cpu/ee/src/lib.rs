@@ -1,0 +1,718 @@
+//! Emotion Engine core (Toshiba TX79 / R5900) interpreter, written from the
+//! EE Core User's Manual and the EE Core Instruction Set Manual.
+//!
+//! What is here: the 128-bit GPR file with HI / LO / HI1 / LO1 and SA, the
+//! MIPS III / IV integer subset the EE implements (64-bit ops, LDL / LDR /
+//! SDL / SDR, LQ / SQ), the EE additions (3-operand MULT, MADD, pipeline 1,
+//! the whole MMI space), COP0 (TLB with the scratchpad S bit, level-1 and
+//! level-2 exceptions, interrupts, Count / Compare, performance counters,
+//! debug registers as storage), the COP1 FPU (PS2 float arithmetic done
+//! in integers, ACC, FCR31 flags) and the COP2 transfers / macro hand-off
+//! to the system through [`EeBus`].
+//!
+//! # Execution model
+//!
+//! [`Ee::step`] runs one instruction and returns its cycles;
+//! [`Ee::run`] loops until a cycle budget is spent. Decoding
+//! ([`decode()`]) is separate from execution ([`Ee::execute`]) so a block
+//! cache / recompiler can be added in [`Ee::run`] later. `pc` is the
+//! instruction about to run, `next_pc` the one after it (a taken branch
+//! writes the target there, so the delay slot at `pc` runs first),
+//! `in_delay` says the instruction at `pc` is a branch delay slot.
+//!
+//! # Memory
+//!
+//! Virtual addresses are translated inside the crate through a 4 KiB page
+//! table (one `u32` per page, 4 MiB) rebuilt on TLB writes, ASID changes
+//! and Status.ERL changes; kseg0 / kseg1 map straight to `va & 0x1FFF_FFFF`.
+//! Scratchpad pages (TLB S bit) are served from [`Ee::scratchpad`] and
+//! never reach the bus. Everything else goes to [`EeBus`] as a PHYSICAL
+//! address. Caches are not modelled ([`CACHES_MODELLED`]).
+//!
+//! # HLE hook
+//!
+//! Before each instruction (after interrupts are checked) the CPU calls
+//! [`EeBus::hle`] with its register file [`EeRegs`]. Returning `true`
+//! means "handled": the instruction at `pc` is NOT executed, the hook is
+//! expected to have changed `pc` / `next_pc` / registers (for a kernel
+//! call: results in v0 / v1, `pc = ra` or `pc = EPC + 4`, EXL cleared;
+//! [`EeRegs::jump`] sets `pc` without a pending delay slot). The CPU then
+//! re-derives its translation state from Status / EntryHi (so the hook
+//! may change modes) and charges [`HLE_CYCLES`]. SYSCALL raises the
+//! normal exception (ExcCode 8) and jumps to the common vector
+//! (0x8000_0180, or 0xBFC0_0380 with BEV): a system that implements the
+//! kernel in Rust hooks that vector address (or places any magic word
+//! there and hooks it) and reads Cause.ExcCode / EPC from the registers.
+//! The same works for the interrupt vector (0x8000_0200) and the others.
+//! The hook does not see TLB entries or the scratchpad; those stay
+//! reachable through [`Ee`] between steps.
+//!
+//! # COP2 interlock
+//!
+//! QMFC2.I / CFC2.I / QMTC2.I / CTC2.I and every COP2 macro operation
+//! (CO bit, including VCALLMS / VCALLMSR) wait while VU0 runs a micro
+//! program ([`EeBus::cop2_busy`]). Then the instruction does NOT complete:
+//! `step` returns [`STALL_CYCLES`] without advancing `pc`, so the caller
+//! runs VU0 and calls `step` again, which retries the same instruction.
+
+mod cop0;
+mod decode;
+mod disasm;
+mod exec;
+mod fpu;
+mod mmi;
+#[cfg(test)]
+mod tests;
+mod tlb;
+
+pub use cop0::{
+    CONFIG_RESET, CONFIG_WRITABLE, PRID_VALUE, VEC_BASE, VEC_BASE_BEV, VEC_COMMON, VEC_COUNTER,
+    VEC_DEBUG, VEC_INTERRUPT, VEC_REFILL, cause, pccr, reg, status,
+};
+pub use decode::{Form, Inst, Op, decode};
+pub use disasm::disasm;
+pub use exec::{DIV_LATENCY, HAS_LL_SC, LWR_PARTIAL_SIGN_EXTENDS, MULT_LATENCY};
+pub use fpu::fcr;
+pub use fpu::{FCR0_VALUE, FCR31_RESET, FDIV_CYCLES, FRSQRT_CYCLES, FSQRT_CYCLES};
+pub use tlb::{ENTRYHI_BITS, ENTRYLO0_BITS, ENTRYLO1_BITS, PAGEMASK_BITS};
+pub use tlb::{TLB_ENTRIES, TlbEntry};
+
+use aruan_snap::{Reader, Writer};
+
+/// Size of the scratchpad RAM.
+pub const SCRATCHPAD_SIZE: usize = 16 * 1024;
+
+/// Assumption: the data and instruction caches are not modelled. Every
+/// access goes straight to memory, so cached / uncached / uncached
+/// accelerated mappings behave the same and the CACHE instruction only
+/// has the register side effects described at [`Op::Cache`]'s handling
+/// (index loads return an invalid line: TagLo = TagHi = 0).
+pub const CACHES_MODELLED: bool = false;
+
+/// Cycles charged for an instruction slot handled by [`EeBus::hle`].
+pub const HLE_CYCLES: u32 = 1;
+/// Cycles charged for a step that stalls on a busy VU0 (COP2 interlock).
+pub const STALL_CYCLES: u32 = 1;
+/// Assumption: taking an exception costs one cycle (the manual gives no
+/// figure for the exception entry itself).
+pub const EXCEPTION_CYCLES: u32 = 1;
+
+/// Reset vector.
+pub const RESET_VECTOR: u32 = 0xBFC0_0000;
+
+/// The system side of the EE: physical memory, interrupt lines, the
+/// DMAC's CPCOND0 line, COP2 (VU0) and the HLE hook.
+///
+/// Every address is PHYSICAL (translation happens in the CPU). Accesses
+/// are naturally aligned (the CPU raises address errors for unaligned
+/// ones; LQ / SQ / LQC2 / SQC2 clear the low four bits).
+pub trait EeBus {
+    fn read8(&mut self, addr: u32) -> u8;
+    fn read16(&mut self, addr: u32) -> u16;
+    fn read32(&mut self, addr: u32) -> u32;
+    fn read64(&mut self, addr: u32) -> u64;
+    fn read128(&mut self, addr: u32) -> u128;
+    fn write8(&mut self, addr: u32, v: u8);
+    fn write16(&mut self, addr: u32, v: u16);
+    fn write32(&mut self, addr: u32, v: u32);
+    fn write64(&mut self, addr: u32, v: u64);
+    fn write128(&mut self, addr: u32, v: u128);
+    /// (INT0, INT1) levels: INT0 from the INTC -> Cause.IP2, INT1 from
+    /// the DMAC -> Cause.IP3. Polled before every instruction.
+    fn interrupts(&mut self) -> (bool, bool) {
+        (false, false)
+    }
+    /// CPCOND0 (DMAC), tested by BC0F / BC0T.
+    fn cpcond0(&mut self) -> bool {
+        false
+    }
+    /// A COP2 macro operation (the whole word); returns its cycles.
+    fn cop2_op(&mut self, _op: u32) -> u32 {
+        1
+    }
+    /// VU0 is running a micro program (interlock for the .I forms and
+    /// every macro operation).
+    fn cop2_busy(&mut self) -> bool {
+        false
+    }
+    fn qmfc2(&mut self, _reg: u32) -> u128 {
+        0
+    }
+    fn qmtc2(&mut self, _reg: u32, _v: u128) {}
+    fn cfc2(&mut self, _reg: u32) -> u32 {
+        0
+    }
+    fn ctc2(&mut self, _reg: u32, _v: u32) {}
+    /// COP2 condition for BC2F / BC2T.
+    fn bc2(&mut self) -> bool {
+        false
+    }
+    /// HLE hook, called before the instruction at `cpu.pc` runs. Return
+    /// `true` when the hook has handled it (the instruction is skipped;
+    /// `pc` / registers must have been updated by the hook).
+    fn hle(&mut self, _cpu: &mut EeRegs) -> bool {
+        false
+    }
+}
+
+/// The architectural register file, split out of [`Ee`] so the HLE hook
+/// can read and change it. [`Ee`] derefs to it (`ee.gpr`, `ee.pc`, ...).
+#[derive(Clone)]
+pub struct EeRegs {
+    /// 128-bit GPRs; r0 reads zero (never written).
+    pub gpr: [u128; 32],
+    /// HI (bits 63:0) and HI1 (bits 127:64).
+    pub hi: u128,
+    /// LO (bits 63:0) and LO1 (bits 127:64).
+    pub lo: u128,
+    /// Shift amount register (QFSRV), in bits.
+    pub sa: u32,
+    pub pc: u32,
+    pub next_pc: u32,
+    /// The instruction at `pc` is in a branch delay slot.
+    pub in_delay: bool,
+    /// COP0 registers by number ([`reg`]). Registers 24 (debug) and 25
+    /// (performance) live in `dbg` / `perf`.
+    pub cop0: [u32; 32],
+    /// BPC, (unused), IAB, IABM, DAB, DABM, DVB, DVBM: the MFBPC.. MTDVBM
+    /// selector (instruction bits 2:0) indexes this array.
+    pub dbg: [u32; 8],
+    /// PCCR, PCR0, PCR1.
+    pub perf: [u32; 3],
+    pub fpr: [u32; 32],
+    /// FPU accumulator.
+    pub acc: u32,
+    pub fcr0: u32,
+    pub fcr31: u32,
+    /// Elapsed CPU cycles.
+    pub cycles: u64,
+}
+
+impl EeRegs {
+    /// Lower 64 bits of a GPR.
+    #[inline]
+    pub fn gpr64(&self, r: usize) -> u64 {
+        self.gpr[r] as u64
+    }
+    /// Lower 32 bits of a GPR.
+    #[inline]
+    pub fn gpr32(&self, r: usize) -> u32 {
+        self.gpr[r] as u32
+    }
+    /// Writes the lower 64 bits of a GPR. Assumption: non-128-bit
+    /// instructions leave bits 127:64 unchanged (the manual describes the
+    /// 64-bit instructions as operating on bits 63:0 of the GPR only).
+    #[inline]
+    pub fn set_gpr64(&mut self, r: usize, v: u64) {
+        if r != 0 {
+            let x = &mut self.gpr[r];
+            *x = (*x & !(u64::MAX as u128)) | v as u128;
+        }
+    }
+    /// Writes a 32-bit result, sign-extended to 64 bits.
+    #[inline]
+    pub fn set_gpr32(&mut self, r: usize, v: u32) {
+        self.set_gpr64(r, v as i32 as i64 as u64);
+    }
+    /// Writes all 128 bits of a GPR.
+    #[inline]
+    pub fn set_gpr128(&mut self, r: usize, v: u128) {
+        if r != 0 {
+            self.gpr[r] = v;
+        }
+    }
+    /// `pc = target` with no delay slot pending.
+    pub fn jump(&mut self, target: u32) {
+        self.pc = target;
+        self.next_pc = target.wrapping_add(4);
+        self.in_delay = false;
+    }
+}
+
+/// The CPU.
+pub struct Ee {
+    pub r: EeRegs,
+    pub tlb: [TlbEntry; TLB_ENTRIES],
+    pub scratchpad: Box<[u8; SCRATCHPAD_SIZE]>,
+    /// 4 KiB page table, see `tlb.rs`.
+    pages: Box<[u32]>,
+    /// Pages of kuseg / kseg2 / kseg3 currently filled in `pages`.
+    mapped: Vec<u32>,
+    map_asid: u32,
+    map_erl: bool,
+    tlb_dirty: bool,
+    /// Segments (va >> 29) the current mode may access.
+    seg_ok: u8,
+    /// Cycle at which pipeline 0 / 1 (HI/LO, HI1/LO1) results are ready.
+    pipe_ready: [u64; 2],
+    /// Cycle at which the FPU divider (DIV / SQRT / RSQRT) is done and
+    /// the register it writes (32 = none).
+    fdiv_ready: u64,
+    fdiv_reg: u8,
+    /// A performance counter overflowed (level-2 counter exception due).
+    perf_irq: bool,
+}
+
+impl std::ops::Deref for Ee {
+    type Target = EeRegs;
+    fn deref(&self) -> &EeRegs {
+        &self.r
+    }
+}
+impl std::ops::DerefMut for Ee {
+    fn deref_mut(&mut self) -> &mut EeRegs {
+        &mut self.r
+    }
+}
+
+impl Default for Ee {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Where a translated access goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Loc {
+    Bus(u32),
+    Spr(usize),
+}
+
+/// Why an instruction did not complete normally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exc {
+    Int,
+    Mod(u32),
+    TlbL {
+        va: u32,
+        refill: bool,
+    },
+    TlbS {
+        va: u32,
+        refill: bool,
+    },
+    AdEL(u32),
+    AdES(u32),
+    Sys,
+    Bp,
+    Ri,
+    CpU(u32),
+    Ov,
+    Tr,
+    /// Level-2 performance counter exception.
+    Counter,
+    /// Not an exception: the instruction waits (COP2 interlock).
+    Stall,
+}
+
+pub(crate) type R<T> = Result<T, Exc>;
+
+impl Ee {
+    pub fn new() -> Self {
+        let scratchpad: Box<[u8; SCRATCHPAD_SIZE]> = vec![0u8; SCRATCHPAD_SIZE]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        let mut ee = Ee {
+            r: EeRegs {
+                gpr: [0; 32],
+                hi: 0,
+                lo: 0,
+                sa: 0,
+                pc: 0,
+                next_pc: 0,
+                in_delay: false,
+                cop0: [0; 32],
+                dbg: [0; 8],
+                perf: [0; 3],
+                fpr: [0; 32],
+                acc: 0,
+                fcr0: 0,
+                fcr31: 0,
+                cycles: 0,
+            },
+            tlb: [TlbEntry::default(); TLB_ENTRIES],
+            scratchpad,
+            pages: vec![0u32; 1 << 20].into_boxed_slice(),
+            mapped: Vec::new(),
+            map_asid: 0,
+            map_erl: false,
+            tlb_dirty: true,
+            seg_ok: 0,
+            pipe_ready: [0; 2],
+            fdiv_ready: 0,
+            fdiv_reg: 32,
+            perf_irq: false,
+        };
+        ee.init_fixed_pages();
+        ee.reset();
+        ee
+    }
+
+    /// Cold reset: every register to its documented reset value (zero
+    /// where the manual says "undefined"), `pc` = 0xBFC0_0000, Status =
+    /// BEV | ERL (kernel mode, interrupts off), Random = 47, the TLB
+    /// cleared, cycles = 0. The scratchpad is cleared too (its contents
+    /// are undefined after reset; zero keeps machines identical).
+    pub fn reset(&mut self) {
+        let r = &mut self.r;
+        r.gpr = [0; 32];
+        r.hi = 0;
+        r.lo = 0;
+        r.sa = 0;
+        r.cop0 = [0; 32];
+        r.dbg = [0; 8];
+        r.perf = [0; 3];
+        r.fpr = [0; 32];
+        r.acc = 0;
+        r.fcr0 = fpu::FCR0_VALUE;
+        r.fcr31 = fpu::FCR31_RESET;
+        r.cycles = 0;
+        r.cop0[reg::STATUS] = status::BEV | status::ERL;
+        r.cop0[reg::RANDOM] = (TLB_ENTRIES - 1) as u32;
+        r.cop0[reg::PRID] = cop0::PRID_VALUE;
+        r.cop0[reg::CONFIG] = cop0::CONFIG_RESET;
+        r.jump(RESET_VECTOR);
+        self.tlb = [TlbEntry::default(); TLB_ENTRIES];
+        self.scratchpad.fill(0);
+        self.pipe_ready = [0; 2];
+        self.fdiv_ready = 0;
+        self.fdiv_reg = 32;
+        self.perf_irq = false;
+        self.tlb_dirty = true;
+        self.sync_map();
+    }
+
+    /// Re-derives the translation state (access mode, page table) after
+    /// `cop0` / `tlb` were changed directly instead of through
+    /// instructions (tests, HLE set-up, debuggers).
+    pub fn refresh(&mut self) {
+        self.tlb_dirty = true;
+        self.sync_map();
+    }
+
+    /// Runs one instruction (or takes one exception / interrupt, or one
+    /// HLE slot, or one COP2 interlock stall) and returns its cycles.
+    pub fn step<B: EeBus>(&mut self, bus: &mut B) -> u32 {
+        let (i0, i1) = bus.interrupts();
+        let mut c = self.r.cop0[reg::CAUSE] & !(cause::IP2 | cause::IP3);
+        if i0 {
+            c |= cause::IP2;
+        }
+        if i1 {
+            c |= cause::IP3;
+        }
+        self.r.cop0[reg::CAUSE] = c;
+        let cur = self.r.pc;
+        let delay = self.r.in_delay;
+        if self.perf_irq && self.r.cop0[reg::STATUS] & status::ERL == 0 {
+            self.perf_irq = false;
+            self.raise(Exc::Counter, cur, delay);
+            return self.tick(EXCEPTION_CYCLES, None);
+        }
+        if self.irq_pending() {
+            self.raise(Exc::Int, cur, delay);
+            return self.tick(EXCEPTION_CYCLES, None);
+        }
+        if bus.hle(&mut self.r) {
+            self.r.gpr[0] = 0;
+            self.sync_map();
+            return self.tick(HLE_CYCLES, None);
+        }
+        let raw = match self.fetch(bus, cur) {
+            Ok(w) => w,
+            Err(e) => {
+                self.raise(e, cur, delay);
+                return self.tick(EXCEPTION_CYCLES, None);
+            }
+        };
+        let inst = decode(raw);
+        self.execute(bus, &inst)
+    }
+
+    /// Executes an already fetched and decoded instruction located at
+    /// `pc` (the entry point a block cache uses; interrupts and the HLE
+    /// hook are [`Ee::step`]'s job). Returns its cycles.
+    pub fn execute<B: EeBus>(&mut self, bus: &mut B, inst: &Inst) -> u32 {
+        let cur = self.r.pc;
+        let delay = self.r.in_delay;
+        let saved_next = self.r.next_pc;
+        self.r.pc = saved_next;
+        self.r.next_pc = saved_next.wrapping_add(4);
+        self.r.in_delay = false;
+        match self.exec(bus, inst, cur) {
+            Ok(c) => self.tick(c, Some((inst.op, delay))),
+            Err(Exc::Stall) => {
+                self.r.pc = cur;
+                self.r.next_pc = saved_next;
+                self.r.in_delay = delay;
+                self.tick(STALL_CYCLES, None)
+            }
+            Err(e) => {
+                self.raise(e, cur, delay);
+                self.tick(EXCEPTION_CYCLES, None)
+            }
+        }
+    }
+
+    /// Runs until at least `cycles` cycles have elapsed; returns the
+    /// cycles actually run (block dispatch goes here later).
+    pub fn run<B: EeBus>(&mut self, bus: &mut B, cycles: u64) -> u64 {
+        let start = self.r.cycles;
+        while self.r.cycles - start < cycles {
+            self.step(bus);
+        }
+        self.r.cycles - start
+    }
+
+    /// Advances time: cycles, Count (IP7 on Count == Compare), Random,
+    /// the performance counters. `done` = (op, was in a delay slot) for
+    /// an instruction that completed.
+    fn tick(&mut self, cycles: u32, done: Option<(Op, bool)>) -> u32 {
+        self.r.cycles += cycles as u64;
+        let c0 = &mut self.r.cop0;
+        let old = c0[reg::COUNT];
+        let to_compare = c0[reg::COMPARE].wrapping_sub(old.wrapping_add(1));
+        if to_compare < cycles {
+            c0[reg::CAUSE] |= cause::IP7;
+        }
+        c0[reg::COUNT] = old.wrapping_add(cycles);
+        if done.is_some() {
+            let wired = c0[reg::WIRED] & 0x3F;
+            let rnd = c0[reg::RANDOM];
+            c0[reg::RANDOM] = if rnd <= wired || rnd as usize >= TLB_ENTRIES {
+                (TLB_ENTRIES - 1) as u32
+            } else {
+                rnd - 1
+            };
+        }
+        if self.r.perf[0] & pccr::CTE != 0 {
+            self.perf_count(cycles, done);
+        }
+        cycles
+    }
+
+    // ---- translation and memory ----
+
+    #[inline]
+    pub(crate) fn xlate(&self, va: u32, store: bool) -> R<Loc> {
+        if self.seg_ok & (1 << (va >> 29)) == 0 {
+            return Err(if store { Exc::AdES(va) } else { Exc::AdEL(va) });
+        }
+        let e = self.pages[(va >> 12) as usize];
+        if e & tlb::P_R == 0 {
+            let refill = e & tlb::P_INV == 0;
+            return Err(if store {
+                Exc::TlbS { va, refill }
+            } else {
+                Exc::TlbL { va, refill }
+            });
+        }
+        if store && e & tlb::P_W == 0 {
+            return Err(Exc::Mod(va));
+        }
+        let a = (e & !0xFFF) | (va & 0xFFF);
+        Ok(if e & tlb::P_S != 0 {
+            Loc::Spr(a as usize & (SCRATCHPAD_SIZE - 1))
+        } else {
+            Loc::Bus(a)
+        })
+    }
+
+    /// Translates a virtual address the way a data load in the current
+    /// mode would, without side effects: `Some((address, is_scratchpad))`
+    /// (a scratchpad offset when `is_scratchpad`).
+    pub fn translate(&self, va: u32) -> Option<(u32, bool)> {
+        match self.xlate(va, false) {
+            Ok(Loc::Bus(a)) => Some((a, false)),
+            Ok(Loc::Spr(o)) => Some((o as u32, true)),
+            Err(_) => None,
+        }
+    }
+
+    fn fetch<B: EeBus>(&mut self, bus: &mut B, va: u32) -> R<u32> {
+        if va & 3 != 0 {
+            return Err(Exc::AdEL(va));
+        }
+        Ok(match self.xlate(va, false)? {
+            Loc::Bus(a) => bus.read32(a),
+            Loc::Spr(o) => u32::from_le_bytes(from(&self.scratchpad[o..o + 4])),
+        })
+    }
+
+    /// Reads a word at a virtual address (debugger / HLE helper); `None`
+    /// when it does not translate in the current mode.
+    pub fn peek32<B: EeBus>(&mut self, bus: &mut B, va: u32) -> Option<u32> {
+        self.vload::<B, 4>(bus, va & !3)
+            .ok()
+            .map(u32::from_le_bytes)
+    }
+
+    /// Loads N bytes (N a power of two); unaligned = AdEL.
+    #[inline]
+    pub(crate) fn vload<B: EeBus, const N: usize>(&mut self, bus: &mut B, va: u32) -> R<[u8; N]> {
+        if va as usize & (N - 1) != 0 {
+            return Err(Exc::AdEL(va));
+        }
+        Ok(match self.xlate(va, false)? {
+            Loc::Bus(a) => match N {
+                1 => from(&[bus.read8(a)]),
+                2 => from(&bus.read16(a).to_le_bytes()),
+                4 => from(&bus.read32(a).to_le_bytes()),
+                8 => from(&bus.read64(a).to_le_bytes()),
+                _ => from(&bus.read128(a).to_le_bytes()),
+            },
+            Loc::Spr(o) => from(&self.scratchpad[o..o + N]),
+        })
+    }
+
+    /// Stores N bytes (N a power of two); unaligned = AdES.
+    #[inline]
+    pub(crate) fn vstore<B: EeBus, const N: usize>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        v: [u8; N],
+    ) -> R<()> {
+        if va as usize & (N - 1) != 0 {
+            return Err(Exc::AdES(va));
+        }
+        match self.xlate(va, true)? {
+            Loc::Bus(a) => match N {
+                1 => bus.write8(a, v[0]),
+                2 => bus.write16(a, u16::from_le_bytes(from(&v))),
+                4 => bus.write32(a, u32::from_le_bytes(from(&v))),
+                8 => bus.write64(a, u64::from_le_bytes(from(&v))),
+                _ => bus.write128(a, u128::from_le_bytes(from(&v))),
+            },
+            Loc::Spr(o) => self.scratchpad[o..o + N].copy_from_slice(&v),
+        }
+        Ok(())
+    }
+
+    // ---- savestates ----
+
+    /// Serializes the whole CPU (registers, TLB, scratchpad, timing).
+    pub fn save(&self, w: &mut Writer) {
+        w.u64(STATE_MAGIC);
+        w.u32(STATE_VERSION);
+        let r = &self.r;
+        for &g in &r.gpr {
+            u128w(w, g);
+        }
+        u128w(w, r.hi);
+        u128w(w, r.lo);
+        w.u32(r.sa);
+        w.u32(r.pc);
+        w.u32(r.next_pc);
+        w.bool(r.in_delay);
+        w.u32s(&r.cop0);
+        w.u32s(&r.dbg);
+        w.u32s(&r.perf);
+        w.u32s(&r.fpr);
+        w.u32(r.acc);
+        w.u32(r.fcr0);
+        w.u32(r.fcr31);
+        w.u64(r.cycles);
+        for e in &self.tlb {
+            w.u32(e.mask);
+            w.u32(e.hi);
+            w.u32(e.lo0);
+            w.u32(e.lo1);
+            w.bool(e.g);
+        }
+        w.bytes(&self.scratchpad[..]);
+        w.u64(self.pipe_ready[0]);
+        w.u64(self.pipe_ready[1]);
+        w.u64(self.fdiv_ready);
+        w.u8(self.fdiv_reg);
+        w.bool(self.perf_irq);
+    }
+
+    /// Restores a state written by [`Ee::save`]; a wrong magic / version
+    /// or a truncated state is refused and leaves the CPU unchanged.
+    /// Lookup tables are rebuilt afterwards.
+    pub fn load(&mut self, rd: &mut Reader) -> Result<(), String> {
+        if rd.u64()? != STATE_MAGIC {
+            return Err("not an EE core state".into());
+        }
+        let v = rd.u32()?;
+        if v != STATE_VERSION {
+            return Err(format!("EE core state version {v} is not supported"));
+        }
+        let mut r = self.r.clone();
+        for g in r.gpr.iter_mut() {
+            *g = u128r(rd)?;
+        }
+        r.gpr[0] = 0;
+        r.hi = u128r(rd)?;
+        r.lo = u128r(rd)?;
+        r.sa = rd.u32()?;
+        r.pc = rd.u32()?;
+        r.next_pc = rd.u32()?;
+        r.in_delay = rd.bool()?;
+        u32s_into(rd, &mut r.cop0)?;
+        u32s_into(rd, &mut r.dbg)?;
+        u32s_into(rd, &mut r.perf)?;
+        u32s_into(rd, &mut r.fpr)?;
+        r.acc = rd.u32()?;
+        r.fcr0 = rd.u32()?;
+        r.fcr31 = rd.u32()?;
+        r.cycles = rd.u64()?;
+        let mut tlb = [TlbEntry::default(); TLB_ENTRIES];
+        for e in tlb.iter_mut() {
+            e.mask = rd.u32()?;
+            e.hi = rd.u32()?;
+            e.lo0 = rd.u32()?;
+            e.lo1 = rd.u32()?;
+            e.g = rd.bool()?;
+        }
+        let mut spr = vec![0u8; SCRATCHPAD_SIZE];
+        rd.bytes_into(&mut spr)?;
+        let p0 = rd.u64()?;
+        let p1 = rd.u64()?;
+        let fr = rd.u64()?;
+        let freg = rd.u8()?;
+        let pirq = rd.bool()?;
+        self.r = r;
+        self.tlb = tlb;
+        self.scratchpad.copy_from_slice(&spr);
+        self.pipe_ready = [p0, p1];
+        self.fdiv_ready = fr;
+        self.fdiv_reg = freg.min(32);
+        self.perf_irq = pirq;
+        self.tlb_dirty = true;
+        self.sync_map();
+        Ok(())
+    }
+}
+
+/// "AEECORE1" read as a little-endian u64.
+pub const STATE_MAGIC: u64 = u64::from_le_bytes(*b"AEECORE1");
+pub const STATE_VERSION: u32 = 1;
+
+fn u128w(w: &mut Writer, v: u128) {
+    w.u64(v as u64);
+    w.u64((v >> 64) as u64);
+}
+fn u128r(r: &mut Reader) -> Result<u128, String> {
+    let lo = r.u64()? as u128;
+    let hi = r.u64()? as u128;
+    Ok(lo | hi << 64)
+}
+
+#[inline]
+pub(crate) fn from<const N: usize>(s: &[u8]) -> [u8; N] {
+    let mut a = [0u8; N];
+    a.copy_from_slice(&s[..N]);
+    a
+}
+
+fn u32s_into(r: &mut Reader, dst: &mut [u32]) -> Result<(), String> {
+    let v = r.u32s()?;
+    if v.len() != dst.len() {
+        return Err("savestate size mismatch".into());
+    }
+    dst.copy_from_slice(&v);
+    Ok(())
+}

@@ -1,0 +1,992 @@
+//! Turns a GS event stream into GPU work: primitive and context records,
+//! draw batches with their tile lists, CLUT loads, transfers and copies,
+//! in an order that gives exactly the result of running the stream one
+//! event at a time.
+//!
+//! Batches. A batch is a run of primitives that share FRAME (FBP, FBW,
+//! PSM) and, where the depth test is on, ZBUF (ZBP, PSM): then every
+//! frame / Z word a batch touches belongs to exactly one screen pixel,
+//! and one GPU thread owns that pixel for the whole batch, walking the
+//! primitives that cover its 8 x 8 tile in submission order. A batch
+//! ends when a new primitive would read memory the batch wrote (a frame
+//! buffer used as a texture), write memory it read, or alias its frame
+//! with its Z buffer; tracked per 8 KiB page.
+//!
+//! Pre-operations. CLUT loads, host -> local transfers and local -> local
+//! copies run before the batch's draw when they do not touch memory the
+//! batch's primitives so far read or write (then nothing can tell they
+//! moved); otherwise the batch is drawn first. CLUT loads write a new
+//! CLUT snapshot slot, so the primitives before and after a load in one
+//! batch each see their own palette.
+
+use crate::gs::prim::{DrawCtx, Prim, Vertex};
+use crate::gs::regs::*;
+use crate::gs::tex::tex_log2;
+use crate::gs::transfer::{Transfer, XFER_HOST_TO_LOCAL};
+use crate::gs::{Gs, GsEvent};
+
+/// Words per primitive record.
+pub const PW: usize = 40;
+/// Words per context record.
+pub const CW: usize = 56;
+/// Native pixels per tile side.
+pub const TILE: i32 = 8;
+const TILES_SIDE: usize = 2048 / TILE as usize;
+
+/// Prim record flags.
+pub const F_ANCHOR_U: u32 = 1;
+pub const F_ANCHOR_V: u32 = 2;
+pub const F_MIRROR_U: u32 = 4;
+pub const F_MIRROR_V: u32 = 8;
+
+/// Kernel an op runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kernel {
+    Draw,
+    Clut,
+    Upload,
+    Copy,
+    Expand,
+}
+
+/// One dispatch: kernel, 16 parameter words, workgroup count.
+#[derive(Clone, Copy, Debug)]
+pub struct Op {
+    pub kernel: Kernel,
+    pub p: [u32; 16],
+    pub groups: u32,
+}
+
+/// 512-bit set of 8 KiB pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pages([u64; 8]);
+
+impl Pages {
+    pub fn set(&mut self, p: u32) {
+        let p = p & 511;
+        self.0[(p >> 6) as usize] |= 1 << (p & 63);
+    }
+    pub fn hits(&self, o: &Pages) -> bool {
+        self.0.iter().zip(o.0.iter()).any(|(a, b)| a & b != 0)
+    }
+    pub fn add(&mut self, o: &Pages) {
+        for (a, b) in self.0.iter_mut().zip(o.0.iter()) {
+            *a |= b;
+        }
+    }
+}
+
+/// Page width / height of a storage mode and the page-per-row shift.
+fn page_dims(psm: u32) -> (u32, u32, u32) {
+    match psm {
+        PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S => (64, 64, 0),
+        PSMT8 => (128, 64, 1),
+        PSMT4 => (128, 128, 1),
+        _ => (64, 32, 0),
+    }
+}
+
+/// Marks the pages a rectangle (inclusive, buffer coordinates) of a
+/// buffer touches. A base pointer inside a page spills into the next.
+pub fn rect_pages(out: &mut Pages, bp: u32, bw: u32, psm: u32, x0: u32, y0: u32, x1: u32, y1: u32) {
+    let (pw, ph, sh) = page_dims(psm);
+    if x1 >= 2048 || y1 >= 2048 || x0 > x1 || y0 > y1 {
+        // Wrapping rectangles: every page (conservative).
+        if x0 <= x1 && y0 <= y1 {
+            *out = Pages([!0; 8]);
+        }
+        return;
+    }
+    let ppr = (bw >> sh).max(1);
+    let base = bp / 32;
+    let spill = bp % 32 != 0;
+    for py in y0 / ph..=y1 / ph {
+        for px in x0 / pw..=x1 / pw {
+            let p = base + py * ppr + px;
+            out.set(p);
+            if spill {
+                out.set(p + 1);
+            }
+        }
+    }
+}
+
+/// What one primitive touches.
+struct PrimInfo {
+    /// Native pixel box (inclusive), already inside the scissor.
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    fpages: Pages,
+    zpages: Pages,
+    tpages: Pages,
+    zkey: Option<(u32, u32)>,
+}
+
+/// Batch-merge key: the frame buffer layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrameKey {
+    fbp: u32,
+    fbw: u32,
+    psm: u32,
+}
+
+/// A CLUT load as the GPU runs it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClutLoad {
+    psm: u32,
+    cpsm: u32,
+    csm: bool,
+    csa: u32,
+    cbp: u32,
+    cbw: u32,
+    cou: u32,
+    cov: u32,
+}
+
+enum PreOp {
+    Clut { load: ClutLoad, src: u32, dst: u32 },
+    Other(Op),
+}
+
+/// Host -> local transfer in progress (bits received but not yet sent).
+#[derive(Clone, Default)]
+struct XferRec {
+    bp: u32,
+    bw: u32,
+    psm: u32,
+    sx: u32,
+    sy: u32,
+    w: u32,
+    h: u32,
+    /// Pixels already dispatched.
+    done: u32,
+    /// Pending data, as 32-bit words, starting at bit `start` of word 0.
+    words: Vec<u32>,
+    start: u32,
+    /// Bits in `words` after `start`.
+    bits: u64,
+}
+
+impl XferRec {
+    fn total(&self) -> u32 {
+        self.w.saturating_mul(self.h)
+    }
+}
+
+/// Per-submit output plus the state that carries between submits.
+pub struct Recorder {
+    pub prims: Vec<u32>,
+    pub ctxs: Vec<u32>,
+    pub stream: Vec<u32>,
+    pub ops: Vec<Op>,
+    /// CLUT snapshot slots used by this submit (slot 0 = carried in).
+    pub clut_slot: u32,
+    pub k: u32,
+    last_ctx: Option<DrawCtx>,
+    last_ctx_index: u32,
+    last_load: Option<(ClutLoad, Pages)>,
+    xfer: Option<XferRec>,
+    // Current batch.
+    pre: Vec<PreOp>,
+    batch: Vec<(u32, [i32; 4])>,
+    key: Option<FrameKey>,
+    zkey: Option<(u32, u32)>,
+    breads: Pages,
+    bwrites: Pages,
+    bf: Pages,
+    bz: Pages,
+    // Binning scratch.
+    count: Vec<u32>,
+    fill: Vec<u32>,
+    touched: Vec<u32>,
+    /// Statistics of the last submit.
+    pub stat_batches: u32,
+    pub stat_prims: u32,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn rgba_word(v: &Vertex) -> u32 {
+    u32::from_le_bytes(v.rgba)
+}
+
+fn edge(a: &Vertex, b: &Vertex, px: i64, py: i64) -> i64 {
+    (b.x as i64 - a.x as i64) * (py - a.y as i64) - (b.y as i64 - a.y as i64) * (px - a.x as i64)
+}
+
+fn top_left(a: &Vertex, b: &Vertex) -> bool {
+    let (dx, dy) = (b.x as i64 - a.x as i64, b.y as i64 - a.y as i64);
+    (dy == 0 && dx > 0) || dy < 0
+}
+
+impl Recorder {
+    pub fn new() -> Recorder {
+        Recorder {
+            prims: Vec::new(),
+            ctxs: Vec::new(),
+            stream: Vec::new(),
+            ops: Vec::new(),
+            clut_slot: 0,
+            k: 1,
+            last_ctx: None,
+            last_ctx_index: 0,
+            last_load: None,
+            xfer: None,
+            pre: Vec::new(),
+            batch: Vec::new(),
+            key: None,
+            zkey: None,
+            breads: Pages::default(),
+            bwrites: Pages::default(),
+            bf: Pages::default(),
+            bz: Pages::default(),
+            count: vec![0; TILES_SIDE * TILES_SIDE],
+            fill: vec![0; TILES_SIDE * TILES_SIDE],
+            touched: Vec::new(),
+            stat_batches: 0,
+            stat_prims: 0,
+        }
+    }
+
+    /// Forget the carried state (memory replaced): the transfer in
+    /// progress is taken from `gs` so a loaded state can continue it.
+    pub fn reset_from(&mut self, gs: &Gs) {
+        self.last_load = None;
+        self.xfer = None;
+        let t: &Transfer = &gs.xfer;
+        if t.dir == XFER_HOST_TO_LOCAL {
+            let mut r = XferRec {
+                bp: t.bp,
+                bw: t.bw,
+                psm: t.psm,
+                sx: t.sx,
+                sy: t.sy,
+                w: t.w,
+                h: t.h,
+                done: t.y * t.w + t.x,
+                ..Default::default()
+            };
+            // Carried bits (< one pixel + 64) as the first pending words.
+            let mut b = t.buf;
+            let mut n = t.nbits as u64;
+            r.bits = n;
+            while n > 0 {
+                r.words.push(b as u32);
+                b >>= 32;
+                n = n.saturating_sub(32);
+            }
+            self.xfer = Some(r);
+        }
+    }
+
+    /// Start a submit at scale `k`.
+    pub fn begin(&mut self, k: u32) {
+        self.prims.clear();
+        self.ctxs.clear();
+        self.stream.clear();
+        self.ops.clear();
+        self.clut_slot = 0;
+        self.k = k;
+        self.last_ctx = None;
+        self.stat_batches = 0;
+        self.stat_prims = 0;
+    }
+
+    /// Record one event.
+    pub fn event(&mut self, e: &GsEvent) {
+        if !matches!(e, GsEvent::Image(_)) {
+            self.flush_xfer_pixels();
+        }
+        match e {
+            GsEvent::Prim(p) => self.prim(p),
+            GsEvent::ClutLoad { tex0, texclut } => self.clut(tex0, texclut),
+            GsEvent::Transfer {
+                bitbltbuf,
+                trxpos,
+                trxreg,
+                xdir,
+            } => {
+                let b = Bitbltbuf::from(*bitbltbuf);
+                let p = Trxpos::from(*trxpos);
+                let r = Trxreg::from(*trxreg);
+                self.xfer = None;
+                match xdir {
+                    0 => {
+                        self.xfer = Some(XferRec {
+                            bp: b.dbp,
+                            bw: b.dbw,
+                            psm: b.dpsm,
+                            sx: p.dsax,
+                            sy: p.dsay,
+                            w: r.rrw,
+                            h: r.rrh,
+                            ..Default::default()
+                        })
+                    }
+                    2 => self.copy(&b, &p, &r),
+                    _ => {}
+                }
+            }
+            GsEvent::Image(d) => {
+                if let Some(x) = self.xfer.as_mut() {
+                    // Append 64 bits after the pending ones.
+                    let at = x.start as u64 + x.bits;
+                    let wi = (at / 32) as usize;
+                    if x.words.len() < wi + 3 {
+                        x.words.resize(wi + 3, 0);
+                    }
+                    let v = (*d as u128) << (at % 32);
+                    x.words[wi] |= v as u32;
+                    x.words[wi + 1] |= (v >> 32) as u32;
+                    x.words[wi + 2] |= (v >> 64) as u32;
+                    x.bits += 64;
+                }
+            }
+        }
+    }
+
+    /// End of submit: everything pending becomes ops.
+    pub fn end(&mut self) {
+        self.flush_xfer_pixels();
+        self.flush_batch();
+    }
+
+    fn ctx_index(&mut self, c: &DrawCtx) -> u32 {
+        if self.last_ctx.as_ref() == Some(c) {
+            return self.last_ctx_index;
+        }
+        let i = (self.ctxs.len() / CW) as u32;
+        let t = &c.tex0;
+        let cl = &c.clamp;
+        let t1 = &c.tex1;
+        let a = &c.attr;
+        let te = &c.test;
+        let mut w = [0u32; CW];
+        w[0] = a.iip as u32
+            | (a.tme as u32) << 1
+            | (a.fge as u32) << 2
+            | (a.abe as u32) << 3
+            | (a.fst as u32) << 4;
+        w[1] = t.tbp0;
+        w[2] = t.tbw;
+        w[3] = t.psm;
+        w[4] = t.tw;
+        w[5] = t.th;
+        w[6] = t.tcc as u32;
+        w[7] = t.tfx;
+        w[8] = t.cpsm;
+        w[9] = t.csa;
+        w[10] = cl.wms;
+        w[11] = cl.wmt;
+        w[12] = cl.minu;
+        w[13] = cl.maxu;
+        w[14] = cl.minv;
+        w[15] = cl.maxv;
+        w[16] = t1.lcm as u32;
+        w[17] = t1.mxl;
+        w[18] = t1.mmag as u32;
+        w[19] = t1.mmin;
+        w[20] = t1.l;
+        w[21] = t1.k as u32;
+        for (l, m) in c.mip.iter().enumerate() {
+            w[22 + l] = m.0 | m.1 << 16;
+        }
+        w[29] = c.scissor.x0;
+        w[30] = c.scissor.x1;
+        w[31] = c.scissor.y0;
+        w[32] = c.scissor.y1;
+        let al = &c.alpha;
+        w[33] = al.a | al.b << 2 | al.c << 4 | al.d << 6 | al.fix << 8;
+        w[34] = te.ate as u32
+            | te.atst << 1
+            | te.aref << 4
+            | te.afail << 12
+            | (te.date as u32) << 14
+            | (te.datm as u32) << 15
+            | (te.zte as u32) << 16
+            | te.ztst << 17;
+        w[35] = c.fba as u32;
+        w[36] = c.frame.fbp;
+        w[37] = c.frame.fbw;
+        w[38] = c.frame.psm;
+        w[39] = c.frame.fbmsk;
+        w[40] = c.zbuf.zbp;
+        w[41] = c.zbuf.psm;
+        w[42] = c.zbuf.zmsk as u32;
+        w[43] = c.texa.ta0;
+        w[44] = c.texa.aem as u32;
+        w[45] = c.texa.ta1;
+        w[46] = c.fogcol;
+        for (y, row) in c.dimx.iter().enumerate() {
+            w[47 + y] = row
+                .iter()
+                .enumerate()
+                .fold(0, |acc, (x, &v)| acc | ((v as u32) & 15) << (4 * x));
+        }
+        w[51] = c.dthe as u32;
+        w[52] = c.colclamp as u32;
+        w[53] = c.pabe as u32;
+        w[54] = c.scanmsk;
+        self.ctxs.extend_from_slice(&w);
+        self.last_ctx = Some(*c);
+        self.last_ctx_index = i;
+        i
+    }
+
+    /// Pages a texture read can touch (every level that can be sampled).
+    pub fn tex_pages(c: &DrawCtx) -> Pages {
+        let mut pg = Pages::default();
+        if !c.attr.tme {
+            return pg;
+        }
+        let t = &c.tex0;
+        let t1 = &c.tex1;
+        let levels = if t1.mmin >= 2 && t1.mmin <= 5 {
+            t1.mxl.min(6) as usize + 1
+        } else {
+            1
+        };
+        let (w0, h0) = (1u32 << tex_log2(t.tw), 1u32 << tex_log2(t.th));
+        for l in 0..levels {
+            let (bp, bw) = c.mip[l];
+            // Largest texel coordinate each wrap mode can produce.
+            let cl = &c.clamp;
+            let span = |mode: u32, size: u32, mn: u32, mx: u32| match mode {
+                2 => size.max(mx + 1),
+                3 => size.max((mn | mx) + 1),
+                _ => size,
+            };
+            let w = span(cl.wms, (w0 >> l).max(1), cl.minu, cl.maxu).min(2048);
+            let h = span(cl.wmt, (h0 >> l).max(1), cl.minv, cl.maxv).min(2048);
+            rect_pages(&mut pg, bp, bw, t.psm, 0, 0, w - 1, h - 1);
+        }
+        pg
+    }
+
+    fn info(p: &Prim) -> Option<PrimInfo> {
+        let c = &p.ctx;
+        let n = match p.kind {
+            PRIM_POINT => 1,
+            PRIM_SPRITE | PRIM_LINE | PRIM_LINE_STRIP => 2,
+            _ => 3,
+        };
+        let vs = &p.v[..n];
+        let minx = vs.iter().map(|v| v.x).min()?;
+        let maxx = vs.iter().map(|v| v.x).max()?;
+        let miny = vs.iter().map(|v| v.y).min()?;
+        let maxy = vs.iter().map(|v| v.y).max()?;
+        let sc = &c.scissor;
+        let x0 = (minx >> 4).max(sc.x0 as i32).max(0);
+        let x1 = ((maxx + 15) >> 4).min(sc.x1 as i32).min(2047);
+        let y0 = (miny >> 4).max(sc.y0 as i32).max(0);
+        let y1 = ((maxy + 15) >> 4).min(sc.y1 as i32).min(2047);
+        if x0 > x1 || y0 > y1 {
+            return None;
+        }
+        let mut fpages = Pages::default();
+        let f = &c.frame;
+        rect_pages(
+            &mut fpages,
+            f.fbp * 32,
+            f.fbw,
+            f.psm,
+            x0 as u32,
+            y0 as u32,
+            x1 as u32,
+            y1 as u32,
+        );
+        let mut zpages = Pages::default();
+        let zkey = if c.test.zte {
+            let z = &c.zbuf;
+            rect_pages(
+                &mut zpages,
+                z.zbp * 32,
+                f.fbw,
+                z.psm,
+                x0 as u32,
+                y0 as u32,
+                x1 as u32,
+                y1 as u32,
+            );
+            Some((z.zbp, z.psm))
+        } else {
+            None
+        };
+        Some(PrimInfo {
+            x0,
+            y0,
+            x1,
+            y1,
+            fpages,
+            zpages,
+            tpages: Self::tex_pages(c),
+            zkey,
+        })
+    }
+
+    /// Texture-to-pixel 1:1 detection for the upscaled sampling policy.
+    fn anchors(p: &Prim) -> u32 {
+        let c = &p.ctx;
+        if !c.attr.tme {
+            return 0;
+        }
+        let mut f = 0;
+        match p.kind {
+            PRIM_SPRITE => {
+                let (a, b) = (&p.v[0], &p.v[1]);
+                let (dx, dy) = (b.x as i64 - a.x as i64, b.y as i64 - a.y as i64);
+                let (du, dv) = if c.attr.fst {
+                    (b.u as i64 - a.u as i64, b.v as i64 - a.v as i64)
+                } else {
+                    if a.q != b.q || a.q == 0.0 || !a.q.is_finite() {
+                        return 0;
+                    }
+                    let w = (1u64 << tex_log2(c.tex0.tw)) as f64 * 16.0;
+                    let h = (1u64 << tex_log2(c.tex0.th)) as f64 * 16.0;
+                    let du = (b.s as f64 - a.s as f64) / a.q as f64 * w;
+                    let dv = (b.t as f64 - a.t as f64) / a.q as f64 * h;
+                    if du.fract() != 0.0 || dv.fract() != 0.0 || !du.is_finite() || !dv.is_finite()
+                    {
+                        return 0;
+                    }
+                    (du as i64, dv as i64)
+                };
+                if dx != 0 && du.abs() == dx.abs() {
+                    f |= F_ANCHOR_U;
+                    if (du < 0) != (dx < 0) {
+                        f |= F_MIRROR_U;
+                    }
+                }
+                if dy != 0 && dv.abs() == dy.abs() {
+                    f |= F_ANCHOR_V;
+                    if (dv < 0) != (dy < 0) {
+                        f |= F_MIRROR_V;
+                    }
+                }
+            }
+            PRIM_TRIANGLE | PRIM_TRIANGLE_STRIP | PRIM_TRIANGLE_FAN if c.attr.fst => {
+                let v = &p.v;
+                let (x0, y0) = (v[0].x as i64, v[0].y as i64);
+                let (x1, y1) = (v[1].x as i64 - x0, v[1].y as i64 - y0);
+                let (x2, y2) = (v[2].x as i64 - x0, v[2].y as i64 - y0);
+                let d = x1 * y2 - x2 * y1;
+                if d == 0 {
+                    return 0;
+                }
+                let g = |a0: u32, a1: u32, a2: u32| {
+                    let (a1, a2) = (a1 as i64 - a0 as i64, a2 as i64 - a0 as i64);
+                    (a1 * y2 - a2 * y1, a2 * x1 - a1 * x2)
+                };
+                let (ux, uy) = g(v[0].u, v[1].u, v[2].u);
+                let (vx, vy) = g(v[0].v, v[1].v, v[2].v);
+                if uy == 0 && ux.abs() == d.abs() {
+                    f |= F_ANCHOR_U;
+                    if ux != d {
+                        f |= F_MIRROR_U;
+                    }
+                }
+                if vx == 0 && vy.abs() == d.abs() {
+                    f |= F_ANCHOR_V;
+                    if vy != d {
+                        f |= F_MIRROR_V;
+                    }
+                }
+            }
+            _ => {}
+        }
+        f
+    }
+
+    fn prim(&mut self, p: &Prim) {
+        let Some(inf) = Self::info(p) else {
+            return;
+        };
+        // Triangle setup as the software renderer does it.
+        let mut v = p.v;
+        let mut area = 0i64;
+        let mut tl = 0u32;
+        let prov = rgba_word(&p.v[2]);
+        if matches!(
+            p.kind,
+            PRIM_TRIANGLE | PRIM_TRIANGLE_STRIP | PRIM_TRIANGLE_FAN
+        ) {
+            let (a, mut b, mut c) = (v[0], v[1], v[2]);
+            area = edge(&a, &b, c.x as i64, c.y as i64);
+            if area == 0 {
+                return;
+            }
+            if area < 0 {
+                std::mem::swap(&mut b, &mut c);
+                area = -area;
+            }
+            v = [a, b, c];
+            let ed = [(b, c), (c, a), (a, b)];
+            for (e, (s, t)) in ed.iter().enumerate() {
+                tl |= (top_left(s, t) as u32) << e;
+            }
+        }
+        let key = FrameKey {
+            fbp: p.ctx.frame.fbp,
+            fbw: p.ctx.frame.fbw,
+            psm: p.ctx.frame.psm,
+        };
+        if !self.batch.is_empty() {
+            let zclash = matches!((self.zkey, inf.zkey), (Some(a), Some(b)) if a != b);
+            if self.key != Some(key)
+                || zclash
+                || inf.tpages.hits(&self.bwrites)
+                || inf.fpages.hits(&self.breads)
+                || inf.zpages.hits(&self.breads)
+                || inf.fpages.hits(&self.bz)
+                || inf.zpages.hits(&self.bf)
+            {
+                self.flush_batch();
+            }
+        }
+        self.key = Some(key);
+        if inf.zkey.is_some() {
+            self.zkey = inf.zkey;
+        }
+        self.breads.add(&inf.tpages);
+        self.bwrites.add(&inf.fpages);
+        self.bwrites.add(&inf.zpages);
+        self.bf.add(&inf.fpages);
+        self.bz.add(&inf.zpages);
+        let ctx = self.ctx_index(&p.ctx);
+        let idx = (self.prims.len() / PW) as u32;
+        let mut w = [0u32; PW];
+        w[0] = p.kind;
+        w[1] = ctx;
+        w[2] = self.clut_slot;
+        w[3] = Self::anchors(p);
+        for (i, x) in v.iter().enumerate() {
+            let b = 4 + i * 10;
+            w[b] = x.x as u32;
+            w[b + 1] = x.y as u32;
+            w[b + 2] = x.z;
+            w[b + 3] = x.f as u32;
+            w[b + 4] = rgba_word(x);
+            w[b + 5] = x.s.to_bits();
+            w[b + 6] = x.t.to_bits();
+            w[b + 7] = x.q.to_bits();
+            w[b + 8] = x.u;
+            w[b + 9] = x.v;
+        }
+        w[34] = area as u32;
+        w[35] = (area >> 32) as u32;
+        w[36] = prov;
+        w[37] = tl;
+        self.prims.extend_from_slice(&w);
+        self.batch.push((idx, [inf.x0, inf.y0, inf.x1, inf.y1]));
+        self.stat_prims += 1;
+    }
+
+    fn clut(&mut self, t: &Tex0, tc: &Texclut) {
+        let load = ClutLoad {
+            psm: t.psm,
+            cpsm: t.cpsm,
+            csm: t.csm,
+            csa: t.csa,
+            cbp: t.cbp,
+            cbw: tc.cbw,
+            cou: tc.cou,
+            cov: tc.cov,
+        };
+        let t8 = matches!(t.psm, PSMT8 | PSMT8H);
+        let cpsm = if matches!(t.cpsm, PSMCT16 | PSMCT16S) {
+            t.cpsm
+        } else {
+            PSMCT32
+        };
+        let mut pg = Pages::default();
+        let count = if t8 { 256 } else { 16 };
+        if t.csm {
+            let x0 = tc.cou * 16;
+            rect_pages(
+                &mut pg,
+                t.cbp,
+                tc.cbw,
+                cpsm,
+                x0,
+                tc.cov,
+                x0 + count - 1,
+                tc.cov,
+            );
+        } else {
+            let (w, h) = if t8 { (16, 16) } else { (8, 2) };
+            rect_pages(&mut pg, t.cbp, 1, cpsm, 0, 0, w - 1, h - 1);
+        }
+        if pg.hits(&self.bwrites) {
+            self.flush_batch();
+        }
+        // The same load again, its source unchanged since: same palette.
+        if let Some((l, _)) = &self.last_load
+            && *l == load
+        {
+            return;
+        }
+        let src = self.clut_slot;
+        self.clut_slot += 1;
+        self.pre.push(PreOp::Clut {
+            load,
+            src,
+            dst: self.clut_slot,
+        });
+        self.last_load = Some((load, pg));
+    }
+
+    /// A pre-op that reads `r` and writes `w`.
+    fn pre_op(&mut self, op: Op, r: &Pages, w: &Pages) {
+        if r.hits(&self.bwrites) || w.hits(&self.bwrites) || w.hits(&self.breads) {
+            self.flush_batch();
+        }
+        if let Some((_, lp)) = &self.last_load
+            && w.hits(lp)
+        {
+            self.last_load = None;
+        }
+        self.pre.push(PreOp::Other(op));
+    }
+
+    fn copy(&mut self, b: &Bitbltbuf, p: &Trxpos, r: &Trxreg) {
+        let (w, h) = (r.rrw, r.rrh);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let mut sp = Pages::default();
+        let mut dp = Pages::default();
+        rect_pages(
+            &mut sp,
+            b.sbp,
+            b.sbw,
+            b.spsm,
+            p.ssax,
+            p.ssay,
+            p.ssax + w - 1,
+            p.ssay + h - 1,
+        );
+        rect_pages(
+            &mut dp,
+            b.dbp,
+            b.dbw,
+            b.dpsm,
+            p.dsax,
+            p.dsay,
+            p.dsax + w - 1,
+            p.dsay + h - 1,
+        );
+        let serial = sp.hits(&dp) || w > 2048 || h > 2048;
+        let n = w * h;
+        let op = Op {
+            kernel: Kernel::Copy,
+            p: [
+                b.sbp,
+                b.sbw,
+                b.spsm,
+                b.dbp,
+                b.dbw,
+                b.dpsm,
+                p.ssax,
+                p.ssay,
+                p.dsax,
+                p.dsay,
+                w,
+                h,
+                p.dir,
+                serial as u32,
+                0,
+                0,
+            ],
+            groups: if serial { 1 } else { n.div_ceil(64) },
+        };
+        self.pre_op(op, &sp, &dp);
+    }
+
+    /// Complete pixels of the transfer in progress become an upload op.
+    fn flush_xfer_pixels(&mut self) {
+        let Some(mut x) = self.xfer.take() else {
+            return;
+        };
+        let bits = psm_bits(x.psm) as u64;
+        let avail = (x.bits / bits).min((x.total() - x.done) as u64) as u32;
+        if avail > 0 {
+            let base = self.stream.len() as u32;
+            let used = x.start as u64 + avail as u64 * bits;
+            let nw = used.div_ceil(32) as usize;
+            self.stream.extend_from_slice(&x.words[..nw]);
+            self.stream.push(0);
+            let r0 = x.done / x.w;
+            let r1 = (x.done + avail - 1) / x.w;
+            let mut wp = Pages::default();
+            let (cx0, cx1) = if r0 == r1 {
+                (x.done % x.w, (x.done + avail - 1) % x.w)
+            } else {
+                (0, x.w - 1)
+            };
+            rect_pages(
+                &mut wp,
+                x.bp,
+                x.bw,
+                x.psm,
+                x.sx + cx0,
+                x.sy + r0,
+                x.sx + cx1,
+                x.sy + r1,
+            );
+            let serial = x.w > 2048 || x.h > 2048;
+            let op = Op {
+                kernel: Kernel::Upload,
+                p: [
+                    base,
+                    x.start,
+                    x.done,
+                    avail,
+                    x.bp,
+                    x.bw,
+                    x.psm,
+                    x.w,
+                    x.sx,
+                    x.sy,
+                    serial as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                groups: if serial { 1 } else { avail.div_ceil(64) },
+            };
+            self.pre_op(op, &Pages::default(), &wp);
+            // Drop the consumed words.
+            let drop = (used / 32) as usize;
+            x.words.drain(..drop);
+            x.start = (used % 32) as u32;
+            x.bits -= avail as u64 * bits;
+            x.done += avail;
+        }
+        if x.done < x.total() {
+            self.xfer = Some(x);
+        }
+    }
+
+    /// Emits the batch's pre-ops and its draw.
+    fn flush_batch(&mut self) {
+        let pre = std::mem::take(&mut self.pre);
+        let mut loads: Vec<u32> = Vec::new();
+        let flush_loads = |s: &mut Self, loads: &mut Vec<u32>| {
+            if loads.is_empty() {
+                return;
+            }
+            let base = s.stream.len() as u32;
+            let n = (loads.len() / 8) as u32;
+            s.stream.append(loads);
+            s.ops.push(Op {
+                kernel: Kernel::Clut,
+                p: [base, n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                groups: 1,
+            });
+        };
+        for op in pre {
+            match op {
+                PreOp::Clut { load: l, src, dst } => {
+                    loads.extend_from_slice(&[
+                        src,
+                        dst,
+                        l.psm,
+                        l.cpsm,
+                        l.csm as u32,
+                        l.csa,
+                        l.cbp,
+                        l.cbw | l.cou << 8 | l.cov << 16,
+                    ]);
+                }
+                PreOp::Other(o) => {
+                    flush_loads(self, &mut loads);
+                    self.ops.push(o);
+                }
+            }
+        }
+        flush_loads(self, &mut loads);
+        if !self.batch.is_empty() {
+            self.bin();
+        }
+        if let Some((_, lp)) = &self.last_load
+            && lp.hits(&self.bwrites)
+        {
+            self.last_load = None;
+        }
+        self.batch.clear();
+        self.key = None;
+        self.zkey = None;
+        self.breads = Pages::default();
+        self.bwrites = Pages::default();
+        self.bf = Pages::default();
+        self.bz = Pages::default();
+    }
+
+    /// Bins the batch into 8 x 8 tiles; one draw op per resolution.
+    fn bin(&mut self) {
+        self.stat_batches += 1;
+        let ts = TILES_SIDE;
+        let tile_rect = |b: &[i32; 4]| (b[0] / TILE, b[1] / TILE, b[2] / TILE, b[3] / TILE);
+        for (_, b) in &self.batch {
+            let (tx0, ty0, tx1, ty1) = tile_rect(b);
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let t = ty as usize * ts + tx as usize;
+                    if self.count[t] == 0 {
+                        self.touched.push(t as u32);
+                    }
+                    self.count[t] += 1;
+                }
+            }
+        }
+        let ntiles = self.touched.len() as u32;
+        let tiles_base = self.stream.len() as u32;
+        let mut list = tiles_base + ntiles * 3;
+        for &t in &self.touched {
+            let t = t as usize;
+            let (tx, ty) = (t % ts, t / ts);
+            self.stream
+                .extend_from_slice(&[tx as u32 | (ty as u32) << 16, list, self.count[t]]);
+            self.fill[t] = list;
+            list += self.count[t];
+        }
+        self.stream.resize(list as usize, 0);
+        for (idx, b) in &self.batch {
+            let (tx0, ty0, tx1, ty1) = tile_rect(b);
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let t = ty as usize * ts + tx as usize;
+                    self.stream[self.fill[t] as usize] = *idx;
+                    self.fill[t] += 1;
+                }
+            }
+        }
+        for &t in &self.touched {
+            self.count[t as usize] = 0;
+        }
+        self.touched.clear();
+        let groups = ntiles;
+        self.ops.push(Op {
+            kernel: Kernel::Draw,
+            p: [tiles_base, 1, 0, ntiles, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            groups,
+        });
+        if self.k > 1 {
+            self.ops.push(Op {
+                kernel: Kernel::Draw,
+                p: [
+                    tiles_base, self.k, 1, ntiles, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+                groups,
+            });
+        }
+    }
+}

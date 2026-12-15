@@ -1,0 +1,9 @@
+[package]
+name = "aruanps2-vu"
+version = "0.1.0"
+edition = "2024"
+description = "PlayStation 2 vector units VU0 / VU1 (micro mode and the COP2 macro mode), written from the VU User's Manual"
+license = "MIT"
+
+[dependencies]
+aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }

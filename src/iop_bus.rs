@@ -1,0 +1,1486 @@
+//! The IOP side of the machine: its physical address map, interrupt
+//! controller, DMA (incl. the SIF0 / SIF1 channels), timers, and the
+//! [`IopSide`] hook that lets an RPC-level HLE replace the IOP CPU.
+//!
+//! IOP map (physical):
+//!
+//! | range                     | what                                      |
+//! |---------------------------|-------------------------------------------|
+//! | 0x0000_0000-0x007F_FFFF   | 2 MiB IOP RAM (mirrored, assumption)      |
+//! | 0x1D00_0000-0x1D00_007F   | SIF registers (shared with the EE)        |
+//! | 0x1F40_2000-0x1F40_20FF   | CDVD (stub, open item)                    |
+//! | 0x1F80_0000-0x1F80_03FF   | 1 KiB scratchpad                          |
+//! | 0x1F80_1070 / 74 / 78     | I_STAT / I_MASK / I_CTRL                  |
+//! | 0x1F80_1080-0x1F80_10FF   | DMA ch0-6, DPCR, DICR                     |
+//! | 0x1F80_1100-0x1F80_112F   | timers 0-2 (16-bit)                       |
+//! | 0x1F80_1480-0x1F80_14AF   | timers 3-5 (32-bit)                       |
+//! | 0x1F80_1500-0x1F80_157F   | DMA ch7-12, DPCR2, DICR2                  |
+//! | 0x1F80_1600-0x1F80_16FF   | USB (stub, open item)                     |
+//! | 0x1F80_8200-0x1F80_82FF   | SIO2 (stub, open item)                    |
+//! | 0x1F90_0000-0x1F90_07FF   | SPU2 (stub, open item)                    |
+//! | 0x1FC0_0000-0x1FFF_FFFF   | boot ROM (the EE's image)                 |
+//!
+//! DMA channel numbers: 2 SIF2, 3 CDVD, 4 / 7 SPU2 cores, 9 SIF0, 10
+//! SIF1, 11 / 12 SIO2 in / out. Only SIF0 / SIF1 move data; any other
+//! channel completes at once when started (assumption, open item).
+
+use std::collections::BTreeMap;
+
+use aruan_snap::{Reader, Writer};
+use aruanps2_iop::{Iop, IopBus};
+
+use crate::bios::{Side, Traffic};
+use crate::cdvd::Cdvd;
+use crate::disc::Disc;
+use crate::pad::Pad;
+use crate::sif::{self, Sif};
+use crate::sio2::Sio2;
+use crate::spu2::Spu2;
+
+pub const IOP_RAM_SIZE: usize = 2 << 20;
+/// Assumption: IOP RAM decodes 0x0000_0000-0x007F_FFFF (four mirrors).
+pub const IOP_RAM_WINDOW: u32 = 0x0080_0000;
+pub const IOP_SPAD: u32 = 0x1F80_0000;
+pub const IOP_I_STAT: u32 = 0x1F80_1070;
+pub const IOP_I_MASK: u32 = 0x1F80_1074;
+pub const IOP_I_CTRL: u32 = 0x1F80_1078;
+pub const IOP_DPCR: u32 = 0x1F80_10F0;
+pub const IOP_DICR: u32 = 0x1F80_10F4;
+pub const IOP_DPCR2: u32 = 0x1F80_1570;
+pub const IOP_DICR2: u32 = 0x1F80_1574;
+
+/// IOP INTC lines.
+pub const IOP_INT_VBLANK: u32 = 0;
+pub const IOP_INT_SBUS: u32 = 1;
+pub const IOP_INT_CDVD: u32 = 2;
+pub const IOP_INT_DMA: u32 = 3;
+pub const IOP_INT_RTC0: u32 = 4;
+pub const IOP_INT_RTC1: u32 = 5;
+pub const IOP_INT_RTC2: u32 = 6;
+pub const IOP_INT_SIO0: u32 = 7;
+pub const IOP_INT_SPU2: u32 = 9;
+pub const IOP_INT_EVBLANK: u32 = 11;
+pub const IOP_INT_RTC3: u32 = 14;
+pub const IOP_INT_RTC4: u32 = 15;
+pub const IOP_INT_RTC5: u32 = 16;
+pub const IOP_INT_SIO2: u32 = 17;
+
+/// Words of one SPU2 auto-DMA input block (256 left + 256 right samples).
+pub const ADMA_BLOCK_WORDS: u32 = 256;
+
+pub const IOP_CH_SIF2: usize = 2;
+pub const IOP_CH_CDVD: usize = 3;
+pub const IOP_CH_SPU0: usize = 4;
+pub const IOP_CH_SPU1: usize = 7;
+pub const IOP_CH_SIO2_IN: usize = 11;
+pub const IOP_CH_SIO2_OUT: usize = 12;
+pub const IOP_CH_SIF0: usize = 9;
+pub const IOP_CH_SIF1: usize = 10;
+/// CHCR: transfer start / busy.
+/// Channel registers of DMA channels 0-6 (MADR, BCR, CHCR at +0 / +4 /
+/// +8, 0x10 per channel).
+pub const IOP_DMA_BASE: u32 = 0x1F80_1080;
+pub const IOP_CHCR_START: u32 = 1 << 24;
+/// CHCR bit 8 in chain mode: the words after the tag go out first.
+pub const IOP_CHCR_TAG_FIRST: u32 = 1 << 8;
+
+/// The IOP-side SIF tag: word 0 IOP address (23:0) with IRQ (bit 30)
+/// and END (bit 31), word 1 the data length in words. SIF0: read at
+/// TADR; with CHCR bit 8 ([`IOP_CHCR_TAG_FIRST`]) words 2-3 hold the
+/// EE destination-chain DMAtag that goes to the EE ahead of the data
+/// (TADR advances 4 words, else 2). SIF1: words 0-1 of the quadword
+/// the EE sends ahead of each block (the boot ROM's kernel sends it as
+/// plain data, observed); words 2-3 are padding. Assumption: data is
+/// padded to quadwords.
+pub const SIF_TAG_WORDS: u32 = 4;
+pub const SIF_TAG_END: u32 = 1 << 31;
+pub const SIF_TAG_IRQ: u32 = 1 << 30;
+
+pub const CDVD_BASE: u32 = 0x1F40_2000;
+pub const CDVD_END: u32 = 0x1F40_20FF;
+pub const SPU2_BASE: u32 = 0x1F90_0000;
+pub const SPU2_END: u32 = 0x1F90_07FF;
+pub const SIO2_BASE: u32 = crate::sio2::SIO2_BASE;
+pub const SIO2_END: u32 = 0x1F80_82FF;
+
+/// ROM1 / ROM2 word at `a`, if `a` is inside a present one.
+fn ext_rom(ctx: &IopCtx, a: u32) -> Option<u32> {
+    use crate::bios::{ROM1_BASE, ROM2_BASE};
+    let (rom, base) = if (ROM2_BASE..ROM2_BASE + 0x40_0000).contains(&a) {
+        (ctx.rom2, ROM2_BASE)
+    } else if (ROM1_BASE..ROM2_BASE).contains(&a) {
+        (ctx.rom1, ROM1_BASE)
+    } else {
+        return None;
+    };
+    let o = (a - base) as usize;
+    rom.get(o..o + 4).map(rd32_slice)
+}
+
+/// Assumption: the IOP timers' external pixel clock (timer 0) runs at
+/// 13.5 MHz = 375 / 1024 of the 36.864 MHz IOP clock.
+pub const PIXEL_NUM: u64 = 375;
+pub const PIXEL_DEN: u64 = 1024;
+
+/// What the machine lends the IOP side while it runs.
+pub struct IopCtx<'a> {
+    pub sif: &'a mut Sif,
+    pub rom: &'a [u8],
+    /// ROM1 (with the EROM inside) at 0x1E00_0000 and ROM2 at
+    /// 0x1E40_0000; empty when absent.
+    pub rom1: &'a [u8],
+    pub rom2: &'a [u8],
+    /// The CDVD drive (it lives with the EE side: the EE reads its
+    /// registers too); `None` in tests without one.
+    pub cdvd: Option<&'a mut Cdvd>,
+    pub disc: Option<&'a mut Disc>,
+    pub pads: &'a mut [Pad; 2],
+}
+
+/// The IOP half of the machine. [`RealIop`] runs the R3000A over the
+/// emulated IOP hardware; an HLE implementation can answer the EE's SIF
+/// traffic (RPC) itself instead.
+pub trait IopSide: Send {
+    /// Runs until the IOP clock reaches `until` (IOP cycles, EE / 8).
+    fn run(&mut self, until: u64, ctx: &mut IopCtx);
+    /// The IOP clock.
+    fn cycles(&self) -> u64;
+    /// Vertical blank start (`true`) / end (`false`).
+    fn vblank(&mut self, start: bool);
+    /// One H-BLANK (timers clocked by it).
+    fn hblank(&mut self) {}
+    fn save(&self, w: &mut Writer);
+    fn load(&mut self, r: &mut Reader) -> Result<(), String>;
+    fn clone_box(&self) -> Box<dyn IopSide>;
+    fn report(&self) -> String;
+    /// The real IOP, when this side is one (BIOS mode, tracing).
+    fn as_real(&mut self) -> Option<&mut RealIop> {
+        None
+    }
+}
+
+// ---- interrupt controller -------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IopIntc {
+    pub stat: u32,
+    pub mask: u32,
+    pub ctrl: u32,
+}
+
+impl IopIntc {
+    pub fn raise(&mut self, line: u32) {
+        self.stat |= 1 << line;
+    }
+    pub fn pending(&self) -> bool {
+        self.ctrl & 1 != 0 && self.stat & self.mask != 0
+    }
+}
+
+// ---- timers ------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IopTimer {
+    pub count: u32,
+    pub mode: u32,
+    pub target: u32,
+    frac: u64,
+    fired: bool,
+}
+
+pub const TM_ZRET: u32 = 1 << 3;
+pub const TM_IRQ_TARGET: u32 = 1 << 4;
+pub const TM_IRQ_OVF: u32 = 1 << 5;
+pub const TM_REPEAT: u32 = 1 << 6;
+pub const TM_EXT: u32 = 1 << 8;
+pub const TM_DIV8: u32 = 1 << 9;
+pub const TM_NOREQ: u32 = 1 << 10;
+pub const TM_TARGET: u32 = 1 << 11;
+pub const TM_OVF: u32 = 1 << 12;
+
+const TIMER_LINES: [u32; 6] = [
+    IOP_INT_RTC0,
+    IOP_INT_RTC1,
+    IOP_INT_RTC2,
+    IOP_INT_RTC3,
+    IOP_INT_RTC4,
+    IOP_INT_RTC5,
+];
+
+impl IopTimer {
+    fn width_mask(n: usize) -> u64 {
+        if n < 3 { 0xFFFF } else { 0xFFFF_FFFF }
+    }
+
+    /// IOP cycles per tick, or `None` when clocked by H-BLANK.
+    /// Assumption: timers 4 / 5 take the prescaler in MODE 14:13 (1, 8,
+    /// 16, 256); timer 2 divides by 8 with MODE bit 9.
+    fn source(&self, n: usize) -> Option<(u64, u64)> {
+        let ext = self.mode & TM_EXT != 0;
+        match n {
+            0 if ext => Some((PIXEL_DEN, PIXEL_NUM)),
+            1 | 3 if ext => None,
+            2 if self.mode & TM_DIV8 != 0 => Some((8, 1)),
+            4 | 5 => Some(([1, 8, 16, 256][((self.mode >> 13) & 3) as usize], 1)),
+            _ => Some((1, 1)),
+        }
+    }
+
+    /// `ticks` counts; returns true when an interrupt fires.
+    /// Assumption: IRQ is a pulse (MODE bit 10 drops to 0 and stays until
+    /// MODE is read); without REPEAT only the first event interrupts.
+    fn tick(&mut self, n: usize, mut ticks: u64) -> bool {
+        let wm = Self::width_mask(n);
+        let mut irq = false;
+        while ticks > 0 {
+            let c = self.count as u64 & wm;
+            let t = self.target as u64 & wm;
+            let to_t = if t > c { t - c } else { u64::MAX };
+            let to_o = wm + 1 - c;
+            let s = ticks.min(to_t).min(to_o);
+            ticks -= s;
+            let nc = c + s;
+            if nc > wm {
+                self.count = 0;
+                self.mode |= TM_OVF;
+                if self.mode & TM_IRQ_OVF != 0 {
+                    irq |= self.fire();
+                }
+                continue;
+            }
+            self.count = nc as u32;
+            if s == to_t {
+                self.mode |= TM_TARGET;
+                if self.mode & TM_IRQ_TARGET != 0 {
+                    irq |= self.fire();
+                }
+                if self.mode & TM_ZRET != 0 {
+                    self.count = 0;
+                }
+            }
+        }
+        irq
+    }
+
+    fn fire(&mut self) -> bool {
+        if self.fired && self.mode & TM_REPEAT == 0 {
+            return false;
+        }
+        self.fired = true;
+        self.mode &= !TM_NOREQ;
+        true
+    }
+}
+
+// ---- DMA -----------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IopDmaCh {
+    pub madr: u32,
+    pub bcr: u32,
+    pub chcr: u32,
+    pub tadr: u32,
+    need_tag: bool,
+    words_left: u32,
+    end: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IopDma {
+    pub ch: [IopDmaCh; 13],
+    pub dpcr: u32,
+    pub dicr: u32,
+    pub dpcr2: u32,
+    pub dicr2: u32,
+    /// DMACEN / DMACINTEN and other control words at 0x1F80_1578+.
+    pub extra: [u32; 2],
+}
+
+impl IopDma {
+    fn ch_addr(c: usize) -> u32 {
+        if c < 7 {
+            0x1F80_1080 + c as u32 * 0x10
+        } else {
+            0x1F80_1500 + (c as u32 - 7) * 0x10
+        }
+    }
+
+    fn ch_of(addr: u32) -> Option<(usize, u32)> {
+        let (base, first) = match addr {
+            0x1F80_1080..=0x1F80_10EF => (0x1F80_1080, 0),
+            0x1F80_1500..=0x1F80_155F => (0x1F80_1500, 7),
+            _ => return None,
+        };
+        Some((first + ((addr - base) >> 4) as usize, addr & 0xF))
+    }
+
+    /// DICR bit 31 / DICR2 flags: the master interrupt flag.
+    fn master(&self) -> bool {
+        let force = self.dicr & (1 << 15) != 0;
+        let en = self.dicr & (1 << 23) != 0;
+        let f1 = (self.dicr >> 24) & (self.dicr >> 16) & 0x7F;
+        let f2 = (self.dicr2 >> 24) & (self.dicr2 >> 16) & 0x3F;
+        force || (en && (f1 | f2) != 0)
+    }
+
+    /// Channel `c` finished: flag it (if enabled); true when the master
+    /// interrupt rises.
+    fn complete(&mut self, c: usize) -> bool {
+        let before = self.master();
+        self.ch[c].chcr &= !IOP_CHCR_START;
+        if c < 7 {
+            if self.dicr & (1 << (16 + c)) != 0 {
+                self.dicr |= 1 << (24 + c);
+            }
+        } else if self.dicr2 & (1 << (16 + c - 7)) != 0 {
+            self.dicr2 |= 1 << (24 + c - 7);
+        }
+        !before && self.master()
+    }
+
+    fn dicr_value(&self) -> u32 {
+        (self.dicr & 0x7FFF_FFFF) | (self.master() as u32) << 31
+    }
+}
+
+// ---- the hardware ----------------------------------------------------------
+
+#[derive(Clone)]
+pub struct IopHw {
+    pub ram: Box<[u8]>,
+    pub spad: Box<[u8]>,
+    pub intc: IopIntc,
+    pub dma: IopDma,
+    pub timers: [IopTimer; 6],
+    /// Storage behind unmodelled registers (CDVD, SPU2, SIO2, USB, ...).
+    pub stub: BTreeMap<u32, u32>,
+    /// A DMA channel may have work.
+    dma_busy: bool,
+    /// Register traffic recorder (`ps2bios` example); not machine state.
+    pub trace: Option<Box<Traffic>>,
+    pub sio2: Sio2,
+    pub spu2: SpuSlot,
+    /// The IOP clock as of the instruction being executed.
+    pub now: u64,
+    /// SPU2 interrupt line level last seen (the INTC latches rising
+    /// edges).
+    spu2_line: bool,
+}
+
+/// The SPU2 inside [`IopHw`]: cloned through its savestate (the SPU2
+/// type itself is not `Clone`).
+pub struct SpuSlot(pub Spu2);
+
+impl Clone for SpuSlot {
+    fn clone(&self) -> Self {
+        let mut w = Writer::new();
+        self.0.save(&mut w);
+        let mut s = Spu2::new();
+        s.load(&mut Reader::new(&w.buf)).expect("SPU2 state round trip");
+        SpuSlot(s)
+    }
+}
+
+impl Default for IopHw {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn rd32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+impl IopHw {
+    pub fn new() -> Self {
+        IopHw {
+            ram: vec![0u8; IOP_RAM_SIZE].into_boxed_slice(),
+            spad: vec![0u8; 1024].into_boxed_slice(),
+            intc: IopIntc::default(),
+            dma: IopDma::default(),
+            timers: Default::default(),
+            stub: BTreeMap::new(),
+            dma_busy: false,
+            trace: None,
+            sio2: Sio2::new(),
+            spu2: SpuSlot(Spu2::new()),
+            now: 0,
+            spu2_line: false,
+        }
+    }
+
+    fn read32(&mut self, a: u32, ctx: &mut IopCtx) -> u32 {
+        match a {
+            0..IOP_RAM_WINDOW => rd32(&self.ram, (a as usize) & (IOP_RAM_SIZE - 1)),
+            0x1D00_0000..=0x1D00_007F => ctx.sif.iop_read(a - sif::IOP_SIF_BASE),
+            0x1F80_0000..=0x1F80_03FF => rd32(&self.spad, (a & 0x3FC) as usize),
+            IOP_I_STAT => self.intc.stat,
+            IOP_I_MASK => self.intc.mask,
+            IOP_I_CTRL => std::mem::take(&mut self.intc.ctrl),
+            IOP_DPCR => self.dma.dpcr,
+            IOP_DICR => self.dma.dicr_value(),
+            IOP_DPCR2 => self.dma.dpcr2,
+            IOP_DICR2 => self.dma.dicr2,
+            0x1F80_1578 | 0x1F80_157C => self.dma.extra[((a >> 2) & 1) as usize],
+            0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF => self.timer_read(a),
+            _ => {
+                if let Some((c, r)) = IopDma::ch_of(a) {
+                    let ch = &self.dma.ch[c];
+                    return match r {
+                        0x0 => ch.madr,
+                        0x4 => ch.bcr,
+                        0x8 => ch.chcr,
+                        _ => ch.tadr,
+                    };
+                }
+                if let Some(v) = self.dev_read(a, 4, ctx) {
+                    return v;
+                }
+                if (0x1FC0_0000..0x2000_0000).contains(&a) {
+                    let o = (a - 0x1FC0_0000) as usize;
+                    return ctx.rom.get(o..o + 4).map_or(0, rd32_slice);
+                }
+                if let Some(v) = ext_rom(ctx, a) {
+                    return v;
+                }
+                let v = self.stub.get(&a).copied().unwrap_or(0);
+                if let Some(t) = self.trace.as_mut() {
+                    t.reg(Side::Iop, a, false, v);
+                }
+                v
+            }
+        }
+    }
+
+    fn write32(&mut self, a: u32, v: u32, ctx: &mut IopCtx) {
+        if let Some(t) = self.trace.as_mut() {
+            if matches!(a, 0x1D00_0000..=0x1D00_007F)
+                || IopDma::ch_of(a).is_some_and(|(_, r)| r == 8)
+            {
+                t.line(format!("IOP W {a:08X} {v:08X}"));
+            }
+        }
+        match a {
+            0..IOP_RAM_WINDOW => {
+                let o = (a as usize) & (IOP_RAM_SIZE - 1);
+                self.ram[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            0x1D00_0000..=0x1D00_007F => ctx.sif.iop_write(a - sif::IOP_SIF_BASE, v),
+            0x1F80_0000..=0x1F80_03FF => {
+                let o = (a & 0x3FC) as usize;
+                self.spad[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            // Write 0 to acknowledge (bits written as 1 stay).
+            IOP_I_STAT => self.intc.stat &= v,
+            IOP_I_MASK => self.intc.mask = v,
+            IOP_I_CTRL => self.intc.ctrl = v & 1,
+            IOP_DPCR => self.dma.dpcr = v,
+            IOP_DICR => {
+                let flags = (self.dma.dicr & 0x7F00_0000) & !(v & 0x7F00_0000);
+                self.dma.dicr = (v & 0x00FF_FFFF) | flags;
+            }
+            IOP_DPCR2 => self.dma.dpcr2 = v,
+            IOP_DICR2 => {
+                let flags = (self.dma.dicr2 & 0x3F00_0000) & !(v & 0x3F00_0000);
+                self.dma.dicr2 = (v & 0x00FF_FFFF) | flags;
+            }
+            0x1F80_1578 | 0x1F80_157C => self.dma.extra[((a >> 2) & 1) as usize] = v,
+            0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF => self.timer_write(a, v),
+            0x1FC0_0000..=0x1FFF_FFFF => {}
+            _ => {
+                if self.dev_write(a, v, 4, ctx) {
+                    return;
+                }
+                if let Some((c, r)) = IopDma::ch_of(a) {
+                    let ch = &mut self.dma.ch[c];
+                    match r {
+                        0x0 => ch.madr = v & 0xFF_FFFF,
+                        0x4 => ch.bcr = v,
+                        0x8 => {
+                            let was = ch.chcr & IOP_CHCR_START != 0;
+                            ch.chcr = v;
+                            if !was && v & IOP_CHCR_START != 0 {
+                                ch.need_tag = true;
+                                ch.words_left = 0;
+                                ch.end = false;
+                                self.dma_busy = true;
+                            }
+                        }
+                        _ => ch.tadr = v & 0xFF_FFFF,
+                    }
+                    return;
+                }
+                if let Some(t) = self.trace.as_mut() {
+                    t.reg(Side::Iop, a, true, v);
+                }
+                self.stub.insert(a, v);
+            }
+        }
+    }
+
+    fn timer_index(a: u32) -> usize {
+        if a < 0x1F80_1480 {
+            ((a - 0x1F80_1100) >> 4) as usize
+        } else {
+            3 + ((a - 0x1F80_1480) >> 4) as usize
+        }
+    }
+
+    fn timer_read(&mut self, a: u32) -> u32 {
+        let n = Self::timer_index(a);
+        let t = &mut self.timers[n];
+        match a & 0xF {
+            0x0 => t.count,
+            0x4 => {
+                let m = t.mode;
+                // Reading MODE clears the reached flags and re-arms IRQ.
+                t.mode = (t.mode & !(TM_TARGET | TM_OVF)) | TM_NOREQ;
+                m
+            }
+            0x8 => t.target,
+            _ => 0,
+        }
+    }
+
+    fn timer_write(&mut self, a: u32, v: u32) {
+        let n = Self::timer_index(a);
+        let wm = IopTimer::width_mask(n) as u32;
+        let t = &mut self.timers[n];
+        match a & 0xF {
+            0x0 => t.count = v & wm,
+            0x4 => {
+                t.mode = (v & 0xE3FF) | TM_NOREQ;
+                t.count = 0;
+                t.frac = 0;
+                t.fired = false;
+            }
+            0x8 => t.target = v & wm,
+            _ => {}
+        }
+    }
+
+    /// Advances the cycle-clocked timers by `cycles` IOP cycles.
+    pub fn timers_advance(&mut self, cycles: u64) {
+        for n in 0..6 {
+            let t = &mut self.timers[n];
+            let Some((div, mul)) = t.source(n) else {
+                continue;
+            };
+            let total = t.frac + cycles * mul;
+            t.frac = total % div;
+            if t.tick(n, total / div) {
+                self.intc.raise(TIMER_LINES[n]);
+            }
+        }
+    }
+
+    pub fn timers_hblank(&mut self) {
+        for n in [1usize, 3] {
+            let t = &mut self.timers[n];
+            if t.source(n).is_none() && t.tick(n, 1) {
+                self.intc.raise(TIMER_LINES[n]);
+            }
+        }
+    }
+
+    /// Runs the DMA channels as far as the SIF FIFOs allow.
+    pub fn dma_run(&mut self, ctx: &mut IopCtx) {
+        if !self.dma_busy {
+            return;
+        }
+        let mut busy = false;
+        for c in 0..13 {
+            if self.dma.ch[c].chcr & IOP_CHCR_START == 0 {
+                continue;
+            }
+            let done = match c {
+                IOP_CH_SIF0 => self.sif0_step(ctx.sif),
+                IOP_CH_SIF1 => self.sif1_step(ctx.sif),
+                IOP_CH_CDVD => self.cdvd_step(ctx),
+                IOP_CH_SPU0 | IOP_CH_SPU1 => self.spu2_dma(c),
+                IOP_CH_SIO2_IN => self.sio2_in(),
+                IOP_CH_SIO2_OUT => self.sio2_out(),
+                // Assumption (no device): other channels complete at once.
+                _ => true,
+            };
+            if done {
+                if let Some(t) = self.trace.as_mut() {
+                    let ch = &self.dma.ch[c];
+                    t.line(format!(
+                        "IOP DMA{c} done, MADR {:06X} BCR {:08X} DICR {:08X} DICR2 {:08X}",
+                        ch.madr, ch.bcr, self.dma.dicr, self.dma.dicr2
+                    ));
+                }
+                if self.dma.complete(c) {
+                    self.intc.raise(IOP_INT_DMA);
+                }
+            } else {
+                busy = true;
+            }
+        }
+        self.dma_busy = busy;
+    }
+
+    /// Words a block-mode channel moves: BCR block size (words, low 16
+    /// bits) x block count (high 16 bits); burst mode uses the low half
+    /// only (0 = 0x10000, ps2tek). Assumption: a block count of 0 is 1.
+    fn block_words(&self, c: usize) -> u32 {
+        let ch = &self.dma.ch[c];
+        let bs = ch.bcr & 0xFFFF;
+        let bc = ch.bcr >> 16;
+        if (ch.chcr >> 9) & 3 == 0 {
+            if bs == 0 { 0x1_0000 } else { bs }
+        } else {
+            bs.max(1) * bc.max(1)
+        }
+    }
+
+    /// First call after a start: how many words the transfer moves.
+    fn dma_begin(&mut self, c: usize) {
+        if self.dma.ch[c].need_tag {
+            let n = self.block_words(c);
+            let ch = &mut self.dma.ch[c];
+            ch.need_tag = false;
+            ch.words_left = n;
+        }
+    }
+
+    fn ram_put(&mut self, a: u32, w: u32) {
+        let o = (a as usize) & (IOP_RAM_SIZE - 1) & !3;
+        self.ram[o..o + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    /// CDVD -> RAM (channel 3), block by block as the drive delivers.
+    fn cdvd_step(&mut self, ctx: &mut IopCtx) -> bool {
+        let Some(cd) = ctx.cdvd.as_deref_mut() else {
+            return true;
+        };
+        self.dma_begin(IOP_CH_CDVD);
+        let bs = (self.dma.ch[IOP_CH_CDVD].bcr & 0xFFFF).max(1);
+        while self.dma.ch[IOP_CH_CDVD].words_left > 0 {
+            let n = bs.min(self.dma.ch[IOP_CH_CDVD].words_left) as usize;
+            let Some(words) = cd.dma_take(n) else {
+                return false;
+            };
+            for w in words {
+                let a = self.dma.ch[IOP_CH_CDVD].madr;
+                self.ram_put(a, w);
+                self.dma.ch[IOP_CH_CDVD].madr = (a + 4) & 0xFF_FFFF;
+            }
+            self.dma.ch[IOP_CH_CDVD].words_left -= n as u32;
+        }
+        true
+    }
+
+    /// RAM <-> SPU2 (channels 4 / 7). Assumption: the whole transfer
+    /// happens at the start (no pacing by the SPU2's FIFO), except writes
+    /// while the core's auto-DMA is on: the SPU2 takes those one input
+    /// block (512 halfwords) at a time, when its input buffer has room
+    /// ([`Spu2::adma_wants_data`]); the channel completes with the last.
+    fn spu2_dma(&mut self, c: usize) -> bool {
+        self.dma_begin(c);
+        let core = if c == IOP_CH_SPU0 { 0 } else { 1 };
+        if self.dma.ch[c].chcr & 1 != 0 && self.spu2.0.adma_on(core) {
+            while self.dma.ch[c].words_left > 0 && self.spu2.0.adma_wants_data(core) {
+                let n = self.dma.ch[c].words_left.min(ADMA_BLOCK_WORDS);
+                let madr = self.dma.ch[c].madr;
+                let mut half = Vec::with_capacity(2 * n as usize);
+                for i in 0..n {
+                    let w = self.ram_word(madr + 4 * i);
+                    half.push(w as u16);
+                    half.push((w >> 16) as u16);
+                }
+                self.spu2.0.dma_write(core, &half);
+                let ch = &mut self.dma.ch[c];
+                ch.madr = (madr + 4 * n) & 0xFF_FFFF;
+                ch.words_left -= n;
+            }
+            return self.dma.ch[c].words_left == 0;
+        }
+        let n = self.dma.ch[c].words_left as usize;
+        let madr = self.dma.ch[c].madr;
+        if self.dma.ch[c].chcr & 1 != 0 {
+            let mut half = Vec::with_capacity(n * 2);
+            for i in 0..n as u32 {
+                let w = self.ram_word(madr + 4 * i);
+                half.push(w as u16);
+                half.push((w >> 16) as u16);
+            }
+            self.spu2.0.dma_write(core, &half);
+        } else {
+            let mut half = vec![0u16; n * 2];
+            self.spu2.0.dma_read(core, &mut half);
+            for i in 0..n {
+                let w = half[2 * i] as u32 | (half[2 * i + 1] as u32) << 16;
+                self.ram_put(madr + 4 * i as u32, w);
+            }
+        }
+        let ch = &mut self.dma.ch[c];
+        ch.madr = (madr + 4 * n as u32) & 0xFF_FFFF;
+        ch.words_left = 0;
+        true
+    }
+
+    /// RAM -> SIO2 (channel 11): the bytes to send, all at once.
+    fn sio2_in(&mut self) -> bool {
+        self.dma_begin(IOP_CH_SIO2_IN);
+        let ch = &self.dma.ch[IOP_CH_SIO2_IN];
+        let (madr, n) = (ch.madr, ch.words_left);
+        let bytes: Vec<u8> = (0..n).flat_map(|i| self.ram_word(madr + 4 * i).to_le_bytes()).collect();
+        self.sio2.dma_in(&bytes);
+        let ch = &mut self.dma.ch[IOP_CH_SIO2_IN];
+        ch.madr = (madr + 4 * n) & 0xFF_FFFF;
+        ch.words_left = 0;
+        true
+    }
+
+    /// SIO2 -> RAM (channel 12), block by block as replies arrive.
+    fn sio2_out(&mut self) -> bool {
+        self.dma_begin(IOP_CH_SIO2_OUT);
+        let bs = (self.dma.ch[IOP_CH_SIO2_OUT].bcr & 0xFFFF).max(1);
+        while self.dma.ch[IOP_CH_SIO2_OUT].words_left > 0 {
+            let n = bs.min(self.dma.ch[IOP_CH_SIO2_OUT].words_left);
+            let Some(bytes) = self.sio2.dma_out(4 * n as usize) else {
+                return false;
+            };
+            for c in bytes.chunks_exact(4) {
+                let a = self.dma.ch[IOP_CH_SIO2_OUT].madr;
+                self.ram_put(a, u32::from_le_bytes(c.try_into().unwrap()));
+                self.dma.ch[IOP_CH_SIO2_OUT].madr = (a + 4) & 0xFF_FFFF;
+            }
+            self.dma.ch[IOP_CH_SIO2_OUT].words_left -= n;
+        }
+        true
+    }
+
+    /// Device registers (CDVD bytes, SPU2 halfwords, SIO2 words) for an
+    /// access of `size` bytes; `None` outside the devices.
+    fn dev_read(&mut self, a: u32, size: u32, ctx: &mut IopCtx) -> Option<u32> {
+        match a {
+            CDVD_BASE..=CDVD_END => {
+                let v = match ctx.cdvd.as_deref_mut() {
+                    Some(cd) => cd.read8(a - CDVD_BASE, self.now) as u32,
+                    None => 0,
+                };
+                if let Some(t) = self.trace.as_mut() {
+                    t.reg(Side::Iop, a, false, v);
+                }
+                Some(v)
+            }
+            SPU2_BASE..=SPU2_END => {
+                let lo = self.spu2.0.read16((a - SPU2_BASE) & !1) as u32;
+                Some(if size == 4 {
+                    lo | (self.spu2.0.read16((a - SPU2_BASE + 2) & !1) as u32) << 16
+                } else if a & 1 != 0 {
+                    lo >> 8
+                } else {
+                    lo
+                })
+            }
+            SIO2_BASE..=SIO2_END => {
+                let v = self.sio2.read32((a - SIO2_BASE) & !3);
+                Some(v >> (8 * (a & 3)))
+            }
+            _ => None,
+        }
+    }
+
+    fn dev_write(&mut self, a: u32, v: u32, size: u32, ctx: &mut IopCtx) -> bool {
+        match a {
+            CDVD_BASE..=CDVD_END => {
+                let off = a - CDVD_BASE;
+                let Some(cd) = ctx.cdvd.as_deref_mut() else {
+                    return true;
+                };
+                let before = cd.log.len();
+                if let Some(t) = self.trace.as_mut() {
+                    if off != crate::cdvd::R_NSTAT && off != crate::cdvd::R_SSTAT {
+                        t.line(format!("CDVD W {off:02X} {:02X} @{}", v as u8, self.now));
+                    }
+                }
+                cd.write8(off, v as u8, self.now, ctx.disc.as_deref_mut());
+                if let Some(t) = self.trace.as_mut() {
+                    for l in cd.log.drain(before..) {
+                        t.line(l);
+                    }
+                } else {
+                    cd.log.clear();
+                }
+                // A read's first sector may be due at once.
+                cd.advance(self.now, ctx.disc.as_deref_mut());
+                self.dma_busy = true;
+                true
+            }
+            SPU2_BASE..=SPU2_END => {
+                let off = a - SPU2_BASE;
+                if size == 4 {
+                    self.spu2.0.write16(off & !1, v as u16);
+                    self.spu2.0.write16((off + 2) & !1, (v >> 16) as u16);
+                } else if size == 1 {
+                    // Assumption: a byte store to the SPU2 writes its
+                    // halfword with the byte in its lane.
+                    let sh = 8 * (off & 1);
+                    self.spu2.0.write16(off & !1, ((v & 0xFF) << sh) as u16);
+                } else {
+                    self.spu2.0.write16(off & !1, v as u16);
+                }
+                true
+            }
+            SIO2_BASE..=SIO2_END => {
+                let off = (a - SIO2_BASE) & !3;
+                if let Some(t) = self.trace.as_mut() {
+                    t.reg(Side::Iop, a, true, v);
+                    if off >= 0x60 {
+                        t.line(format!("SIO2 W {a:08X} {v:08X} ({size})"));
+                    }
+                }
+                let before = self.sio2.log.len();
+                self.sio2.write32(off, v << (8 * (a & 3)) >> (8 * (a & 3)), ctx.pads);
+                if let Some(t) = self.trace.as_mut() {
+                    for l in self.sio2.log.drain(before..) {
+                        t.line(l);
+                    }
+                } else {
+                    self.sio2.log.clear();
+                }
+                self.dma_busy = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Device time and interrupt lines, once per IOP run.
+    pub fn devices_advance(&mut self, now: u64, cycles: u64, ctx: &mut IopCtx) {
+        self.now = now;
+        if let Some(cd) = ctx.cdvd.as_deref_mut() {
+            cd.advance(now, ctx.disc.as_deref_mut());
+            if cd.reading() || self.dma.ch[IOP_CH_CDVD].chcr & IOP_CHCR_START != 0 {
+                self.dma_busy = true;
+            }
+            if cd.take_irq() {
+                self.intc.raise(IOP_INT_CDVD);
+                if let Some(t) = self.trace.as_mut() {
+                    t.line(format!("CDVD IRQ (I_STAT {:02X}) @{now}", cd.istat));
+                }
+            }
+        }
+        self.spu2.0.advance(cycles);
+        let l = self.spu2.0.irq();
+        if l && !self.spu2_line {
+            self.intc.raise(IOP_INT_SPU2);
+        }
+        self.spu2_line = l;
+        if std::mem::take(&mut self.sio2.irq) {
+            self.intc.raise(IOP_INT_SIO2);
+        }
+    }
+
+    fn ram_word(&self, a: u32) -> u32 {
+        rd32(&self.ram, (a as usize) & (IOP_RAM_SIZE - 1) & !3)
+    }
+
+    /// SIF0 (IOP -> EE); true when the chain has ended.
+    fn sif0_step(&mut self, sif: &mut Sif) -> bool {
+        loop {
+            let ch = &self.dma.ch[IOP_CH_SIF0];
+            if ch.need_tag {
+                if !sif.fifo0_room(4) {
+                    return false;
+                }
+                let t = ch.tadr;
+                let w: [u32; 4] = std::array::from_fn(|i| self.ram_word(t + 4 * i as u32));
+                if let Some(t) = self.trace.as_mut() {
+                    t.block = (w[0] & 0xFF_FFFF, w[1]);
+                    self.trace_block("IOP->EE");
+                }
+                let ch = &mut self.dma.ch[IOP_CH_SIF0];
+                ch.madr = w[0] & 0xFF_FFFF;
+                ch.words_left = (w[1] + 3) & !3;
+                ch.end = w[0] & (SIF_TAG_END | SIF_TAG_IRQ) != 0;
+                ch.need_tag = false;
+                if ch.chcr & IOP_CHCR_TAG_FIRST != 0 {
+                    ch.tadr = (t + SIF_TAG_WORDS * 4) & 0xFF_FFFF;
+                    sif.fifo0.extend([w[2], w[3], 0, 0]);
+                } else {
+                    ch.tadr = (t + 8) & 0xFF_FFFF;
+                }
+                continue;
+            }
+            while self.dma.ch[IOP_CH_SIF0].words_left > 0 {
+                if !sif.fifo0_room(1) {
+                    return false;
+                }
+                let a = self.dma.ch[IOP_CH_SIF0].madr;
+                sif.fifo0.push_back(self.ram_word(a));
+                let ch = &mut self.dma.ch[IOP_CH_SIF0];
+                ch.madr = (a + 4) & 0xFF_FFFF;
+                ch.words_left -= 1;
+            }
+            let ch = &mut self.dma.ch[IOP_CH_SIF0];
+            if ch.end {
+                return true;
+            }
+            ch.need_tag = true;
+        }
+    }
+
+    /// SIF1 (EE -> IOP); true when the chain has ended.
+    fn sif1_step(&mut self, sif: &mut Sif) -> bool {
+        loop {
+            let ch = &mut self.dma.ch[IOP_CH_SIF1];
+            if ch.need_tag {
+                let Some(q) = sif.pop1_qword() else {
+                    return false;
+                };
+                if let Some(t) = self.trace.as_mut() {
+                    t.block = (q[0] & 0xFF_FFFF, q[1]);
+                }
+                let ch = &mut self.dma.ch[IOP_CH_SIF1];
+                ch.madr = q[0] & 0xFF_FFFF;
+                ch.words_left = (q[1] + 3) & !3;
+                ch.end = q[0] & (SIF_TAG_END | SIF_TAG_IRQ) != 0;
+                ch.need_tag = false;
+                continue;
+            }
+            while self.dma.ch[IOP_CH_SIF1].words_left > 0 {
+                let Some(w) = sif.fifo1.pop_front() else {
+                    return false;
+                };
+                let ch = &mut self.dma.ch[IOP_CH_SIF1];
+                let o = (ch.madr as usize) & (IOP_RAM_SIZE - 1) & !3;
+                self.ram[o..o + 4].copy_from_slice(&w.to_le_bytes());
+                let ch = &mut self.dma.ch[IOP_CH_SIF1];
+                ch.madr = (ch.madr + 4) & 0xFF_FFFF;
+                ch.words_left -= 1;
+            }
+            if self.trace.is_some() {
+                self.trace_block("EE->IOP");
+            }
+            let ch = &mut self.dma.ch[IOP_CH_SIF1];
+            if ch.end {
+                return true;
+            }
+            ch.need_tag = true;
+        }
+    }
+
+    /// Trace line with the first words of a SIF block in IOP RAM.
+    fn trace_block(&mut self, dir: &str) {
+        let Some(t) = self.trace.as_ref() else {
+            return;
+        };
+        let (a, n) = t.block;
+        let words: Vec<String> = (0..n.min(if n <= 128 { 72 } else { 12 }))
+            .map(|i| format!("{:08X}", self.ram_word(a + 4 * i)))
+            .collect();
+        let line = format!("SIF {dir} {a:06X} {n} words: {}", words.join(" "));
+        if let Some(t) = self.trace.as_mut() {
+            t.line(line);
+        }
+    }
+
+    pub fn save(&self, w: &mut Writer) {
+        w.bytes(&self.ram);
+        w.bytes(&self.spad);
+        w.u32(self.intc.stat);
+        w.u32(self.intc.mask);
+        w.u32(self.intc.ctrl);
+        for ch in &self.dma.ch {
+            for v in [ch.madr, ch.bcr, ch.chcr, ch.tadr, ch.words_left] {
+                w.u32(v);
+            }
+            w.bool(ch.need_tag);
+            w.bool(ch.end);
+        }
+        for v in [
+            self.dma.dpcr,
+            self.dma.dicr,
+            self.dma.dpcr2,
+            self.dma.dicr2,
+            self.dma.extra[0],
+            self.dma.extra[1],
+        ] {
+            w.u32(v);
+        }
+        for t in &self.timers {
+            w.u32(t.count);
+            w.u32(t.mode);
+            w.u32(t.target);
+            w.u64(t.frac);
+            w.bool(t.fired);
+        }
+        w.u32(self.stub.len() as u32);
+        for (&k, &v) in &self.stub {
+            w.u32(k);
+            w.u32(v);
+        }
+        w.bool(self.dma_busy);
+        self.sio2.save(w);
+        self.spu2.0.save(w);
+        w.u64(self.now);
+        w.bool(self.spu2_line);
+    }
+
+    pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
+        r.bytes_into(&mut self.ram)?;
+        r.bytes_into(&mut self.spad)?;
+        self.intc.stat = r.u32()?;
+        self.intc.mask = r.u32()?;
+        self.intc.ctrl = r.u32()?;
+        for ch in self.dma.ch.iter_mut() {
+            ch.madr = r.u32()?;
+            ch.bcr = r.u32()?;
+            ch.chcr = r.u32()?;
+            ch.tadr = r.u32()?;
+            ch.words_left = r.u32()?;
+            ch.need_tag = r.bool()?;
+            ch.end = r.bool()?;
+        }
+        self.dma.dpcr = r.u32()?;
+        self.dma.dicr = r.u32()?;
+        self.dma.dpcr2 = r.u32()?;
+        self.dma.dicr2 = r.u32()?;
+        self.dma.extra = [r.u32()?, r.u32()?];
+        for t in self.timers.iter_mut() {
+            t.count = r.u32()?;
+            t.mode = r.u32()?;
+            t.target = r.u32()?;
+            t.frac = r.u64()?;
+            t.fired = r.bool()?;
+        }
+        let n = r.u32()? as usize;
+        if n > 1 << 20 {
+            return Err("iop: bad register table".into());
+        }
+        self.stub.clear();
+        for _ in 0..n {
+            let k = r.u32()?;
+            let v = r.u32()?;
+            self.stub.insert(k, v);
+        }
+        self.dma_busy = r.bool()?;
+        self.sio2.load(r)?;
+        self.spu2.0.load(r)?;
+        self.now = r.u64()?;
+        self.spu2_line = r.bool()?;
+        Ok(())
+    }
+}
+
+fn rd32_slice(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b.try_into().unwrap())
+}
+
+/// The bus the IOP CPU runs against for one step.
+pub struct IopView<'a, 'b> {
+    pub hw: &'a mut IopHw,
+    pub ctx: &'a mut IopCtx<'b>,
+}
+
+impl IopBus for IopView<'_, '_> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        if addr < IOP_RAM_WINDOW {
+            return self.hw.ram[(addr as usize) & (IOP_RAM_SIZE - 1)];
+        }
+        if let Some(v) = self.hw.dev_read(addr, 1, self.ctx) {
+            return v as u8;
+        }
+        let w = self.hw.read32(addr & !3, self.ctx);
+        (w >> (8 * (addr & 3))) as u8
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        if addr >= IOP_RAM_WINDOW {
+            if let Some(v) = self.hw.dev_read(addr, 2, self.ctx) {
+                return v as u16;
+            }
+        }
+        let w = self.read32(addr & !3);
+        (w >> (8 * (addr & 2))) as u16
+    }
+    fn read32(&mut self, addr: u32) -> u32 {
+        if addr < IOP_RAM_WINDOW {
+            return rd32(&self.hw.ram, (addr as usize) & (IOP_RAM_SIZE - 1));
+        }
+        self.hw.read32(addr, self.ctx)
+    }
+    fn write8(&mut self, addr: u32, v: u8) {
+        if addr < IOP_RAM_WINDOW {
+            self.hw.ram[(addr as usize) & (IOP_RAM_SIZE - 1)] = v;
+            return;
+        }
+        if self.hw.dev_write(addr, v as u32, 1, self.ctx) {
+            return;
+        }
+        self.narrow_write(addr, v as u32, 1);
+    }
+    fn write16(&mut self, addr: u32, v: u16) {
+        if addr < IOP_RAM_WINDOW {
+            let o = (addr as usize) & (IOP_RAM_SIZE - 1);
+            self.hw.ram[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            return;
+        }
+        if self.hw.dev_write(addr, v as u32, 2, self.ctx) {
+            return;
+        }
+        self.narrow_write(addr, v as u32, 2);
+    }
+    fn write32(&mut self, addr: u32, v: u32) {
+        self.hw.write32(addr, v, self.ctx);
+    }
+    fn irq_pending(&mut self) -> bool {
+        self.hw.intc.pending()
+    }
+}
+
+impl IopView<'_, '_> {
+    /// Assumption: byte / halfword stores outside RAM merge into the
+    /// containing word for the scratchpad and the stub registers, and are
+    /// zero-extended register writes elsewhere.
+    fn narrow_write(&mut self, addr: u32, v: u32, n: u32) {
+        let a = addr & !3;
+        let sh = 8 * (addr & 3);
+        let m = if n == 1 { 0xFF } else { 0xFFFF } << sh;
+        let merge = (0x1F80_0000..=0x1F80_03FF).contains(&a)
+            || (IopDma::ch_of(a).is_none()
+                && !matches!(a, 0x1D00_0000..=0x1D00_007F | 0x1F80_1070..=0x1F80_1078 | 0x1F80_10F0..=0x1F80_10F4 | 0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF | 0x1F80_1570..=0x1F80_157C));
+        let old = if merge {
+            self.hw.read32(a, self.ctx)
+        } else {
+            0
+        };
+        self.hw.write32(a, (old & !m) | ((v << sh) & m), self.ctx);
+    }
+}
+
+/// The real IOP: the R3000A interpreter over [`IopHw`].
+#[derive(Clone, Default)]
+pub struct RealIop {
+    pub cpu: Iop,
+    pub hw: IopHw,
+}
+
+impl RealIop {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl IopSide for RealIop {
+    fn run(&mut self, until: u64, ctx: &mut IopCtx) {
+        if std::mem::take(&mut ctx.sif.sbus_to_iop) {
+            self.hw.intc.raise(IOP_INT_SBUS);
+        }
+        self.hw.dma_run(ctx);
+        let start = self.cpu.cycles;
+        while self.cpu.cycles < until {
+            self.hw.now = self.cpu.cycles;
+            self.cpu.step(&mut IopView {
+                hw: &mut self.hw,
+                ctx,
+            });
+            self.hw.dma_run(ctx);
+        }
+        // Assumption: IOP timers and devices advance once per run (one EE
+        // slice, at most QUANTUM / 8 IOP cycles), so their interrupts
+        // reach the CPU up to one slice late.
+        let ran = self.cpu.cycles - start;
+        self.hw.timers_advance(ran);
+        self.hw.devices_advance(self.cpu.cycles, ran, ctx);
+        self.hw.dma_run(ctx);
+    }
+
+    fn cycles(&self) -> u64 {
+        self.cpu.cycles
+    }
+
+    fn vblank(&mut self, start: bool) {
+        self.hw.intc.raise(if start {
+            IOP_INT_VBLANK
+        } else {
+            IOP_INT_EVBLANK
+        });
+    }
+
+    fn hblank(&mut self) {
+        self.hw.timers_hblank();
+    }
+
+    fn save(&self, w: &mut Writer) {
+        self.cpu.save(w);
+        self.hw.save(w);
+    }
+
+    fn load(&mut self, r: &mut Reader) -> Result<(), String> {
+        self.cpu.load(r)?;
+        self.hw.load(r)
+    }
+
+    fn clone_box(&self) -> Box<dyn IopSide> {
+        Box::new(self.clone())
+    }
+
+    fn as_real(&mut self) -> Option<&mut RealIop> {
+        Some(self)
+    }
+
+    fn report(&self) -> String {
+        let c = &self.cpu;
+        let mut s = format!(
+            "IOP pc {:08X} next {:08X} cycles {} SR {:08X} Cause {:08X} EPC {:08X}\n",
+            c.pc,
+            c.next_pc,
+            c.cycles,
+            c.cop0[aruanps2_iop::COP0_SR],
+            c.cop0[aruanps2_iop::COP0_CAUSE],
+            c.cop0[aruanps2_iop::COP0_EPC]
+        );
+        for row in 0..8 {
+            for k in 0..4 {
+                let r = row * 4 + k;
+                s += &format!("r{r:<2} {:08X}  ", c.gpr[r]);
+            }
+            s += "\n";
+        }
+        let h = &self.hw;
+        s += &format!(
+            "IOP INTC stat {:08X} mask {:08X} ctrl {:X}; DICR {:08X} DICR2 {:08X}\n",
+            h.intc.stat,
+            h.intc.mask,
+            h.intc.ctrl,
+            h.dma.dicr_value(),
+            h.dma.dicr2
+        );
+        for (i, ch) in h.dma.ch.iter().enumerate() {
+            if ch.chcr != 0 {
+                s += &format!(
+                    "IOP DMA{i} {:08X} MADR {:06X} BCR {:08X} CHCR {:08X} TADR {:06X}\n",
+                    IopDma::ch_addr(i),
+                    ch.madr,
+                    ch.bcr,
+                    ch.chcr,
+                    ch.tadr
+                );
+            }
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    use crate::cdvd::{self, Cdvd};
+    use crate::sio2;
+
+    fn put(ram: &mut [u8], a: u32, w: u32) {
+        ram[a as usize..a as usize + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    fn get(ram: &[u8], a: u32) -> u32 {
+        u32::from_le_bytes(ram[a as usize..a as usize + 4].try_into().unwrap())
+    }
+
+    struct Rig {
+        hw: IopHw,
+        sif: Sif,
+        pads: [Pad; 2],
+        cd: Cdvd,
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            Rig {
+                hw: IopHw::new(),
+                sif: Sif::new(),
+                pads: [Pad::new(), Pad::new()],
+                cd: Cdvd::default(),
+            }
+        }
+        fn with<R>(&mut self, f: impl FnOnce(&mut IopView) -> R) -> R {
+            let mut ctx = IopCtx {
+                sif: &mut self.sif,
+                rom: &[],
+                rom1: &[],
+                rom2: &[],
+                cdvd: Some(&mut self.cd),
+                disc: None,
+                pads: &mut self.pads,
+            };
+            let mut v = IopView {
+                hw: &mut self.hw,
+                ctx: &mut ctx,
+            };
+            f(&mut v)
+        }
+        fn run_dma(&mut self) {
+            self.with(|v| v.hw.dma_run(v.ctx));
+        }
+        fn advance(&mut self, now: u64, cycles: u64) {
+            self.with(|v| v.hw.devices_advance(now, cycles, v.ctx));
+        }
+    }
+
+    #[test]
+    fn sif0_without_bit8_sends_a_two_word_tag_and_no_ee_tag() {
+        let mut r = Rig::new();
+        put(&mut r.hw.ram, 0x100, 0x9000 | SIF_TAG_END);
+        put(&mut r.hw.ram, 0x104, 4);
+        for i in 0..4 {
+            put(&mut r.hw.ram, 0x9000 + 4 * i, 0x40 + i);
+        }
+        r.with(|v| {
+            v.write32(0x1F80_1520 + 0xC, 0x100);
+            v.write32(0x1F80_1520 + 8, IOP_CHCR_START | 1);
+        });
+        r.run_dma();
+        assert_eq!(r.sif.fifo0.iter().copied().collect::<Vec<_>>(), vec![0x40, 0x41, 0x42, 0x43]);
+        assert_eq!(r.hw.dma.ch[IOP_CH_SIF0].tadr, 0x108);
+    }
+
+    #[test]
+    fn cdvd_sectors_reach_iop_memory_through_channel_3() {
+        let mut r = Rig::new();
+        r.cd.fifo.extend(0..512u32);
+        r.with(|v| {
+            v.write32(IOP_DICR, 1 << 23 | 1 << (16 + IOP_CH_CDVD));
+            v.write32(0x1F80_10B0, 0x2000);
+            v.write32(0x1F80_10B4, 0x0010_0020);
+            v.write32(0x1F80_10B8, IOP_CHCR_START | 0x200);
+        });
+        r.run_dma();
+        assert_eq!(get(&r.hw.ram, 0x2000), 0);
+        assert_eq!(get(&r.hw.ram, 0x2000 + 4 * 511), 511);
+        assert_eq!(r.hw.dma.ch[IOP_CH_CDVD].chcr & IOP_CHCR_START, 0);
+        assert_ne!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+    }
+
+    #[test]
+    fn channel_3_waits_for_the_drive() {
+        let mut r = Rig::new();
+        r.with(|v| {
+            v.write32(0x1F80_10B0, 0x2000);
+            v.write32(0x1F80_10B4, 0x0002_0020);
+            v.write32(0x1F80_10B8, IOP_CHCR_START | 0x200);
+        });
+        r.run_dma();
+        assert_ne!(r.hw.dma.ch[IOP_CH_CDVD].chcr & IOP_CHCR_START, 0, "no data yet");
+        r.cd.fifo.extend(1..=64u32);
+        r.run_dma();
+        assert_eq!(r.hw.dma.ch[IOP_CH_CDVD].chcr & IOP_CHCR_START, 0);
+        assert_eq!(get(&r.hw.ram, 0x2000 + 4 * 63), 64);
+    }
+
+    #[test]
+    fn cdvd_registers_and_interrupt_from_the_iop_side() {
+        let mut r = Rig::new();
+        let st = r.with(|v| v.read8(CDVD_BASE + cdvd::R_NSTAT));
+        assert_eq!(st, cdvd::NSTAT_INIT | cdvd::NSTAT_READY);
+        r.with(|v| v.write8(CDVD_BASE + cdvd::R_NCMD, cdvd::N_NOP));
+        r.advance(cdvd::QUICK_CYCLES, 0);
+        assert_ne!(r.hw.intc.stat & 1 << IOP_INT_CDVD, 0);
+        // A second command interrupts again although the first reason is
+        // still set (only acknowledged in the INTC).
+        r.hw.intc.stat = 0;
+        r.with(|v| v.write8(CDVD_BASE + cdvd::R_NCMD, cdvd::N_NOP));
+        r.advance(2 * cdvd::QUICK_CYCLES, 0);
+        assert_ne!(r.hw.intc.stat & 1 << IOP_INT_CDVD, 0);
+    }
+
+    #[test]
+    fn sio2_through_registers_and_dma_11_12() {
+        let mut r = Rig::new();
+        put(&mut r.hw.ram, 0x3000, u32::from_le_bytes([0x01, 0x42, 0, 0]));
+        put(&mut r.hw.ram, 0x3004, 0);
+        r.with(|v| {
+            v.write32(SIO2_BASE + sio2::R_CTRL, 0x3BC);
+            v.write32(SIO2_BASE + sio2::R_SEND3, 5 << 8 | 5 << 18);
+            v.write32(SIO2_BASE + sio2::R_SEND3 + 4, 0);
+            // DMA 11: 5 bytes = 2 words (the extra bytes stay queued and
+            // are cleared by the next idle CTRL write).
+            v.write32(0x1F80_1540, 0x3000);
+            v.write32(0x1F80_1544, 0x0001_0002);
+            v.write32(0x1F80_1548, IOP_CHCR_START | 0x201);
+            v.write32(0x1F80_1550, 0x4000);
+            v.write32(0x1F80_1554, 0x0001_0001);
+            v.write32(0x1F80_1558, IOP_CHCR_START | 0x200);
+        });
+        r.run_dma();
+        r.with(|v| v.write32(SIO2_BASE + sio2::R_CTRL, 0x3BD));
+        r.run_dma();
+        assert_eq!(get(&r.hw.ram, 0x4000).to_le_bytes(), [0xFF, 0x41, 0x5A, 0xFF]);
+        assert_eq!(r.with(|v| v.read32(SIO2_BASE + sio2::R_RECV1)), sio2::RECV1_CONNECTED);
+        r.advance(0, 0);
+        assert_ne!(r.hw.intc.stat & 1 << IOP_INT_SIO2, 0);
+    }
+
+    #[test]
+    fn spu2_dma_completes_and_flags_its_channel() {
+        let mut r = Rig::new();
+        r.with(|v| {
+            v.write32(IOP_DICR, 1 << 23 | 1 << (16 + IOP_CH_SPU0));
+            v.write32(0x1F80_10C0, 0x5000);
+            v.write32(0x1F80_10C4, 0x0004_0010);
+            v.write32(0x1F80_10C8, IOP_CHCR_START | 0x201);
+        });
+        r.run_dma();
+        assert_eq!(r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0);
+        assert_eq!(r.hw.dma.ch[IOP_CH_SPU0].madr, 0x5000 + 4 * 64);
+        assert_ne!(r.hw.dma.dicr & 1 << (24 + IOP_CH_SPU0), 0);
+    }
+
+    /// Regression: with the core's auto-DMA on, channel 4 moved a whole
+    /// streaming buffer at once and completed in the same slice; a disc
+    /// LIBSD restarting the transfer from its completion interrupt (Dororo)
+    /// then took the DMA interrupt every slice. The SPU2 takes one block
+    /// per free input half.
+    #[test]
+    fn auto_dma_writes_are_paced_by_the_spu2() {
+        let mut r = Rig::new();
+        r.with(|v| {
+            v.write16(SPU2_BASE + 0x1B0, 1);
+            v.write32(IOP_DICR, 1 << 23 | 1 << (16 + IOP_CH_SPU0));
+            v.write32(0x1F80_10C0, 0x5000);
+            // 4 blocks of 256 words.
+            v.write32(0x1F80_10C4, 0x0010_0040);
+            v.write32(0x1F80_10C8, IOP_CHCR_START | 0x201);
+        });
+        r.run_dma();
+        assert_ne!(r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0, "not all taken at once");
+        assert!(r.hw.dma.ch[IOP_CH_SPU0].madr < 0x5000 + 4 * 1024);
+        assert_eq!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+        // 256 samples per input half: four blocks after ~4 x 256 samples.
+        for _ in 0..8 {
+            r.hw.spu2.0.advance(256 * 768);
+            r.run_dma();
+        }
+        assert_eq!(r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0);
+        assert_eq!(r.hw.dma.ch[IOP_CH_SPU0].madr, 0x5000 + 4 * 1024);
+        assert_ne!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+    }
+
+    #[test]
+    fn extra_roms_are_mapped_for_the_iop() {
+        let rom1 = vec![0x11u8; 16];
+        let rom2 = vec![0x22u8; 16];
+        let mut hw = IopHw::new();
+        let mut sif = Sif::new();
+        let mut pads = [Pad::new(), Pad::new()];
+        let mut ctx = IopCtx {
+            sif: &mut sif,
+            rom: &[],
+            rom1: &rom1,
+            rom2: &rom2,
+            cdvd: None,
+            disc: None,
+            pads: &mut pads,
+        };
+        let mut v = IopView {
+            hw: &mut hw,
+            ctx: &mut ctx,
+        };
+        assert_eq!(v.read32(crate::bios::ROM1_BASE + 4), 0x1111_1111);
+        assert_eq!(v.read32(crate::bios::ROM2_BASE), 0x2222_2222);
+        assert_eq!(v.read32(crate::bios::ROM2_BASE + 0x100), 0, "past the image");
+    }
+}
