@@ -1,7 +1,7 @@
 //! Block-local allocation for nontrapping scalar EE instructions.
 //! The Win64 argument and budget registers stay live across the region.
 use super::{Inst, Op, VecAssembler, X64Relocation, dest};
-use dynasmrt::{DynasmApi, dynasm};
+use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
 
 type Asm = VecAssembler<X64Relocation>;
 const HOST: [u8;4] = [0,10,11,2];
@@ -62,20 +62,133 @@ fn source(a: &mut Asm, slots: &mut [Slot;4], rest: &[Inst], r: u8, pinned: Optio
     n
 }
 
-pub(super) fn emit(a: &mut Asm, ops: &[Inst], direct: bool, slot: &mut i32, offsets: &[i32]) -> usize {
-    use Op::*;
+pub(super) fn emit(a: &mut Asm, ops: &[Inst], direct: bool, slot: &mut i32, offsets: &[(i32,i32)]) -> usize {
     let len = ops.iter().take_while(|&&i| inputs(i).is_some()).count();
     if len < 3 { return 0; }
     let mut slots = [Slot::default();4];
-    for (n,&i) in ops[..len].iter().enumerate() {
+    emit_range(a, &ops[..len], direct, slot, offsets, &mut slots);
+    flush(a, slots);
+    len
+}
+
+fn flush(a: &mut Asm, mut slots: [Slot;4]) {
+    for (j, value) in slots.iter_mut().enumerate() { value.spill(a, HOST[j]); }
+    dynasm!(a; xor edx,edx);
+}
+
+/// Allocate across a direct transfer, including its delay slot. A
+/// returning JR reads its target before executing the final slot.
+pub(super) fn transfer(a:&mut Asm,pc:u32,ops:&[Inst],split:usize,direct:bool,
+                       slot:&mut i32,offsets:&[(i32,i32)]) -> usize {
+    let branch=ops[split-2];
+    let head=&ops[..split-2];
+    let tail=&ops[split-1..];
+    if !head.iter().all(|&i|inputs(i).is_some()) {return 0;}
+    let n=tail.iter().take_while(|&&i|inputs(i).is_some()).count();
+    if n==0 {return 0;}
+    let mut owners=[Slot::default();4];
+    emit_range(a,head,direct,slot,offsets,&mut owners);
+    if branch.op==Op::Jal {
+        let reg=owners.iter().position(|v|v.owner==Some(31))
+            .unwrap_or_else(||reserve(a,&mut owners,&tail[..n],None));
+        let link=pc.wrapping_add(split as u32*4) as i32;
+        dynasm!(a;mov Rq(HOST[reg]),QWORD link as i64);
+        owners[reg]=Slot{owner:Some(31),dirty:true};
+    }
+    emit_range(a,&tail[..n],direct,slot,offsets,&mut owners);
+    if n+2==tail.len() && tail[n].op==Op::Jr && inputs(tail[n+1]).is_some() {
+        let delay=&tail[n+1..];
+        let r=source(a,&mut owners,delay,tail[n].rs,None);
+        dynasm!(a;movd xmm1,Rd(HOST[r]));
+        emit_range(a,delay,direct,slot,offsets,&mut owners);
+        flush(a,owners);
+        dynasm!(a;movd r10d,xmm1);
+        ops.len()
+    } else {
+        flush(a,owners);
+        split-1+n
+    }
+}
+
+/// Keep the same host owners through a conditional, its delay slot and
+/// the linked successor. Only the taken exit spills the pre-successor state.
+pub(super) fn linked(a: &mut Asm, pc: u32, ops: &[Inst], mut exits: u64,
+                     direct: bool, slot: &mut i32, offsets: &[(i32,i32)]) -> usize {
+    use Op::*;
+    let mut owners = [Slot::default();4];
+    let mut start = 0;
+    while exits != 0 {
+        let split = exits.trailing_zeros() as usize;
+        let head = &ops[start..split-2];
+        let br = ops[split-2];
+        let delay = &ops[split-1..split];
+        if !head.iter().chain(delay).all(|&i| inputs(i).is_some())
+            || !matches!(br.op, Beq|Bne|Blez|Bgtz|Bltz|Bgez) { break; }
+        emit_range(a, head, direct, slot, offsets, &mut owners);
+        let rt = if matches!(br.op, Beq | Bne) { br.rt } else { 0 };
+        let d = dest(delay[0]).unwrap();
+        let clobber = d != 0 && (d == br.rs || d == rt);
+        // Issue an independent delay slot before the host compare so its
+        // flags can drive the exit directly. When a source is overwritten
+        // we must instead preserve the original predicate across the slot.
+        if !clobber { emit_range(a, delay, direct, slot, offsets, &mut owners); }
+        let lhs = source(a, &mut owners, delay, br.rs, None);
+        if rt == 0 {
+            dynasm!(a; test Rq(HOST[lhs]),Rq(HOST[lhs]));
+        } else {
+            let rhs = source(a, &mut owners, delay, rt, Some(lhs));
+            dynasm!(a; cmp Rq(HOST[lhs]),Rq(HOST[rhs]));
+        }
+        if clobber {
+            match br.op {
+                Beq => dynasm!(a; sete BYTE [rsp+8]),
+                Bne => dynasm!(a; setne BYTE [rsp+8]),
+                Blez => dynasm!(a; setle BYTE [rsp+8]),
+                Bgtz => dynasm!(a; setg BYTE [rsp+8]),
+                Bltz => dynasm!(a; setl BYTE [rsp+8]),
+                Bgez => dynasm!(a; setge BYTE [rsp+8]),
+                _ => unreachable!(),
+            }
+            emit_range(a, delay, direct, slot, offsets, &mut owners);
+            dynasm!(a; cmp BYTE [rsp+8],0; je >successor);
+        } else {
+            match br.op {
+                Beq => dynasm!(a; jne >successor),
+                Bne => dynasm!(a; je >successor),
+                Blez => dynasm!(a; jg >successor),
+                Bgtz => dynasm!(a; jle >successor),
+                Bltz => dynasm!(a; jge >successor),
+                Bgez => dynasm!(a; jl >successor),
+                _ => unreachable!(),
+            }
+        }
+        flush(a, owners);
+        let target = pc.wrapping_add((split as u32 - 1).wrapping_add(br.imm) << 2) as i32;
+        let prefix = ((split as i32 + 1) << 16) | 0x4000_0000;
+        dynasm!(a; or r9d,prefix; shl r9,32; mov eax,target; or rax,r9; ret; successor:);
+        start = split;
+        exits &= exits-1;
+    }
+    if start == 0 { return 0; }
+    let tail = ops[start..].iter().take_while(|&&i| inputs(i).is_some()).count();
+    emit_range(a, &ops[start..start+tail], direct, slot, offsets, &mut owners);
+    flush(a, owners);
+    start + tail
+}
+
+fn emit_range(a: &mut Asm, ops: &[Inst], direct: bool, slot: &mut i32,
+              offsets: &[(i32,i32)], registers: &mut [Slot;4]) {
+    use Op::*;
+    let len = ops.len();
+    let mut slots = *registers;
+    for (n,&i) in ops.iter().enumerate() {
         let d = dest(i).unwrap();
         let rest = &ops[n+1..len];
         // The entire span has already passed bounds, translation and
         // alias checks. Keep loaded values live through subsequent ALU
         // operations and store directly from the current host owner.
         if let Some((_, store)) = super::memory(i.op) {
-            let index = *slot;
-            let at = offsets[index as usize/8];
+            let (index,at) = offsets[*slot as usize/8];
             *slot += 8;
             if store {
                 let value = source(a,&mut slots,rest,i.rt,None);
@@ -178,7 +291,5 @@ pub(super) fn emit(a: &mut Asm, ops: &[Inst], direct: bool, slot: &mut i32, offs
         if let Some(j) = old { slots[j]=Slot::default(); }
         slots[z] = Slot { owner:Some(d),dirty:true };
     }
-    for (j,slot) in slots.iter_mut().enumerate() { slot.spill(a,HOST[j]); }
-    dynasm!(a; xor edx,edx);
-    len
+    *registers = slots;
 }

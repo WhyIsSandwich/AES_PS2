@@ -202,9 +202,13 @@ impl GifUnit {
         }
     }
 
-    /// Moves data from the path queues into the GS as far as the rules
-    /// allow; true when anything moved. Every drawn primitive happens
-    /// inside the GS here.
+    // An open packet without payload is busy but cannot make progress.
+    #[inline]
+    pub(crate) fn queued(&self) -> bool {
+        !self.p1.is_empty() || !self.p2.is_empty() || !self.p3.is_empty()
+    }
+
+    /// Moves queued data into the GS until a path stalls.
     pub fn service(&mut self, gs: &mut Gs) -> bool {
         let mut progress = false;
         loop {
@@ -226,6 +230,15 @@ impl GifUnit {
                 }
             }
             let path = self.owner;
+            if path == 1 && !self.expect_tag[0] && self.left[0] >= 9
+                && let Some((n,event)) = self.parser.vertices(self.p1.as_slices().0,gs) {
+                self.p1.drain(..n);
+                self.left[0] -= n as u32;
+                self.expect_tag[0] = event != GifEvent::InTag;
+                if event == GifEvent::PacketEnd { self.owner = 0; }
+                progress = true;
+                continue;
+            }
             let Some(q) = self.source(path).pop_front() else {
                 break;
             };

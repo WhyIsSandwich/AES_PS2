@@ -18,30 +18,63 @@ unsafe extern "win64" fn commit(v:*mut Vu, events:*const [u64;2],bytes:usize) {
 
 pub(super) fn flush(a:&mut Assembler) {
     let target=commit as *const () as i64;
-    dynasm!(a; cmp [rbx+CLOCK],r13; je >clean
+    dynasm!(a; mov [rbx+CLOCK],r9; cmp r9,r13; je >clean
         ; mov rcx,rbx; lea rdx,[rsp+48]; mov r8,r12; mov rax,QWORD target
-        ; call rax; xor r12d,r12d; mov r13,[rbx+CLOCK]; clean:);
+        ; call rax; xor r12d,r12d; mov r13,[rbx+CLOCK]; mov r9,r13; clean:);
 }
 
 pub(super) fn constants(a:&mut Assembler) {
-    let bias=(80i32<<23)^i32::MIN;
-    let limit=((96i32<<23)-1)^i32::MIN;
+    let bias=(80i32<<24)^i32::MIN;
+    let limit=((96i32<<24)-1)^i32::MIN;
     let abs=i32::MAX;
     dynasm!(a; .align 16; magnitude:; .i32 abs,abs,abs,abs
-        ; bias_vec:; .i32 bias,bias,bias,bias
-        ; limit_vec:; .i32 limit,limit,limit,limit);
+        ; .align 32; bias_vec:; .i32 bias,bias,bias,bias,bias,bias,bias,bias
+        ; limit_vec:; .i32 limit,limit,limit,limit,limit,limit,limit,limit);
 }
 
 // Accept zero and normal operands whose products and sums stay in
 // range. Exceptional lanes use the precise VU arithmetic helper.
-fn guard(a:&mut Assembler, reg:u8) {
-    dynasm!(a; movdqa xmm3,Rx(reg); pand xmm3,[>magnitude]
-        ; pxor xmm4,xmm4; pcmpeqd xmm4,xmm3
-        ; psubd xmm3,[>bias_vec]; pcmpgtd xmm3,[>limit_vec]
-        ; pandn xmm4,xmm3; por xmm5,xmm4);
+// Check both sources in one vector. Shifting removes the sign and
+// doubles both the magnitude and range endpoints. Zero is also valid.
+fn guard(a:&mut Assembler,accumulate:bool) {
+    dynasm!(a; vinserti128 ymm3,ymm0,xmm1,1; vpslld ymm3,ymm3,1
+        ; vpxor ymm5,ymm5,ymm5; vpcmpeqd ymm4,ymm3,ymm5
+        ; vpsubd ymm3,ymm3,[>bias_vec]; vpcmpgtd ymm3,ymm3,[>limit_vec]
+        ; vpandn ymm4,ymm4,ymm3);
+    a.extend([0xc5u8,0xfc,0x50,0xc4]); // vmovmskps eax,ymm4
+    if accumulate {
+        dynasm!(a; vmovdqu xmm2,[rbx+ACC]; vpslld xmm3,xmm2,1
+            ; vpcmpeqd xmm4,xmm3,xmm5; vpsubd xmm3,xmm3,[>bias_vec]
+            ; vpcmpgtd xmm3,xmm3,[>limit_vec]; vpandn xmm4,xmm4,xmm3);
+        a.extend([0xc5u8,0xf8,0x50,0xd4]); // vmovmskps edx,xmm4
+        dynasm!(a; or eax,edx);
+    }
 }
 
-fn math(a:&mut Assembler,op:Fmac,mask:u8) {
+type Label = dynasmrt::DynamicLabel;
+
+#[derive(Default)]
+pub(super) struct Exits {
+    arithmetic: Vec<(Label,Label,usize)>,
+    budgets: Vec<(Label,i32)>,
+}
+
+impl Exits {
+    // Keep exception helpers and precise mid-block budget exits outside
+    // the sequential issue path. The native stack frame is still live.
+    pub fn emit(self,a:&mut Assembler,pairs:&[MicroPair]) {
+        for (slow,resume,n) in self.arithmetic {
+            dynasm!(a; =>slow; vzeroupper);
+            exact(a,&pairs[n],true);
+            dynasm!(a; jmp =>resume);
+        }
+        for (exit,next) in self.budgets {
+            dynasm!(a; =>exit; mov DWORD [rbx+PC],next; jmp <leave);
+        }
+    }
+}
+
+fn math(a:&mut Assembler,op:Fmac,mask:u8,slow:Option<Label>) {
     if !op.flags() {
         // Compare signed integer keys so exponent 255 and -0 keep VU order.
         dynasm!(a; movdqa xmm3,xmm0; psrad xmm3,31; psrld xmm3,1; pxor xmm3,xmm0
@@ -56,14 +89,8 @@ fn math(a:&mut Assembler,op:Fmac,mask:u8) {
     }
     let lanes=(mask.reverse_bits()>>4) as i32;
     let accumulate=matches!(op,Fmac::Madd|Fmac::Msub);
-    dynasm!(a; pxor xmm5,xmm5);
-    guard(a,0);
-    guard(a,1);
-    if accumulate {
-        dynasm!(a; movdqu xmm2,[rbx+ACC]);
-        guard(a,2);
-    }
-    dynasm!(a; movmskps eax,xmm5; test eax,lanes; jnz >slow);
+    guard(a,accumulate);
+    dynasm!(a; test eax,lanes*17; jnz =>slow.unwrap());
     // EVEX packed {rz-sae} leaves host rounding untouched. Round the
     // product independently before adding or subtracting it from ACC.
     let opcode=match op { Fmac::Add=>0x58, Fmac::Sub=>0x5c, _=>0x59 };
@@ -77,48 +104,128 @@ fn math(a:&mut Assembler,op:Fmac,mask:u8) {
         ; mov [rsp+r12+48],r9; mov [rsp+r12+56],rax; add r12,16);
 }
 
+// Known issue numbers live only while emitting a straight-line block.
+// Lane clocks from outside the block are unknown until read or replaced.
+pub(super) struct Dependencies {
+    writer: [u8; 128],
+    issue: u8,
+    observed: u128,
+}
+impl Dependencies {
+    pub fn new() -> Self { Self { writer:[0;128], issue:0, observed:0 } }
+
+    fn reads(&mut self, a:&mut Assembler, pair:&MicroPair) {
+        self.issue += 1;
+        let mut latest = 0;
+        let mut pending = None;
+        for lane in pair.read_lanes() {
+            let bit = 1u128 << lane;
+            if self.observed & bit != 0 { continue; }
+            self.observed |= bit;
+            let writer = self.writer[lane as usize];
+            if writer == 0 {
+                // All incoming lanes were issued before this block.
+                // With a four-cycle latency only the first three pairs
+                // can still be waiting for an external producer.
+                if self.issue < 4 { Self::wait(a,lane); }
+            } else if writer > latest && self.issue - writer < 4 {
+                // Both pipes publish at issue+4. Waiting for the newest
+                // producer covers all earlier producers in this block.
+                latest = writer;
+                pending = Some(lane);
+            }
+        }
+        if let Some(lane) = pending { Self::wait(a,lane); }
+    }
+
+    fn wait(a:&mut Assembler,lane:u8) {
+        let at=(Vu::READY_OFFSET+8*lane as usize) as i32;
+        dynasm!(a; mov rcx,[rbx+at]; cmp rcx,r9; cmova r9,rcx);
+    }
+}
+
 // None denotes ACC. R8 is the cycle at which the written lanes become readable.
-fn store(a:&mut Assembler,target:Option<u8>,mask:u8,src:u8) {
+fn store(deps:&mut Dependencies,a:&mut Assembler,target:Option<u8>,mask:u8,src:u8) {
     if target==Some(0) || mask==0 { return; }
     let dst=target.map_or(ACC,vf);
     if mask==15 { dynasm!(a; movdqu [rbx+dst],Rx(src)); }
+    // A single merged write also forwards to subsequent full VF reads.
+    let merge = mask!=15 && mask.count_ones()>=2 && std::is_x86_feature_detected!("sse4.1");
+    if merge {
+        let lanes=(mask.reverse_bits()>>4) as i8;
+        dynasm!(a; movdqu xmm4,[rbx+dst]; blendps xmm4,Rx(src),lanes; movdqu [rbx+dst],xmm4);
+    }
+    // Full-register writes publish the same ready clock in every
+    // lane. Two packed stores replace four scalar stores. XMM4 is
+    // already the lane merge scratch and never carries an operand.
+    if mask == 15 && let Some(r) = target {
+        let at = Vu::READY_OFFSET as i32 + 32 * r as i32;
+        dynasm!(a; movq xmm4,r8; punpcklqdq xmm4,xmm4
+            ; movdqu [rbx+at],xmm4; movdqu [rbx+at+16],xmm4);
+        deps.writer[4*r as usize..4*r as usize+4].fill(deps.issue);
+        deps.observed &= !(15u128 << (4*r));
+        return;
+    }
     for lane in 0..4 {
         if mask & (8>>lane)==0 {continue;}
-        if mask!=15 {
+        if mask!=15 && !merge {
             let at=dst+lane*4;
             dynasm!(a; pshufd xmm4,Rx(src),lane as i8; movd [rbx+at],xmm4);
         }
         if let Some(r)=target {
+            let index = 4*r as usize + lane as usize;
+            deps.writer[index] = deps.issue;
+            deps.observed &= !(1u128 << index);
             let at=Vu::READY_OFFSET as i32+32*r as i32+8*lane;
             dynasm!(a; mov [rbx+at],r8);
         }
     }
 }
 
-pub(super) fn emit(a:&mut Assembler,pair:&MicroPair,simd:bool) {
+// VU0 addresses wrap locally except for the VU1 register window.
+// Exit before issuing either pipe so delayed control and lane dependencies
+// are consumed exactly once by the ordinary device-aware pair handler.
+pub(super) fn guard_zero(a:&mut Assembler,pair:&MicroPair,pc:i32) {
+    let (base,disp)=match pair.pipes().1 {
+        Lower::Lq{is,imm,..}|Lower::Ilw{is,imm,..}|Lower::Isw{is,imm,..} => (is,imm as i32),
+        Lower::Sq{it,imm,..} => (it,imm as i32),
+        Lower::Lqi{is,..}|Lower::Ilwr{is,..}|Lower::Iswr{is,..} => (is,0),
+        Lower::Sqi{it,..} => (it,0),
+        Lower::Lqd{is,..} => (is,-i32::from(is!=0)),
+        Lower::Sqd{it,..} => (it,-i32::from(it!=0)),
+        _ => return,
+    };
+    dynasm!(a; movzx eax,WORD [rbx+vi(base)]; add eax,disp
+        ; and eax,0x7c0; cmp eax,0x400; jne >local
+        ; mov DWORD [rbx+PC],pc; or r14d,i32::MIN; jmp >done; local:);
+}
+
+pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:bool,exits:&mut Exits,n:usize,data_mask:i32) {
     let (up,lo,uw,lw)=pair.pipes();
     let wait=match lo {
+        Lower::Efu{..} if data_mask==255=>0,
         Lower::Div{..}|Lower::Sqrt{..}|Lower::Rsqrt{..}|Lower::Waitq=>1,
         Lower::Waitp=>2,
         Lower::Efu{..}=>3,
         _=>0,
     };
-    let observe=wait!=0 || matches!(lo,Lower::Mfp{..}|Lower::Fc{..}|Lower::Fcget{..}
-        |Lower::Fm{..}|Lower::Fs{..}|Lower::Fsset{..})
-        || matches!(up,Upper::Arith{src:Src::Q,..});
-    if observe { flush(a); }
-    dynasm!(a; mov r9,[rbx+CLOCK]);
-    for lane in pair.read_lanes() {
-        let at=(Vu::READY_OFFSET+8*lane as usize) as i32;
-        dynasm!(a; mov rcx,[rbx+at]; cmp rcx,r9; cmova r9,rcx);
-    }
-    if observe {
+    let flags_due=matches!(lo,Lower::Fc{..}|Lower::Fcget{..}|Lower::Fm{..}
+        |Lower::Fs{..}|Lower::Fsset{..});
+    deps.reads(a,pair);
+    if flags_due {
+        // The helper receives the post-stall issue time in R9. Combining
+        // retirement with observation avoids a second pipeline walk.
+        let target=observe_flags as *const () as i64;
+        dynasm!(a; mov rcx,rbx; lea rdx,[rsp+48]; mov r8,r12; mov rax,QWORD target
+            ; call rax; xor r12d,r12d; mov r13,[rbx+CLOCK]; mov r9,r13);
+    } else if wait!=0 || matches!(lo,Lower::Mfp{..}) || matches!(up,Upper::Arith{src:Src::Q,..}) {
         let sync=sync as *const () as i64;
         dynasm!(a; mov rcx,rbx; mov rdx,r9; mov r8d,wait; mov rax,QWORD sync
             ; call rax; mov r9,rax);
     }
     let guarded=matches!(up,Upper::Arith{op,..} if op.flags())
         || matches!(up,Upper::Opmula{..}|Upper::Opmsub{..});
+    let slow = (guarded && simd).then(|| a.new_dynamic_label());
     let (target,mask)=match up {
         Upper::Invalid(_)=>(Some(0),0),
         Upper::Itof{ft,dest,..} if !simd=>{
@@ -178,25 +285,27 @@ pub(super) fn emit(a:&mut Assembler,pair:&MicroPair,simd:bool) {
                 Src::Bc(c)=>dynasm!(a; movdqu xmm1,[rbx+vf(ft)]; pshufd xmm1,xmm1,(c*85) as i8),
                 _=>dynasm!(a; movdqu xmm1,[rbx+vf(ft)]),
             }
-            if simd || !op.flags() {math(a,op,dest);}
+            if simd || !op.flags() {math(a,op,dest,slow);}
             ((!acc).then_some(fd),dest)
         }
         Upper::Opmula{fs,ft}|Upper::Opmsub{fs,ft,..}=>{
             dynasm!(a; movdqu xmm0,[rbx+vf(fs)]; movdqu xmm1,[rbx+vf(ft)]
                 ; pshufd xmm0,xmm0,9; pshufd xmm1,xmm1,18);
             if let Upper::Opmsub{fd,..}=up {
-                if simd { math(a,Fmac::Msub,14); }
+                if simd { math(a,Fmac::Msub,14,slow); }
                 (Some(fd),14)
             } else {
-                if simd { math(a,Fmac::Mul,14); }
+                if simd { math(a,Fmac::Mul,14,slow); }
                 (None,14)
             }
         }
     };
-    if guarded {
-        if simd {dynasm!(a; jmp >computed; slow:);}
+    if let Some(slow)=slow {
+        let resume=a.new_dynamic_label();
+        exits.arithmetic.push((slow,resume,n));
+        dynasm!(a; =>resume);
+    } else if guarded {
         exact(a,pair,true);
-        if simd {dynasm!(a; computed:);}
     }
     dynasm!(a; lea r8,[r9+4]);
     // Both pipes read old registers. Commit the upper last on lane collisions.
@@ -208,10 +317,10 @@ pub(super) fn emit(a:&mut Assembler,pair:&MicroPair,simd:bool) {
                 Lower::Lqd{..} if is!=0=>(-1,-1),
                 _=>(0,1),
             };
-            dynasm!(a; movzx eax,WORD [rbx+base]; add eax,disp; and eax,1023
+            dynasm!(a; movzx eax,WORD [rbx+base]; add eax,disp; and eax,data_mask
                 ; shl eax,4; add rax,[rsp+32]; movdqu xmm1,[rax]);
             if is!=0 && step!=0 {dynasm!(a; add WORD [rbx+base],step);}
-            store(a,Some(ft),dest,1);
+            store(deps,a,Some(ft),dest,1);
         }
         Lower::Ilw{dest,it,is,..}|Lower::Ilwr{dest,it,is}|
         Lower::Isw{dest,it,is,..}|Lower::Iswr{dest,it,is}=>{
@@ -221,7 +330,7 @@ pub(super) fn emit(a:&mut Assembler,pair:&MicroPair,simd:bool) {
                 Lower::Ilw{imm,..}|Lower::Isw{imm,..}=>imm as i32,
                 _=>0,
             };
-            dynasm!(a; movzx eax,WORD [rbx+base]; add eax,disp; and eax,1023
+            dynasm!(a; movzx eax,WORD [rbx+base]; add eax,disp; and eax,data_mask
                 ; shl eax,4; add rax,[rsp+32]);
             if matches!(lo,Lower::Isw{..}|Lower::Iswr{..}) {
                 dynasm!(a; movzx edx,WORD [rbx+reg]);
@@ -244,15 +353,16 @@ pub(super) fn emit(a:&mut Assembler,pair:&MicroPair,simd:bool) {
         Lower::Mfir{dest,ft,is}=>{
             let reg=offset_of!(Vu,vi) as i32+is as i32*2;
             dynasm!(a; movsx edx,WORD [rbx+reg]; movd xmm1,edx; pshufd xmm1,xmm1,0);
-            store(a,Some(ft),dest,1);
+            store(deps,a,Some(ft),dest,1);
         }
         Lower::Move{dest,ft,fs}|Lower::Mr32{dest,ft,fs}=>{
             dynasm!(a; movdqu xmm1,[rbx+vf(fs)]);
             if matches!(lo,Lower::Mr32{..}) {dynasm!(a; pshufd xmm1,xmm1,0x39);}
-            store(a,Some(ft),dest,1);
+            store(deps,a,Some(ft),dest,1);
         }
         Lower::Nop|Lower::Invalid(_)|Lower::Mtir{..}|Lower::Waitp|Lower::Waitq|
         Lower::Br{..}|Lower::Bal{..}|Lower::Jr{..}|Lower::Jalr{..}=>{}
+        Lower::Efu{..}|Lower::Xgkick{..} if data_mask==255=>{}
         Lower::Div{..}|Lower::Rsqrt{..}|Lower::Sqrt{..}|Lower::Efu{..}|Lower::Xgkick{..}=>{
             // These read old vector values. Preserve the upper result over
             // the device call, then commit both pipes at the same clock.
@@ -270,7 +380,7 @@ pub(super) fn emit(a:&mut Assembler,pair:&MicroPair,simd:bool) {
         }
         Lower::Mfp{dest,ft}=>{
             dynasm!(a; movd xmm1,[rbx+offset_of!(Vu,p) as i32]; pshufd xmm1,xmm1,0);
-            store(a,Some(ft),dest,1);
+            store(deps,a,Some(ft),dest,1);
         }
         Lower::Rnext{dest,ft}|Lower::Rget{dest,ft}=>{
             dynasm!(a; mov eax,[rbx+RANDOM]);
@@ -280,7 +390,7 @@ pub(super) fn emit(a:&mut Assembler,pair:&MicroPair,simd:bool) {
                     ; or eax,0x3f800000; mov [rbx+RANDOM],eax);
             }
             dynasm!(a; movd xmm1,eax; pshufd xmm1,xmm1,0);
-            store(a,Some(ft),dest,1);
+            store(deps,a,Some(ft),dest,1);
         }
         Lower::Rinit{fs,fsf}|Lower::Rxor{fs,fsf}=>{
             let at=vf(fs)+4*fsf as i32;
@@ -290,25 +400,31 @@ pub(super) fn emit(a:&mut Assembler,pair:&MicroPair,simd:bool) {
         }
         Lower::Xtop{it}|Lower::Xitop{it}=>{
             let at=if matches!(lo,Lower::Xtop{..}) {offset_of!(Vu,top)} else {offset_of!(Vu,itop)} as i32;
-            if it!=0 {dynasm!(a; mov ax,[rbx+at]; and ax,1023; mov [rbx+vi(it)],ax);}
+            let bits=if data_mask==255 && matches!(lo,Lower::Xtop{..}) {0i16} else {data_mask as i16};
+            if it!=0 {dynasm!(a; mov ax,[rbx+at]; and ax,bits; mov [rbx+vi(it)],ax);}
         }
         Lower::Fc{..}|Lower::Fcget{..}|Lower::Fs{..}|Lower::Fsset{..}|Lower::Fm{..}=>flags(a,lo),
         // Already emitted by the caller before entering the vector pipe.
         Lower::Sq{..}|Lower::Sqi{..}|Lower::Sqd{..}|Lower::Iaddiu{..}|
         Lower::Isubiu{..}|Lower::Iaddi{..}|Lower::Ialu{..}=>unreachable!(),
     }
-    store(a,target,mask,0);
+    store(deps,a,target,mask,0);
     if uw&I_BIT!=0 {dynasm!(a; mov DWORD [rbx+I],lw as i32);}
-    dynasm!(a; inc r9; mov [rbx+CLOCK],r9);
+    dynasm!(a; inc r9);
 }
 
-const TEMP:i32=48+super::PAIRS as i32*16;
+const TEMP:i32=48+super::LOG_PAIRS as i32*16;
 const RANDOM:i32=offset_of!(Vu,r) as i32;
 fn vi(reg:u8)->i32 {offset_of!(Vu,vi) as i32+2*reg as i32}
 
 // All helper arguments are valid only during the call. The immutable
 // decoded pair is owned by the block. The machine and host are exclusive.
-extern "win64" fn sync(v:&mut Vu,ready:u64,wait:u32)->u64 {v.native_sync(ready,wait)}
+unsafe extern "win64" fn observe_flags(v:&mut Vu,events:*const [u64;2],bytes:usize,at:u64) {
+    // SAFETY: the same bounded issue log as commit(), live for this call.
+    let events=unsafe {std::slice::from_raw_parts(events,bytes/16)};
+    v.retire_arithmetic(events,at);
+}
+extern "win64" fn sync(v:&mut Vu,ready:u64,wait:u32)->u64 {v.native_scalar_sync(ready,wait)}
 extern "win64" fn compute(v:&Vu,pair:&MicroPair,out:&mut [u32;4])->u32 {
     v.native_result(pair,out) as u32
 }
@@ -321,7 +437,7 @@ fn exact(a:&mut Assembler,pair:&MicroPair,flags:bool) {
         dynasm!(a; or eax,65536; mov [rsp+r12+48],r9; mov [rsp+r12+56],rax; add r12,16);
     }
 }
-extern "win64" fn division<const OP:u8>(v:&mut Vu,pair:&MicroPair,_:&mut Vu1Host) {
+extern "win64" fn division<const OP:u8>(v:&mut Vu,pair:&MicroPair) {
     use aruanps2_vu::{float,DIV_LATENCY,SQRT_LATENCY,RSQRT_LATENCY};
     let word=pair.pipes().3;
     let b=v.vf[((word>>16)&31) as usize][((word>>23)&3) as usize];
@@ -332,7 +448,7 @@ extern "win64" fn division<const OP:u8>(v:&mut Vu,pair:&MicroPair,_:&mut Vu1Host
         _=>v.queue_division(float::rsqrt(a,b),RSQRT_LATENCY),
     }
 }
-extern "win64" fn elementary(v:&mut Vu,pair:&MicroPair,_:&mut Vu1Host) {
+extern "win64" fn elementary(v:&mut Vu,pair:&MicroPair) {
     if let Lower::Efu{op,fs,fsf}=pair.pipes().1 { v.queue_efu(op,fs,fsf); }
 }
 extern "win64" fn kick(v:&Vu,pair:&MicroPair,h:&mut Vu1Host) {
@@ -384,21 +500,22 @@ pub(super) fn delayed(pair:&MicroPair)->bool {
 // R14D carries the next branch target (bit 12 valid), end delay (bit
 // 13), and stop code in the high half. Consume old delays before making
 // new ones, including branches in a delay slot and a budget split.
-pub(super) fn control(a:&mut Assembler,pair:&MicroPair,next:i32,delay:bool) {
+pub(super) fn control(a:&mut Assembler,pair:&MicroPair,next:i32,pc_mask:i32,delay:bool,last:bool,exits:&mut Exits) {
     use aruanps2_vu::decode::Cond;
     let (_,lo,uw,_)=pair.pipes();
+    let defer = !last && !delay && uw&(D_BIT|T_BIT)==0;
     if uw&M_BIT!=0 {dynasm!(a; mov BYTE [rbx+offset_of!(Vu,m_sync) as i32],1);}
     if delay {
         dynasm!(a; mov ecx,r14d; xor r14d,r14d; mov eax,next; test ecx,4096
-            ; cmovnz eax,ecx; and eax,2047; mov [rbx+PC],eax
+            ; cmovnz eax,ecx; and eax,pc_mask; mov [rbx+PC],eax
             ; test ecx,8192; jz >active; mov r14d,65536; jmp >done; active:);
-    } else {
+    } else if !defer {
         dynasm!(a; mov DWORD [rbx+PC],next);
     }
-    let link=((next+1)&2047) as i16;
+    let link=((next+1)&pc_mask) as i16;
     match lo {
         Lower::Br{cond,it,is,imm}=>{
-            let target=4096|((next+imm as i32)&2047);
+            let target=4096|((next+imm as i32)&pc_mask);
             dynasm!(a; mov edx,target; mov ax,[rbx+vi(is)]);
             match cond {
                 Cond::Always=>dynasm!(a; mov r14d,edx),
@@ -411,12 +528,12 @@ pub(super) fn control(a:&mut Assembler,pair:&MicroPair,next:i32,delay:bool) {
             }
         }
         Lower::Bal{it,imm}=>{
-            let target=4096|((next+imm as i32)&2047);
+            let target=4096|((next+imm as i32)&pc_mask);
             dynasm!(a; mov r14d,target);
             if it!=0 {dynasm!(a; mov WORD [rbx+vi(it)],link);}
         }
         Lower::Jr{is}|Lower::Jalr{is,..}=>{
-            dynasm!(a; movzx r14d,WORD [rbx+vi(is)]; and r14d,2047; or r14d,4096);
+            dynasm!(a; movzx r14d,WORD [rbx+vi(is)]; and r14d,pc_mask; or r14d,4096);
             if let Lower::Jalr{it,..}=lo && it!=0 {dynasm!(a; mov WORD [rbx+vi(it)],link);}
         }
         _=>{}
@@ -429,4 +546,11 @@ pub(super) fn control(a:&mut Assembler,pair:&MicroPair,next:i32,delay:bool) {
         }
     }
     if delay {dynasm!(a; cmp DWORD [rbx+PC],next; jne >done);}
+    if defer {
+        let exit=a.new_dynamic_label();
+        exits.budgets.push((exit,next));
+        dynasm!(a; cmp r9,rdi; jae =>exit);
+    } else if !last {
+        dynasm!(a; cmp r9,rdi; jae >done);
+    }
 }

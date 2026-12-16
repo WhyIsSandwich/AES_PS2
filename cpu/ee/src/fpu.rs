@@ -85,8 +85,7 @@ impl Ee {
 
     /// Cycles to wait for the divider before an FPU instruction that
     /// touches registers `regs` or is itself a divide.
-    fn fdiv_wait(&mut self, regs: &[u8], divide: bool) -> u32 {
-        let now = self.r.cycles;
+    fn fdiv_wait(&mut self, regs: &[u8], divide: bool, now: u64) -> u32 {
         if self.fdiv_ready > now && (divide || regs.contains(&self.fdiv_reg)) {
             let w = (self.fdiv_ready - now) as u32;
             self.fdiv_ready = 0;
@@ -99,13 +98,26 @@ impl Ee {
 
     /// COP1 arithmetic (S / W formats). Returns cycles.
     pub(crate) fn fpu_op(&mut self, i: &Inst) -> u32 {
+        self.fpu_issue(i, self.r.cycles)
+    }
+
+    /// Issue the last operation of a checked chain at its guest clock.
+    /// The caller checks CU1 and retires the returned stall with the block.
+    #[inline]
+    pub fn native_divider(&mut self, word: u32, elapsed: u32) -> u32 {
+        let i = crate::decode(word);
+        debug_assert!(matches!(i.op, Op::DivS | Op::SqrtS | Op::RsqrtS));
+        self.fpu_issue(&i, self.r.cycles + elapsed as u64) - 1
+    }
+
+    fn fpu_issue(&mut self, i: &Inst, now: u64) -> u32 {
         let (ft, fs, fd) = (i.rt as usize, i.rd as usize, i.sa as usize);
         let a = self.r.fpr[fs];
         let b = self.r.fpr[ft];
         let acc = self.r.acc;
         use Op::*;
         let divide = matches!(i.op, DivS | SqrtS | RsqrtS);
-        let wait = self.fdiv_wait(&[fs as u8, ft as u8, fd as u8], divide);
+        let wait = self.fdiv_wait(&[fs as u8, ft as u8, fd as u8], divide, now);
         let mut lat = 0u64;
         match i.op {
             AddS => self.r.fpr[fd] = self.ou(float::add(a, b)),
@@ -156,7 +168,7 @@ impl Ee {
             _ => unreachable!(),
         }
         if lat != 0 {
-            self.fdiv_ready = self.r.cycles + wait as u64 + lat;
+            self.fdiv_ready = now + wait as u64 + lat;
             self.fdiv_reg = fd as u8;
         }
         1 + wait
@@ -164,7 +176,7 @@ impl Ee {
 
     /// Stall before MFC1 / SWC1 reading `r` while the divider writes it.
     pub(crate) fn fpu_read_wait(&mut self, r: u8) -> u32 {
-        self.fdiv_wait(&[r], false)
+        self.fdiv_wait(&[r], false, self.r.cycles)
     }
 
     /// CFC1: FCR0 or FCR31; assumption: other numbers read 0.

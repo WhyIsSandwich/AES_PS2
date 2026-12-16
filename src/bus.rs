@@ -185,10 +185,77 @@ pub fn bc2_condition(vu0: &Vu) -> bool {
     vu0.running()
 }
 
+/// Physical EE memory and its software write protection. A nonzero
+/// stamp protects the current contents of one 4 KiB page. A store
+/// disarms it before touching RAM, including through a bus mirror.
+/// Stamps are host cache metadata, never part of a save state.
+pub struct EeRam {
+    data: Box<[u8]>,
+    #[cfg(target_arch="x86_64")]
+    stamps: Box<[std::sync::atomic::AtomicU64]>,
+}
+impl EeRam {
+    fn new() -> Self {
+        Self {
+            data: vec![0; RAM_SIZE].into_boxed_slice(),
+            #[cfg(target_arch="x86_64")]
+            stamps: (0..RAM_SIZE/4096).map(|_| 0.into()).collect(),
+        }
+    }
+
+    #[cfg(target_arch="x86_64")]
+    #[inline]
+    pub(crate) fn protect(&self, pa:u32) -> u64 {
+        use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
+        // Unique across RAM replacements and warmed caches. Only the
+        // machine's execution thread may change its protection table.
+        static NEXT:AtomicU64=AtomicU64::new(1);
+        let slot=&self.stamps[((pa & RAM_MASK)>>12) as usize];
+        let stamp=slot.load(Relaxed);
+        if stamp!=0 {return stamp;}
+        let fresh=NEXT.fetch_add(1,Relaxed);
+        if fresh==u64::MAX {std::process::abort();}
+        slot.store(fresh,Relaxed);
+        fresh
+    }
+    #[cfg(target_arch="x86_64")]
+    pub(crate) fn stamps(&self)->*const std::sync::atomic::AtomicU64 {
+        self.stamps.as_ptr()
+    }
+    #[cfg(target_arch="x86_64")]
+    pub(crate) fn jit_ptr(&mut self)->*mut u8 { self.data.as_mut_ptr() }
+
+    #[inline]
+    pub(crate) fn invalidate(&self, _off:usize) {
+        #[cfg(target_arch="x86_64")]
+        self.stamps[_off>>12].store(0,std::sync::atomic::Ordering::Relaxed);
+    }
+    #[inline]
+    pub(crate) fn write_span(&mut self, off:usize, len:usize)->&mut [u8] {
+        self.invalidate(off);
+        if (off&4095)+len>4096 {
+            for page in ((off>>12)+1)..=((off+len-1)>>12) { self.invalidate(page<<12); }
+        }
+        &mut self.data[off..off+len]
+    }
+}
+impl std::ops::Deref for EeRam {
+    type Target=[u8];
+    fn deref(&self)->&[u8] { &self.data }
+}
+impl std::ops::DerefMut for EeRam {
+    fn deref_mut(&mut self)->&mut [u8] {
+        // Unrestricted access (ELF upload, state restoration, host APIs).
+        #[cfg(target_arch="x86_64")]
+        for s in &self.stamps { s.store(0,std::sync::atomic::Ordering::Relaxed); }
+        &mut self.data
+    }
+}
+
 /// The EE side of the machine: everything except the EE core and the
 /// IOP side.
 pub struct Bus {
-    pub ram: Box<[u8]>,
+    pub ram: EeRam,
     /// Boot ROM image, always [`ROM_SIZE`] bytes (zero until installed).
     pub rom: Vec<u8>,
     /// Optional ROM1 (EROM placed inside it) / ROM2 images at 0x1E00_0000
@@ -275,7 +342,7 @@ impl Default for Bus {
 impl Bus {
     pub fn new() -> Self {
         Bus {
-            ram: vec![0u8; RAM_SIZE].into_boxed_slice(),
+            ram: EeRam::new(),
             rom: vec![0u8; ROM_SIZE],
             rom1: Vec::new(),
             rom2: Vec::new(),
@@ -669,7 +736,7 @@ impl Bus {
     #[inline(always)]
     fn ram_write(&mut self, addr: u32, v: &[u8]) {
         let o = (addr & RAM_MASK) as usize;
-        self.ram[o..o + v.len()].copy_from_slice(v);
+        self.ram.write_span(o,v.len()).copy_from_slice(v);
     }
 
     // ---- COP2 system registers ----------------------------------------
@@ -809,7 +876,7 @@ impl EeBus for Bus {
     #[inline(always)]
     fn write8(&mut self, addr: u32, v: u8) {
         if addr < RAM_WINDOW_END {
-            self.ram[(addr & RAM_MASK) as usize] = v;
+            self.ram.write_span((addr & RAM_MASK) as usize,1)[0] = v;
             return;
         }
         self.write_slow(addr, &[v]);

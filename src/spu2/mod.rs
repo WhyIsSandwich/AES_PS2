@@ -126,6 +126,9 @@ impl Spu2 {
     }
 
     /// Advance by IOP cycles (36.864 MHz); output samples at 48 kHz.
+    #[cfg(target_arch="x86_64")]
+    pub(crate) fn to_sample(&self)->u64 { CYCLES_PER_SAMPLE - self.cycles }
+
     pub fn advance(&mut self, iop_cycles: u64) {
         self.cycles += iop_cycles;
         while self.cycles >= CYCLES_PER_SAMPLE {

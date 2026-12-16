@@ -127,12 +127,40 @@ impl Gs {
             return;
         }
         if let Some(ev) = self.events.as_mut() {
-            ev.push(super::GsEvent::Image(data));
+            use super::GsEvent;
+            // Events are sized for a complete triangle. Keep adjacent
+            // image data dense without crossing a submit or TRXDIR.
+            if let Some(GsEvent::ImageBatch { words, len }) = ev.last_mut()
+                && (*len as usize) < words.len() {
+                words[*len as usize] = data;
+                *len += 1;
+            } else if !self.local_draw {
+                let mut words = [0;32];
+                words[0] = data;
+                ev.push(GsEvent::ImageBatch { words, len:1 });
+            } else {
+                ev.push(GsEvent::Image(data));
+            }
         }
         let local = self.local_draw;
         let bits = psm_bits(t.psm);
         t.buf |= (data as u128) << t.nbits;
         t.nbits += 64;
+        // With GPU-owned VRAM the shader unpacks the actual pixels.
+        // Advance the transfer cursor in bulk, retaining partial RGB24.
+        if !local && t.w != 0 && t.x < t.w && t.nbits <= 128 {
+            let count = t.nbits / bits;
+            let used = count * bits;
+            t.buf = t.buf.checked_shr(used).unwrap_or(0);
+            t.nbits -= used;
+            t.x += count;
+            if t.x >= t.w {
+                t.y += t.x / t.w;
+                t.x %= t.w;
+            }
+            if t.done() { *t = Transfer::default(); }
+            return;
+        }
         while t.nbits >= bits && !t.done() {
             let v = (t.buf & ((1u128 << bits) - 1)) as u32;
             t.buf >>= bits;

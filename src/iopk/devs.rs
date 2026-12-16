@@ -48,6 +48,8 @@ pub const CHCR_BLOCK_MODE: u32 = 1 << 9;
 /// sceCdRead completion code passed to the cdvdman callback
 /// (SCECdFuncRead).
 pub const CD_FUNC_READ: u32 = 1;
+/// SCECdFuncSeek in the public ps2sdk libcdvd-common.h callback enum.
+const CD_FUNC_SEEK: u32 = 4;
 /// sceCdDiskReady answers (libcdvd-common.h: SCECdComplete / SCECdNotReady).
 pub const CD_COMPLETE: u32 = 2;
 pub const CD_NOT_READY: u32 = 6;
@@ -156,6 +158,16 @@ impl IopKernel {
             self.cd_finish(ctx);
             return;
         }
+        // A module seek shares the command queue with reads. The zero
+        // block size denotes a positioning command without a DMA transfer.
+        if j.module && j.bs == 0 {
+            for b in j.lbn.to_le_bytes() {
+                self.cd_reg_w(crate::cdvd::R_NSTAT, b, ctx);
+            }
+            self.cd_reg_w(crate::cdvd::R_NCMD, crate::cdvd::N_SEEK, ctx);
+            self.k.cd.read = Some((j.lbn, 0, 0, 0));
+            return;
+        }
         let left = j.sectors - j.done;
         let direct = !j.ee && j.skip == 0 && j.want == j.sectors * j.bs;
         let (n, buf) = if direct {
@@ -164,6 +176,11 @@ impl IopKernel {
             (left.min(BOUNCE_SECTORS), self.k.cd.bounce)
         };
         self.cd_hw_read(j.lbn + j.done, n, buf, j.bs, ctx);
+        if direct && j.sid == crate::iop_hle::SID_CD_NCMD && j.h.get(4) == Some(&0x0d)
+            && let Some(cd) = ctx.cdvd.as_deref_mut()
+        {
+            cd.stream_to_iop(self.now());
+        }
     }
 
     /// Called after every IOP run: a read whose sectors are all in memory
@@ -172,6 +189,9 @@ impl IopKernel {
         let Some((lbn, n, buf, bs)) = self.k.cd.read else {
             return;
         };
+        if bs == 0 && ctx.cdvd.as_deref().is_some_and(|c| c.seeking()) {
+            return;
+        }
         let ch3 = self.iop.hw.dma.ch[crate::iop_bus::IOP_CH_CDVD].chcr;
         let drive_done = ctx.cdvd.as_deref().is_none_or(|c| !c.reading());
         if !drive_done || ch3 & crate::iop_bus::IOP_CHCR_START != 0 {
@@ -246,11 +266,11 @@ impl IopKernel {
             }
         }
         if (j.module && j.last) || j.sid != 0 {
-            // cdvdman's callback follows every read command it ends.
+            // Report one completion per command, even for chained reads.
             if let Some((func, gp)) = self.k.cd.callback {
                 calls.push(HCall {
                     func,
-                    a0: CD_FUNC_READ,
+                    a0: if j.module && j.bs == 0 { CD_FUNC_SEEK } else { CD_FUNC_READ },
                     gp,
                     kind: 2,
                     ..Default::default()
@@ -479,11 +499,17 @@ impl IopKernel {
                 let ok = self.cd_search(a0, &n, ctx);
                 self.ret(ok as u32);
             }
-            "sceCdStandby" | "sceCdStop" | "sceCdPause" | "sceCdNop" | "sceCdBreak"
-            | "sceCdSeek" => {
-                if name == "sceCdSeek" {
-                    self.k.cd.next_lba = a0;
+            "sceCdSeek" => {
+                if self.k.cd.busy {
+                    self.ret(0);
+                } else {
+                    self.k.cd.busy = true;
+                    self.k.cd.error = 0;
+                    self.ret(1);
+                    self.cd_queue(CdJob { module: true, last: true, lbn: a0, ..Default::default() }, ctx);
                 }
+            }
+            "sceCdStandby" | "sceCdStop" | "sceCdPause" | "sceCdNop" | "sceCdBreak" => {
                 if name == "sceCdBreak" && self.k.cd.busy {
                     // The module's own reads stop (the drive's BREAK); reads
                     // of the services carry on.

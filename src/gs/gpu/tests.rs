@@ -713,6 +713,37 @@ fn random_streams_match_software_at_1x() {
 }
 
 #[test]
+fn shared_edge_at_four_times_scale_and_overlapping_draws() {
+    let Some(mut p) = Pair::new(9, false) else { return };
+    p.gpu.set_scale(4);
+    let g = &mut p.gs;
+    g.write_reg(FRAME_1, 64 | 4 << 16);
+    g.write_reg(ZBUF_1, 160);
+    g.write_reg(SCISSOR_1, 255 << 16 | 255 << 48);
+    g.write_reg(TEST_1, 1 << 16 | 1 << 17);
+    g.write_reg(PRIM, PRIM_TRIANGLE as u64);
+    for (n, points) in [
+        [(0u64,0u64),(4000,0),(0,4000)],
+        [(0,4000),(4000,0),(4000,4000)],
+    ].into_iter().enumerate() {
+        g.write_reg(RGBAQ, 0x8055_0010 + 32 * n as u64);
+        for (x,y) in points { g.write_reg(XYZ2, x | y << 16 | 1 << 32); }
+    }
+    p.check("adjacent triangles");
+    if p.gpu.core.triangles.is_some() {
+        assert!(p.gpu.rec.ops.iter().any(|op| op.kernel == Kernel::Triangles));
+    }
+    for color in [0x8012_3123, 0x8044_4466] {
+        p.gs.write_reg(RGBAQ, color);
+        for (x,y) in [(0,0),(4000,0),(0,4000)] {
+            p.gs.write_reg(XYZ2, x | y << 16 | 1 << 32);
+        }
+    }
+    p.check("overlap retains GS order");
+    assert!(!p.gpu.rec.ops.iter().any(|op| op.kernel == Kernel::Triangles));
+}
+
+#[test]
 fn every_primitive_type_matches_software() {
     for kind in 0..7u32 {
         for seed in 0..4 {

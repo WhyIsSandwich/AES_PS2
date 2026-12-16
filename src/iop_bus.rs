@@ -124,6 +124,8 @@ pub const PIXEL_DEN: u64 = 1024;
 
 /// What the machine lends the IOP side while it runs.
 pub struct IopCtx<'a> {
+    /// Source of EE buffers sent through the virtual card service.
+    pub ee_ram: &'a [u8],
     pub sif: &'a mut Sif,
     pub rom: &'a [u8],
     /// ROM1 (with the EROM inside) at 0x1E00_0000 and ROM2 at
@@ -143,6 +145,19 @@ pub struct IopCtx<'a> {
 pub trait IopSide: Send {
     /// Runs until the IOP clock reaches `until` (IOP cycles, EE / 8).
     fn run(&mut self, until: u64, ctx: &mut IopCtx);
+    /// Machine dispatch can batch local clocks on the firmware processor.
+    /// Kernel-backed implementations must retain their own service hooks
+    /// even when exposing an underlying processor for RAM access.
+    #[cfg(target_arch="x86_64")]
+    fn run_scheduled(&mut self,until:u64,ctx:&mut IopCtx) { self.run(until,ctx); }
+    #[cfg(target_arch="x86_64")]
+    fn flush_scheduled(&mut self) {}
+    /// True only when the IOP can signal the EE through shared registers
+    /// and SIF FIFOs alone, without asynchronously asserting SBUS.
+    fn fifo_signalling(&self) -> bool { false }
+    /// Cycles before a proven idle CPU could first observe a wakeup.
+    #[cfg(target_arch="x86_64")]
+    fn idle_cycles(&self) -> u64 { 0 }
     /// The IOP clock.
     fn cycles(&self) -> u64;
     /// Vertical blank start (`true`) / end (`false`).
@@ -562,31 +577,42 @@ impl IopHw {
 
     /// Advances the cycle-clocked timers by `cycles` IOP cycles.
     pub fn timers_advance(&mut self, cycles: u64) {
-        for n in 0..6 {
-            let t = &mut self.timers[n];
-            let Some((div, mul)) = t.source(n) else {
-                continue;
-            };
-            let total = t.frac + cycles * mul;
-            let ticks = if div.is_power_of_two() {
-                t.frac = total & (div-1);
-                total >> div.trailing_zeros()
-            } else {
-                t.frac = total % div;
-                total / div
-            };
-            // Only dispatch the event loop on a target or overflow edge.
-            let count = t.count as u64;
-            let target = t.target as u64;
-            let mask = IopTimer::width_mask(n);
-            if count <= mask && ticks <= mask - count
-                && (target <= count || count + ticks < (target & mask)) {
-                t.count += ticks as u32;
-                continue;
-            }
-            if t.tick(n, ticks) {
-                self.intc.raise(TIMER_LINES[n]);
-            }
+        // A fixed timer index lets the compiler specialize source,
+        // prescaler and width on every short device service interval.
+        self.advance_timer::<0>(cycles);
+        self.advance_timer::<1>(cycles);
+        self.advance_timer::<2>(cycles);
+        self.advance_timer::<3>(cycles);
+        self.advance_timer::<4>(cycles);
+        self.advance_timer::<5>(cycles);
+    }
+
+    #[inline(always)]
+    fn advance_timer<const N: usize>(&mut self, cycles: u64) {
+        let n = N;
+        let t = &mut self.timers[n];
+        let Some((div, mul)) = t.source(n) else {
+            return;
+        };
+        let total = t.frac + cycles * mul;
+        let ticks = if div.is_power_of_two() {
+            t.frac = total & (div-1);
+            total >> div.trailing_zeros()
+        } else {
+            t.frac = total % div;
+            total / div
+        };
+        // Only dispatch the event loop on a target or overflow edge.
+        let count = t.count as u64;
+        let target = t.target as u64;
+        let mask = IopTimer::width_mask(n);
+        if count <= mask && ticks <= mask - count
+            && (target <= count || count + ticks < (target & mask)) {
+            t.count += ticks as u32;
+            return;
+        }
+        if t.tick(n, ticks) {
+            self.intc.raise(TIMER_LINES[n]);
         }
     }
 
@@ -601,6 +627,31 @@ impl IopHw {
 
     /// Runs the DMA channels as far as the SIF FIFOs allow.
     #[inline]
+    // With empty SIF queues a full SPU input buffer cannot accept
+    // another DMA word until a sample retires. Only allow channels
+    // already observed in a waiting phase, never a new transfer.
+    #[cfg(target_arch="x86_64")]
+    fn waiting_for_sample(&self) -> bool {
+        let mut waiting = false;
+        for (c, ch) in self.dma.ch.iter().enumerate() {
+            if ch.chcr & IOP_CHCR_START == 0 { continue; }
+            match c {
+                IOP_CH_SIF1 if ch.need_tag || ch.words_left != 0 => continue,
+                IOP_CH_SPU0 | IOP_CH_SPU1 => {
+                    let core = usize::from(c == IOP_CH_SPU1);
+                    if ch.need_tag || ch.words_left == 0 || ch.chcr & 1 == 0
+                        || !self.spu2.0.adma_on(core) || self.spu2.0.adma_wants_data(core)
+                    {
+                        return false;
+                    }
+                    waiting = true;
+                }
+                _ => return false,
+            }
+        }
+        waiting
+    }
+
     pub fn dma_run(&mut self, ctx: &mut IopCtx) {
         // A stalled SIF1 receiver has already drained its FIFO. Only the EE
         // can refill it. Resume when a new word arrives, without rescanning
@@ -635,6 +686,11 @@ impl IopHw {
                 if self.dma.complete(c) {
                     self.intc.raise(IOP_INT_DMA);
                 }
+            } else if c == IOP_CH_SIO2_OUT {
+                // CH12 remains started, but an empty reply FIFO cannot
+                // progress with time. Only a SIO2 control write produces
+                // reply bytes, and device_write wakes DMA on that write.
+                continue;
             } else if c != IOP_CH_SIF1 || !ctx.sif.fifo1.is_empty() {
                 busy = true;
             }
@@ -1181,6 +1237,10 @@ impl IopView<'_, '_> {
 pub struct RealIop {
     #[cfg(target_arch = "x86_64")]
     jit: crate::jit::Cache,
+    // Only nonzero inside a machine dispatch. Timers and SPU2 are at
+    // hw.now until a wake source or a public observation requires them.
+    #[cfg(target_arch="x86_64")]
+    wake: u64,
     pub cpu: Iop,
     pub hw: IopHw,
 }
@@ -1189,7 +1249,7 @@ impl RealIop {
     pub(crate) fn for_boot(_firmware: bool) -> Self {
         #[cfg(target_arch = "x86_64")]
         if _firmware {
-            return Self { jit: crate::jit::Cache::firmware_iop(),
+            return Self { jit: crate::jit::Cache::firmware_iop(), wake:0,
                 cpu: Iop::default(), hw: IopHw::default() };
         }
         Self::new()
@@ -1210,6 +1270,78 @@ impl RealIop {
         Self::default()
     }
 
+    #[cfg(target_arch="x86_64")]
+    #[inline]
+    pub(crate) fn flush_clocks(&mut self) {
+        if self.wake!=0 {
+            self.wake=0;
+            let elapsed=self.cpu.cycles-self.hw.now;
+            self.hw.timers_advance(elapsed);
+            self.hw.spu2.0.advance(elapsed);
+            self.hw.now=self.cpu.cycles;
+        }
+    }
+
+    // Shared clock deadline for an idle hardware CPU or a sleeping kernel.
+    #[cfg(target_arch="x86_64")]
+    #[inline]
+    pub(crate) fn hardware_idle_cycles(&self) -> u64 {
+        let h=&self.hw;
+        if self.wake != 0 { return self.wake.saturating_sub(self.cpu.cycles); }
+        if (h.dma_busy && !h.waiting_for_sample()) || h.intc.pending() || h.trace.is_some() || h.sio2.irq
+            || h.spu2.0.irq()!=h.spu2_line
+            || h.dma.ch[IOP_CH_CDVD].chcr & IOP_CHCR_START != 0
+        {
+            return 0;
+        }
+        let mut left=h.spu2.0.to_sample();
+        for (n,t) in h.timers.iter().enumerate() {
+            if t.mode & (TM_IRQ_TARGET|TM_IRQ_OVF)==0 {continue;}
+            let Some((div,mul))=t.source(n) else {continue};
+            let mask=IopTimer::width_mask(n);
+            let count=t.count as u64 & mask;
+            let target=t.target as u64 & mask;
+            let ticks=if target>count {target-count} else {mask+1-count};
+            left=left.min((ticks*div).saturating_sub(t.frac).div_ceil(mul));
+        }
+        left
+    }
+
+    #[cfg(target_arch="x86_64")]
+    #[inline]
+    pub(crate) fn defer_clocks(&mut self, until: u64, cd: &mut crate::cdvd::Cdvd) -> bool {
+        if self.wake == 0 {
+            let wake = self.cpu.cycles.saturating_add(self.hardware_idle_cycles());
+            if until >= wake { return false; }
+            self.hw.now = self.cpu.cycles;
+            self.wake = wake;
+        } else if until >= self.wake {
+            return false;
+        }
+        cd.advance(until, None);
+        true
+    }
+
+    /// While a branch spins, only advance local counters when a timer
+    /// or sample could become visible. Keep the drive clock and CPU
+    /// current because the EE can access both drive registers and RAM.
+    #[cfg(target_arch="x86_64")]
+    #[inline]
+    pub(crate) fn scheduled(&mut self,until:u64,ctx:&mut IopCtx) {
+        if until>self.cpu.cycles && !ctx.sif.sbus_to_iop && ctx.sif.fifo1.is_empty()
+            && ctx.sif.fifo0.is_empty() && let Some(cd)=ctx.cdvd.as_deref_mut()
+            && cd.quiescent() && let Some(head)=self.jit.idle_iop_head(&self.cpu,&self.hw.ram) {
+            // Within a batch only the EE runs. No DMA, timer or sample
+            // can signal the IOP and video edges flush the batch.
+            if self.defer_clocks(until, cd) {
+                crate::jit::Cache::retire_idle(&mut self.cpu,head,until);
+                return;
+            }
+        }
+        self.flush_clocks();
+        self.run(until,ctx);
+    }
+
     /// Turns the IOP's native blocks on or off.
     pub fn set_recompiler(&mut self, _on: bool) {
         #[cfg(target_arch = "x86_64")]
@@ -1218,6 +1350,19 @@ impl RealIop {
 }
 
 impl IopSide for RealIop {
+    #[cfg(target_arch="x86_64")]
+    fn run_scheduled(&mut self,until:u64,ctx:&mut IopCtx) { self.scheduled(until,ctx); }
+    #[cfg(target_arch="x86_64")]
+    fn flush_scheduled(&mut self) { self.flush_clocks(); }
+
+    fn fifo_signalling(&self) -> bool { true }
+
+    #[cfg(target_arch="x86_64")]
+    fn idle_cycles(&self)->u64 {
+        if self.jit.idle_iop_head(&self.cpu, &self.hw.ram).is_none() { return 0; }
+        self.hardware_idle_cycles()
+    }
+
     fn run(&mut self, until: u64, ctx: &mut IopCtx) {
         if std::mem::take(&mut ctx.sif.sbus_to_iop) {
             self.hw.intc.raise(IOP_INT_SBUS);
@@ -1360,6 +1505,7 @@ mod device_tests {
         }
         fn with<R>(&mut self, f: impl FnOnce(&mut IopView) -> R) -> R {
             let mut ctx = IopCtx {
+                ee_ram: &[],
                 sif: &mut self.sif,
                 rom: &[],
                 rom1: &[],
@@ -1483,7 +1629,13 @@ mod device_tests {
             v.write32(0x1F80_1558, IOP_CHCR_START | 0x200);
         });
         r.run_dma();
+        assert_ne!(r.hw.dma.ch[IOP_CH_SIO2_OUT].chcr & IOP_CHCR_START, 0);
+        assert!(!r.hw.dma_busy, "empty controller FIFO must let the IOP sleep");
+        r.advance(64, 64);
+        r.run_dma();
+        assert_eq!(get(&r.hw.ram, 0x4000), 0);
         r.with(|v| v.write32(SIO2_BASE + sio2::R_CTRL, 0x3BD));
+        assert!(r.hw.dma_busy, "the reply must wake the pending channel");
         r.run_dma();
         assert_eq!(get(&r.hw.ram, 0x4000).to_le_bytes(), [0xFF, 0x41, 0x5A, 0xFF]);
         assert_eq!(r.with(|v| v.read32(SIO2_BASE + sio2::R_RECV1)), sio2::RECV1_CONNECTED);
@@ -1526,6 +1678,13 @@ mod device_tests {
         assert_ne!(r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0, "not all taken at once");
         assert!(r.hw.dma.ch[IOP_CH_SPU0].madr < 0x5000 + 4 * 1024);
         assert_eq!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+        #[cfg(target_arch="x86_64")]
+        {
+            assert!(r.hw.waiting_for_sample());
+            r.hw.dma.ch[IOP_CH_CDVD].chcr |= IOP_CHCR_START;
+            assert!(!r.hw.waiting_for_sample());
+            r.hw.dma.ch[IOP_CH_CDVD].chcr &= !IOP_CHCR_START;
+        }
         // 256 samples per input half: four blocks after ~4 x 256 samples.
         for _ in 0..8 {
             r.hw.spu2.0.advance(256 * 768);
@@ -1544,6 +1703,7 @@ mod device_tests {
         let mut sif = Sif::new();
         let mut pads = [Pad::new(), Pad::new()];
         let mut ctx = IopCtx {
+            ee_ram: &[],
             sif: &mut sif,
             rom: &[],
             rom1: &rom1,

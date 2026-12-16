@@ -486,7 +486,7 @@ impl Bus {
         if a & 0x8000_0000 != 0 {
             wr_qw(spr, (a & 0x3FF0) as usize, q)
         } else {
-            wr_qw(&mut self.ram, (a & RAM_MASK & !0xF) as usize, q)
+            wr_qw(self.ram.write_span((a & RAM_MASK & !0xF) as usize,16), 0, q)
         }
     }
 
@@ -567,18 +567,33 @@ impl Bus {
         active
     }
 
+    // Only the forward payload phase blocks on a full VIF1 FIFO.
+    // Tags, reverse transfers and zero-length blocks still need service.
+    pub(crate) fn vif1_payload_blocked(&self) -> bool {
+        let ch = &self.dmac.ch[CH_VIF1];
+        ch.phase == Phase::Data && ch.qwc != 0 && !ch.stall_ctl
+            && !to_memory(CH_VIF1, ch.chcr)
+            && !self.vif1.can_accept()
+    }
+
     pub fn dma_run(&mut self, spr: &mut [u8], slots: u64) -> u64 {
         let mut left = slots;
         while left > 0 {
             let mut any = false;
             let mut active = self.dma_requests();
+            // With VIF1 alone there is no intervening channel to arbitrate.
+            // Transfer up to a FIFO per turn, still charging each tag and
+            // respecting the caller's slot deadline and channel stalls.
+            let turn = if active == 1 << CH_VIF1 {
+                crate::vif::VIF1_FIFO_QW as u32
+            } else { SLICE_QW };
             while active != 0 {
                 let c = active.trailing_zeros() as usize;
                 active &= active - 1;
                 if !self.dmac.runnable(c) {
                     continue;
                 }
-                let n = self.ch_run(c, spr, left.min(SLICE_QW as u64) as u32);
+                let n = self.ch_run(c, spr, left.min(turn as u64) as u32);
                 if n > 0 {
                     any = true;
                     left -= n as u64;
@@ -616,6 +631,38 @@ impl Bus {
                 Phase::Data => {
                     if ch.qwc == 0 {
                         self.block_done(c);
+                        continue;
+                    }
+                    // A forward VIF1 payload has no per-word side effects.
+                    // Stop at FIFO capacity, arbitration, tag or physical wrap.
+                    if c == CH_VIF1 && !to_mem && !ch.stall_ctl && !ch.in_ring
+                        && ch.qwc > 1 && max - used > 1
+                    {
+                        let space = (crate::vif::VIF1_FIFO_QW * 4)
+                            .saturating_sub(self.vif1.fifo.len()) / 4;
+                        if space == 0 { break; }
+                        let (mem, offset) = if ch.madr & 0x8000_0000 != 0 {
+                            (&spr[..], (ch.madr & 0x3ff0) as usize)
+                        } else {
+                            (&self.ram[..], (ch.madr & RAM_MASK & !15) as usize)
+                        };
+                        let n = space.min(ch.qwc.min(max - used) as usize)
+                            .min((mem.len() - offset) / 16);
+                        let bytes = &mem[offset..offset + n * 16];
+                        if cfg!(target_endian="little") && bytes.as_ptr().cast::<u32>().is_aligned() {
+                            // SAFETY: an aligned, integral number of initialized
+                            // words. The FIFO owns its copy before RAM is reused.
+                            let words = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u32>(),n*4) };
+                            self.vif1.fifo.extend(words.iter().copied());
+                        } else {
+                            self.vif1.fifo.extend(bytes.chunks_exact(4)
+                                .map(|w| u32::from_le_bytes(w.try_into().unwrap())));
+                        }
+                        let ch = &mut self.dmac.ch[c];
+                        ch.sis_seen = false;
+                        ch.madr = ch.madr.wrapping_add(n as u32 * 16);
+                        ch.qwc -= n as u32;
+                        used += n as u32;
                         continue;
                     }
                     let ok = if to_mem {

@@ -367,7 +367,11 @@ impl Vif {
 
     #[inline]
     pub(crate) fn no_work(&self) -> bool {
-        self.idle() && !self.stop_req
+        // An incomplete payload is still busy in STAT, but scheduling
+        // it cannot make progress until new data arrives. Wait, DIRECT
+        // and UNPACK can have pending work even with an empty FIFO.
+        self.fifo.is_empty() && !self.stop_req && matches!(self.state,
+            State::Idle | State::StMask | State::StRow(_) | State::StCol(_) | State::Mpg { .. })
     }
 
     /// Decodes as much of the FIFO as the machine's state allows; true
@@ -684,12 +688,84 @@ impl Vif {
         self.state = State::Unpack;
     }
 
+    /// Whole word-aligned vectors in normal mode. Only consume words that
+    /// are already available, leaving partial vectors to the bit reader.
+    /// Track STCYCL skip gaps incrementally instead of dividing per vector.
+    #[inline]
+    fn unpack_words<const WORDS: usize>(&mut self, vu: &mut Vu) {
+        let u = &mut self.up;
+        let mask = vu.qw_mask();
+        let mut pos = u.k % u.wl;
+        let mut addr = u.base + u.k / u.wl * u.cl + pos;
+        let mut remaining = (u.n-u.k).min(u.words_left / WORDS as u32) as usize;
+        while remaining != 0 {
+            let input = self.fifo.as_slices().0;
+            let n = remaining.min(input.len() / WORDS);
+            if n == 0 { break; }
+            let input = &input[..n * WORDS];
+            if WORDS == 4 && u.cl == u.wl && n <= (mask + 1 - (addr & mask)) as usize {
+                let at = (addr & mask) as usize * 16;
+                let dst = &mut vu.data[at..at + n*16];
+                #[cfg(target_endian="little")]
+                {
+                    // SAFETY: this read-only view spans exactly the initialized
+                    // bytes of the input words and expires before draining.
+                    let bytes = unsafe { std::slice::from_raw_parts(input.as_ptr().cast(), n*16) };
+                    dst.copy_from_slice(bytes);
+                }
+                #[cfg(target_endian="big")]
+                for (d,w) in dst.chunks_exact_mut(4).zip(input) { d.copy_from_slice(&w.to_le_bytes()); }
+                addr += n as u32;
+            } else {
+                for src in input.chunks_exact(WORDS) {
+                    let x = src[0];
+                    let lanes = if WORDS == 4 { [x,src[1],src[2],src[3]] }
+                    else if WORDS == 3 { [x,src[1],src[2],0] }
+                    else if WORDS == 2 && u.vn == 3 {
+                        let y = src[1];
+                        let widen = |v:u32| if u.usn {v & 65535} else {v as i16 as i32 as u32};
+                        [widen(x),widen(x>>16),widen(y),widen(y>>16)]
+                    } else if WORDS == 2 { [x,src[1],0,0] }
+                    else if u.vn == 3 {
+                        x.to_le_bytes().map(|b| if u.usn {b as u32} else {b as i8 as i32 as u32})
+                    } else { [x;4] };
+                    let at = (addr & mask) as usize * 16;
+                    for (dst,word) in vu.data[at..at+16].chunks_exact_mut(4).zip(lanes) {
+                        dst.copy_from_slice(&word.to_le_bytes());
+                    }
+                    addr += 1;
+                    pos += 1;
+                    if pos == u.wl { pos = 0; addr += u.cl-u.wl; }
+                }
+            }
+            self.fifo.drain(..n*WORDS);
+            remaining -= n;
+            u.k += n as u32;
+            u.words_left -= (n*WORDS) as u32;
+        }
+        self.num = u.n-u.k;
+    }
+
     /// Writes as many vectors as the FIFO's data allows; returns
     /// (progress, finished).
     fn unpack_step(&mut self, vu: &mut Vu) -> (bool, bool) {
         let mut progress = false;
         let bits = vector_bits(self.up.vn, self.up.vl);
+        let plain = self.mode == 0 && !self.up.masked && self.up.cl >= self.up.wl
+            && self.up.wl != 0 && (self.up.vl == 0 || (self.up.vn == 3 && self.up.vl <= 2));
         while self.up.k < self.up.n {
+            if plain && self.up.nbits == 0 && self.fifo.len() >= 4 {
+                let old = self.up.k;
+                match bits {
+                    128 => self.unpack_words::<4>(vu),
+                    96 => self.unpack_words::<3>(vu),
+                    64 => self.unpack_words::<2>(vu),
+                    32 => self.unpack_words::<1>(vu),
+                    _ => unreachable!(),
+                }
+                progress |= old != self.up.k;
+                if self.up.k == self.up.n { break; }
+            }
             let u = self.up;
             let pos = u.k % u.wl;
             let fill = u.cl < u.wl && pos >= u.cl;

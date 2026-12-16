@@ -92,3 +92,5 @@ fn finite_div(sign: u64, e: i32, ma: u64, mb: u64) -> u64 {
     }
     return fround(sign, e, q | select(0lu, 1lu, r != 0lu));
 }
+
+fn project_triangle(w: W3) -> vec3<i32> { return vec3<i32>(0); }

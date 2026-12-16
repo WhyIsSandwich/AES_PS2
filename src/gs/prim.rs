@@ -118,6 +118,10 @@ impl Gs {
     /// Queues a vertex from the current RGBAQ / ST / UV / FOG and the
     /// written XYZ register; `draw` is false for XYZ3 / XYZF3.
     pub(crate) fn vertex_kick(&mut self, reg: u8, data: u64, draw: bool) {
+        self.vertex_with_context(reg, data, draw, None);
+    }
+
+    pub(super) fn vertex_with_context(&mut self, reg: u8, data: u64, draw: bool, ctx: Option<&DrawCtx>) {
         let with_f = matches!(reg, XYZF2 | XYZF3);
         let rgbaq = self.regs[RGBAQ as usize];
         let st = self.regs[ST as usize];
@@ -154,9 +158,8 @@ impl Gs {
         }
         let n = self.vq_len;
         if draw {
-            let attr = self.attr();
-            let ctx = DrawCtx::from_regs(&self.regs, attr);
-            let off = XyOffset::from(self.regs[XYOFFSET_1 as usize + attr.ctxt as usize]);
+            let ctx = ctx.copied().unwrap_or_else(|| DrawCtx::from_regs(&self.regs, self.attr()));
+            let off = XyOffset::from(self.regs[XYOFFSET_1 as usize + ctx.attr.ctxt as usize]);
             let mut pv = self.vq;
             for p in pv.iter_mut().take(n) {
                 p.x -= off.ofx as i32;

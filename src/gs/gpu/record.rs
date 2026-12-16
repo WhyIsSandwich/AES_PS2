@@ -42,6 +42,8 @@ pub const F_MIRROR_V: u32 = 8;
 /// Kernel an op runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kernel {
+    Triangles,
+    Rect,
     Draw,
     Clut,
     Upload,
@@ -177,6 +179,7 @@ impl XferRec {
 
 /// Per-submit output plus the state that carries between submits.
 pub struct Recorder {
+    pub triangle_pass: bool,
     pub prims: Vec<u32>,
     pub ctxs: Vec<u32>,
     pub stream: Vec<u32>,
@@ -206,6 +209,28 @@ pub struct Recorder {
     pub stat_prims: u32,
 }
 
+#[test]
+fn restored_image_carry_precedes_new_words() {
+    for bits in [0,8,16] {
+        let mut gs = Gs::new();
+        gs.xfer.dir = XFER_HOST_TO_LOCAL;
+        gs.xfer.psm = PSMCT24;
+        gs.xfer.w = 32;
+        gs.xfer.h = 1;
+        gs.xfer.nbits = bits;
+        let carry = 0xabcd & ((1u128 << bits)-1);
+        gs.xfer.buf = carry;
+        let mut rec = Recorder::new();
+        rec.reset_from(&gs);
+        let payload = 0x1234_5678_9abc_def0;
+        rec.event(&GsEvent::Image(payload));
+        let x = rec.xfer.as_ref().unwrap();
+        let data = x.words.iter().rev().fold(0u128, |v,&w| (v << 32) | w as u128);
+        assert_eq!(data >> x.start, carry | ((payload as u128) << bits));
+        assert_eq!(x.bits, 64 + bits as u64);
+    }
+}
+
 impl Default for Recorder {
     fn default() -> Self {
         Self::new()
@@ -225,9 +250,41 @@ fn top_left(a: &Vertex, b: &Vertex) -> bool {
     (dy == 0 && dx > 0) || dy < 0
 }
 
+// Inside a triangle Q is a convex combination. For same-sign normal
+// inputs its rounded magnitude cannot leave the vertex range. The GS
+// reciprocal log is monotone there, so just test the two endpoints.
+// Without mipmaps only the sign of LOD determines the filter.
+fn uniform_lod(t: &Tex1, v: &[Vertex; 3]) -> Option<i32> {
+    if t.lcm || (t.mmin < 2 && t.mmin == t.mmag as u32) { return None; }
+    let [a,b,c] = v.each_ref().map(|p| p.q.to_bits());
+    if ((a ^ b) | (a ^ c)) >> 31 != 0 { return None; }
+    let lo = f32::from_bits(a.min(b).min(c) & 0x7fff_ffff);
+    let hi = f32::from_bits(a.max(b).max(c) & 0x7fff_ffff);
+    if !lo.is_normal() || !hi.is_normal() { return None; }
+    let min = crate::gs::tex::lod(t, hi);
+    let max = crate::gs::tex::lod(t, lo);
+    (min == max || (t.mmin < 2 && (min > 0) == (max > 0))).then_some(min)
+}
+
+#[test]
+fn uniform_lod_respects_filter_and_mip_boundaries() {
+    let t = Tex1 { mmag: true, ..Tex1::from(0) };
+    let triangle = |q: [f32; 3]| q.map(|q| Vertex { q, ..Vertex::default() });
+    let small = triangle([0.25, 0.375, 0.5]);
+    assert!(uniform_lod(&t, &small).unwrap() > 0);
+    assert!(uniform_lod(&t, &triangle([-2., -3., -4.])).unwrap() < 0);
+    for q in [4.0, -0.5, 0.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(uniform_lod(&t, &triangle([0.25, q, 0.5])), None);
+    }
+    let mip = Tex1 { mmin: 4, mxl: 3, ..t };
+    assert_eq!(uniform_lod(&mip, &small), None);
+    assert_eq!(uniform_lod(&mip, &triangle([0.5; 3])), Some(16));
+}
+
 impl Recorder {
     pub fn new() -> Recorder {
         Recorder {
+            triangle_pass: false,
             prims: Vec::new(),
             ctxs: Vec::new(),
             stream: Vec::new(),
@@ -273,9 +330,12 @@ impl Recorder {
                 ..Default::default()
             };
             // Carried bits (< one pixel + 64) as the first pending words.
-            let mut b = t.buf;
-            let mut n = t.nbits as u64;
-            r.bits = n;
+            // Right-align the end of the carried stream to a word
+            // boundary so subsequent whole HWREG writes can append.
+            r.bits = t.nbits as u64;
+            r.start = (32 - (t.nbits & 31)) & 31;
+            let mut b = t.buf << r.start;
+            let mut n = t.nbits + r.start;
             while n > 0 {
                 r.words.push(b as u32);
                 b >>= 32;
@@ -300,7 +360,7 @@ impl Recorder {
 
     /// Record one event.
     pub fn event(&mut self, e: &GsEvent) {
-        if !matches!(e, GsEvent::Image(_)) {
+        if !matches!(e, GsEvent::Image(_) | GsEvent::ImageBatch { .. }) {
             self.flush_xfer_pixels();
         }
         match e {
@@ -333,22 +393,23 @@ impl Recorder {
                     _ => {}
                 }
             }
-            GsEvent::Image(d) => {
-                if let Some(x) = self.xfer.as_mut() {
-                    // Append 64 bits after the pending ones.
-                    let at = x.start as u64 + x.bits;
-                    let wi = (at / 32) as usize;
-                    if x.words.len() < wi + 3 {
-                        x.words.resize(wi + 3, 0);
-                    }
-                    let v = (*d as u128) << (at % 32);
-                    x.words[wi] |= v as u32;
-                    x.words[wi + 1] |= (v >> 32) as u32;
-                    x.words[wi + 2] |= (v >> 64) as u32;
-                    x.bits += 64;
-                }
-            }
+            GsEvent::Image(d) => self.append_image(std::slice::from_ref(d)),
+            GsEvent::ImageBatch { words, len } => self.append_image(&words[..*len as usize]),
         }
+    }
+
+    fn append_image(&mut self, data: &[u64]) {
+        let Some(x) = self.xfer.as_mut() else { return };
+        // Input is always whole HWREG writes. A flush drops only whole
+        // u32s, so start + unconsumed bits is still word-aligned, even
+        // when a 24-bit pixel straddles the boundary between submissions.
+        debug_assert_eq!(x.start as u64 + x.bits, 32 * x.words.len() as u64);
+        x.words.reserve(data.len()*2);
+        for &word in data {
+            x.words.push(word as u32);
+            x.words.push((word >> 32) as u32);
+        }
+        x.bits += data.len() as u64 * 64;
     }
 
     /// End of submit: everything pending becomes ops.
@@ -698,7 +759,18 @@ impl Recorder {
         w[34] = area as u32;
         w[35] = (area >> 32) as u32;
         w[36] = prov;
+        // Bits 0..2 are the edge rules. For perspective triangles
+        // reserve bit 3 and the signed upper half for a uniform LOD.
+        if area != 0 && p.ctx.attr.tme && !p.ctx.attr.fst
+            && let Some(lod) = uniform_lod(&p.ctx.tex1, &v)
+        {
+            tl |= 8 | ((lod as u32) << 16);
+        }
         w[37] = tl;
+        // Conservative, scissored bounds in native pixels. The scaled
+        // shader rejects uncovered lanes before interpolating attributes.
+        w[38] = inf.x0 as u32 | ((inf.y0 as u32) << 16);
+        w[39] = inf.x1 as u32 | ((inf.y1 as u32) << 16);
         self.prims.extend_from_slice(&w);
         self.batch.push((idx, [inf.x0, inf.y0, inf.x1, inf.y1]));
         self.stat_prims += 1;
@@ -943,6 +1015,36 @@ impl Recorder {
         self.bz = Pages::default();
     }
 
+    /// Raster order is observable for GS blending and depth. Only submit
+    /// disjoint primitives together. Input winding has been normalized
+    /// and the half-open top-left rule makes edge contact safe.
+    fn independent_triangles(&self) -> bool {
+        if self.k != 4 || self.batch.len() > 32 { return false; }
+        let word = |i: u32| &self.prims[i as usize * PW..][..PW];
+        let outside = |s: &[u32], t: &[u32]| {
+            let at = |w: &[u32], i: usize| (w[4+10*i] as i32 as i64, w[5+10*i] as i32 as i64);
+            (0..3).any(|i| {
+                let (x,y) = at(s,i);
+                let (u,v) = at(s,(i+1)%3);
+                (0..3).all(|j| {
+                    let (a,b) = at(t,j);
+                    (u-x)*(b-y) <= (v-y)*(a-x)
+                })
+            })
+        };
+        for (n,&(i,b)) in self.batch.iter().enumerate() {
+            let p = word(i);
+            if !(3..=5).contains(&p[0]) || b[2] >= 512 || b[3] >= 512
+                || i != self.batch[0].0 + n as u32
+                || [4,5,14,15,24,25].iter().any(|&a| p[a] >= 8192) { return false; }
+            for &(j,c) in &self.batch[..n] {
+                if c[2] < b[0] || b[2] < c[0] || c[3] < b[1] || b[3] < c[1] { continue; }
+                if !outside(p,word(j)) && !outside(word(j),p) { return false; }
+            }
+        }
+        true
+    }
+
     /// Bins the batch into 8 x 8 tiles; one draw op per resolution.
     fn bin(&mut self) {
         self.stat_batches += 1;
@@ -950,8 +1052,27 @@ impl Recorder {
         let tile_rect = |b: &[i32; 4]| (b[0] / TILE, b[1] / TILE, b[2] / TILE, b[3] / TILE);
         // A shared tile rectangle needs only one ordered list. The GPU
         // derives (x,y) from the workgroup index for both resolutions.
-        let rect = tile_rect(&self.batch[0].1);
-        if self.batch.iter().all(|(_, b)| tile_rect(b)==rect) {
+        // Let the shader's native bounds test handle small differences
+        // between overlapping rectangles. Keep sparse lists on the CPU
+        // when this would add more than one eighth extra tile visits.
+        let mut rect = tile_rect(&self.batch[0].1);
+        let mut visits = 0u64;
+        for (_, b) in &self.batch {
+            let (x,y,r,d) = tile_rect(b);
+            visits += ((r-x+1)*(d-y+1)) as u64;
+            rect = (rect.0.min(x),rect.1.min(y),rect.2.max(r),rect.3.max(d));
+        }
+        if self.triangle_pass && visits >= 512 && self.independent_triangles() {
+            for k in [1, self.k] {
+                let mut p = [0;16];
+                p[0] = self.batch[0].0;
+                p[1] = k;
+                self.ops.push(Op { kernel: Kernel::Triangles, p, groups: self.batch.len() as u32 });
+            }
+            return;
+        }
+        let area = ((rect.2-rect.0+1)*(rect.3-rect.1+1)) as u64;
+        if area * self.batch.len() as u64 <= visits + visits / 8 {
             let (x,y,right,bottom)=rect;
             let width=(right-x+1) as u32;
             let ntiles=width*(bottom-y+1) as u32;
@@ -1002,15 +1123,28 @@ impl Recorder {
     }
 
     fn draw_tiles(&mut self, tiles_base:u32, ntiles:u32, width:u32, origin:u32, count:u32) {
+        // Fixed UV rectangles have no perspective interpolation. Bound
+        // both products before selecting the narrow shader, including
+        // the extra native sample used by anchored texture copies.
+        let kernel = if self.batch.iter().all(|&(i,_)| {
+            let p = &self.prims[i as usize * PW..];
+            if p[0] != 6 { return false; }
+            let flags = self.ctxs[p[1] as usize * CW];
+            flags & 2 == 0 || (flags & 16 != 0 && (0..2).all(|a| {
+                let extent = (p[4+a] as i32).abs_diff(p[14+a] as i32) as u64;
+                let uv = p[12+a].abs_diff(p[22+a]) as u64;
+                (extent * self.k as u64 + 16) * uv <= i32::MAX as u64
+            }))
+        }) { Kernel::Rect } else { Kernel::Draw };
         let groups = ntiles;
         self.ops.push(Op {
-            kernel: Kernel::Draw,
+            kernel,
             p: [tiles_base, 1, 0, ntiles, width, origin, count, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             groups,
         });
         if self.k > 1 {
             self.ops.push(Op {
-                kernel: Kernel::Draw,
+                kernel,
                 p: [
                     tiles_base, self.k, 1, ntiles, width, origin, count, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 ],

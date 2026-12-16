@@ -152,6 +152,22 @@ impl Timers {
         Self::default()
     }
 
+    /// Earliest cycle at which counting could raise an interrupt. A wrap
+    /// is a conservative boundary even for compare-only mode. H-BLANK
+    /// ticks and gate transitions have their own video deadlines.
+    pub(crate) fn interrupt_distance(&self) -> u64 {
+        let mut distance = u64::MAX;
+        for t in &self.t {
+            if t.mode & (CMPE | OVFE) == 0 || !t.counting() { continue; }
+            let Some(div) = t.div_ee() else { continue };
+            let count = t.count & 0xffff;
+            let comp = t.comp & 0xffff;
+            let ticks = if comp > count { comp - count } else { 0x10000 - count };
+            distance = distance.min((ticks as u64 * div).saturating_sub(t.frac));
+        }
+        distance
+    }
+
     /// Advances every running BUSCLK-based timer by `ee_cycles`. Returns a
     /// bit mask of timers (bit n = Tn) requesting an interrupt.
     pub fn advance(&mut self, ee_cycles: u64) -> u32 {

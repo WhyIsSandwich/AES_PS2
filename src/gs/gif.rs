@@ -128,7 +128,8 @@ impl Gif {
             FLG_PACKED => {
                 let d = (p.regs >> (p.reg * 4)) as u32 & 15;
                 Self::packed(p, d, q, lo, hi, gs);
-                p.reg = (p.reg + 1) % p.nreg;
+                p.reg += 1;
+                if p.reg == p.nreg { p.reg = 0; }
                 p.left -= 1;
             }
             FLG_REGLIST => {
@@ -143,7 +144,8 @@ impl Gif {
                     if d != DESC_AD && d != DESC_NOP {
                         gs.write_reg(d as u8, data);
                     }
-                    p.reg = (p.reg + 1) % p.nreg;
+                    p.reg += 1;
+                    if p.reg == p.nreg { p.reg = 0; }
                     p.left -= 1;
                 }
             }
@@ -168,6 +170,49 @@ impl Gif {
         } else {
             GifEvent::TagEnd
         }
+    }
+
+    /// Batch complete STQ, [NOP], RGBA, XYZ records on PATH1. There are no
+    /// context writes, SIGNALs or arbitration points inside this run.
+    /// Leave partial records and every other layout to qword().
+    pub(crate) fn vertices(&mut self, data: &[[u32;4]], gs: &mut Gs) -> Option<(usize,GifEvent)> {
+        let p = &mut self.paths[0];
+        if !p.active || p.flg != FLG_PACKED || p.reg != 0 { return None; }
+        match (p.nreg,p.regs & 0xffff) {
+            (3,d) if matches!(d & 0xfff,0x412 | 0x512) => Self::stq::<3>(p,data,gs),
+            (4,0x41f2 | 0x51f2) => Self::stq::<4>(p,data,gs),
+            _ => None,
+        }
+    }
+
+    fn stq<const N:usize>(p:&mut PathState,data:&[[u32;4]],gs:&mut Gs) -> Option<(usize,GifEvent)> {
+        let count = data.len().min(p.left as usize) / N * N;
+        if count < 3*N { return None; }
+        let ctx = super::DrawCtx::from_regs(&gs.regs, gs.attr());
+        let fog = (p.regs >> (4*(N-1))) & 15 == 4;
+        for v in data[..count].chunks_exact(N) {
+            let [s,t,q,_] = v[0];
+            p.q = q;
+            let [r,g,b,a] = v[N-2];
+            let rgba = u32::from_le_bytes([r as u8,g as u8,b as u8,a as u8]);
+            let [x,y,z,w] = v[N-1];
+            let xy = (x & 65535) as u64 | ((y & 65535) as u64) << 16;
+            let draw = w & 0x8000 == 0;
+            let (reg, xyz) = if fog {
+                (if draw { XYZF2 } else { XYZF3 },
+                 xy | (((z >> 4) & 0xffffff) as u64) << 32 | ((w >> 4) as u64) << 56)
+            } else {
+                (if draw { XYZ2 } else { XYZ3 }, xy | (z as u64) << 32)
+            };
+            for (addr, word) in [(ST,s as u64 | (t as u64)<<32),
+                                 (RGBAQ,rgba as u64 | (q as u64)<<32), (reg,xyz)] {
+                gs.log(addr,word);
+                gs.regs[addr as usize] = word;
+            }
+            gs.vertex_with_context(reg,xyz,draw,Some(&ctx));
+        }
+        p.left -= count as u32;
+        Some((count, if p.left == 0 { Self::finish(p) } else { GifEvent::InTag }))
     }
 
     /// One PACKED quadword for descriptor `d`.

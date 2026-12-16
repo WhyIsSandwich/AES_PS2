@@ -761,6 +761,77 @@ fn timer_mode(t: &mut Timers, n: u32, v: u32) {
 }
 
 #[test]
+fn timer_horizon_observes_fraction_wrap_and_gate() {
+    let mut t = Timers::new();
+    assert_eq!(t.interrupt_distance(), u64::MAX);
+    t.write(T_BASE + T_COMP, 3);
+    t.write(T_BASE + T_MODE, CUE | CMPE | 1);
+    assert_eq!(t.advance(31),0);
+    assert_eq!(t.interrupt_distance(),65);
+    assert_eq!(t.advance(64),0);
+    assert_eq!(t.interrupt_distance(),1);
+    assert_eq!(t.advance(1),1);
+    t.write(T_BASE + T_COUNT,0xffff);
+    assert_eq!(t.interrupt_distance(),32);
+    t.write(T_BASE + T_MODE,CUE | OVFE | GATE);
+    t.hblank_start();
+    assert_eq!(t.interrupt_distance(),u64::MAX);
+}
+
+#[cfg(target_arch="x86_64")]
+#[test]
+fn native_clock_stops_before_observing_timer_and_shared_ram() {
+    // The branch exits between service points, immediately followed
+    // by a timer or IOP RAM read. Exercise both partial and full windows.
+    for address in [0xb0000000,0xbc200000] {
+        let run = |enabled| {
+            let mut p = Ps2::new();
+            p.set_recompilers(enabled);
+            p.bus.timers.write(T_BASE + T_COMP, 371);
+            p.bus.timers.write(T_BASE + T_MODE, CUE | CMPE);
+            p.ee.jump(0x80004000);
+            p.ee.gpr[1] = 672;
+            p.ee.gpr[4] = address;
+            for (n,w) in [0x2421ffff,0x1420fffe,0,0x8c820000,0x24430001,0x1000ffff,0]
+                .into_iter().enumerate() {
+                p.bus.write32(0x4000+n as u32*4,w);
+            }
+            p.run_cycles(4137);
+            assert_ne!(p.bus.intc.stat & (1 << INT_TIM0),0);
+            p.save_state()
+        };
+        let a = run(false);
+        let b = run(true);
+        assert!(a == b, "first different byte {:?}", a.iter().zip(&b).position(|(a,b)|a!=b));
+    }
+}
+
+#[cfg(target_arch="x86_64")]
+#[test]
+fn control_edges_observe_timer_deadlines_and_rewrites() {
+    let run = |enabled| {
+        let mut p = Ps2::new();
+        p.set_recompilers(enabled);
+        p.bus.timers.write(T_BASE + T_COMP, 613);
+        p.bus.timers.write(T_BASE + T_MODE, CUE | CMPE);
+        p.ee.jump(0x80004000);
+        for (n, w) in [0x24210001, 0x40817000, 0x0000000f, 0x1000fffc, 0]
+            .into_iter().enumerate() {
+            p.bus.write32(0x4000+n as u32*4, w);
+        }
+        p.run_cycles(1728);
+        p.bus.write32(0x4004, 0x24420003);
+        p.run_cycles(1027);
+        assert!(p.ee.gpr[2] > 0);
+        assert_ne!(p.bus.intc.stat & (1 << INT_TIM0), 0);
+        p.save_state()
+    };
+    let a = run(false);
+    let b = run(true);
+    assert!(a == b, "first different byte {:?}", a.iter().zip(&b).position(|(a,b)|a!=b));
+}
+
+#[test]
 fn timers_count_busclk_and_prescalers() {
     let mut t = Timers::new();
     timer_mode(&mut t, 0, CUE);
@@ -989,6 +1060,31 @@ fn invalid_vifcodes_stall_with_er1() {
 }
 
 #[test]
+fn bulk_unpack_matches_single_word_delivery_across_wrap_and_skip() {
+    for format in [0x60,0x64,0x68,0x6c,0x6d,0x6e] {
+        for cycle in [0x0101,0x0103,0x0307] {
+            for sign in [0,0x4000] {
+                let cmd = vcode(format,37,sign | 1019);
+                let mut slow=VifRig::new(1);
+                let mut fast=VifRig::new(1);
+                let words = vector_bits((format>>2)&3,format&3)*37/32;
+                let data:Vec<_> = (0..words).map(|w|w.wrapping_mul(0xace59877)).collect();
+                for rig in [&mut slow,&mut fast] {
+                    rig.feed(&[vcode(CMD_STCYCL,0,cycle),cmd]);
+                }
+                for chunk in data.chunks(19) {
+                    fast.feed(chunk);
+                    for w in chunk {slow.feed(&[*w]);}
+                    assert_eq!(fast.vif,slow.vif);
+                    assert_eq!(fast.vu.data,slow.vu.data);
+                }
+                assert!(fast.vif.idle());
+            }
+        }
+    }
+}
+
+#[test]
 fn unpack_skipping_and_filling_writes() {
     let mut r = VifRig::new(0);
     r.feed(&[vcode(CMD_STCYCL, 0, 4 | 2 << 8), vcode(0x6C, 4, 0)]);
@@ -1133,6 +1229,23 @@ fn vif1_double_buffer_and_flg() {
     let mut v0 = VifRig::new(0);
     v0.feed(&[vcode(CMD_BASE, 0, 0x10), vcode(0x6C, 1, 0x8001), 1, 2, 3, 4]);
     assert_eq!(v0.qw(1), [1, 2, 3, 4]);
+}
+
+#[test]
+fn incomplete_vif_payload_sleeps_until_data_arrives() {
+    let mut r = VifRig::new(1);
+    r.vu.start(0);
+    r.feed(&[vcode(CMD_MPG, 1, 0)]);
+    assert!(!r.vif.no_work(), "a wait can finish without new FIFO data");
+    r.vu.force_break();
+    r.run();
+    assert!(!r.vif.idle(), "the command is still visible to STAT");
+    assert!(r.vif.no_work());
+    r.vif.push_tag([0, 0, 0x11223344, 0x55667788]);
+    assert!(!r.vif.no_work());
+    r.run();
+    assert!(r.vif.idle());
+    assert_eq!(r.vu.micro[..8], 0x5566778811223344u64.to_le_bytes());
 }
 
 #[test]
@@ -1484,6 +1597,7 @@ fn sif_registers_set_and_clear_from_each_side() {
 
 fn iop_ctx<'a>(sif: &'a mut Sif, pads: &'a mut [Pad; 2]) -> IopCtx<'a> {
     IopCtx {
+        ee_ram: &[],
         sif,
         rom: &[],
         rom1: &[],
@@ -1558,6 +1672,59 @@ fn sif0_carries_iop_data_into_ee_memory() {
     assert_eq!(get_qw(&b.ram, 0x5000), data(42));
     assert!(!b.dmac.ch[CH_SIF0].running());
     assert_ne!(b.dmac.stat & 1 << CH_SIF0, 0);
+}
+
+#[cfg(target_arch="x86_64")]
+#[test]
+fn idle_window_is_bounded_by_timer_and_pending_io() {
+    let mut iop=RealIop::new();
+    iop.set_recompiler(true);
+    iop.cpu.pc=0x1000;
+    iop.cpu.next_pc=0x1004;
+    iop.hw.ram[0x1000..0x1004].copy_from_slice(&0x1000ffffu32.to_le_bytes());
+    iop.hw.timers[0].target=45;
+    iop.hw.timers[0].mode=TM_IRQ_TARGET;
+    assert_eq!(iop.idle_cycles(),45);
+    iop.hw.timers_advance(32);
+    assert_eq!(iop.idle_cycles(),13);
+    iop.hw.intc.ctrl=1;
+    iop.hw.intc.mask=1<<IOP_INT_RTC0;
+    iop.hw.timers_advance(16);
+    assert_eq!(iop.idle_cycles(),0);
+    iop.hw.intc.stat=0;
+    iop.hw.ram[0x1004]=1;
+    assert_eq!(iop.idle_cycles(),0);
+}
+
+#[cfg(target_arch="x86_64")]
+#[test]
+fn scheduled_idle_clock_flushes_before_timer_or_code_change() {
+    let mut iop=RealIop::new();
+    let mut sif=Sif::new();
+    let mut pads=[Pad::new(),Pad::new()];
+    let mut cd=crate::cdvd::Cdvd::default();
+    cd.advance(0,None);
+    let mut ctx=iop_ctx(&mut sif,&mut pads);
+    ctx.cdvd=Some(&mut cd);
+    iop.set_recompiler(true);
+    iop.cpu.pc=0x1000;
+    iop.cpu.next_pc=0x1004;
+    iop.hw.ram[0x1000..0x1004].copy_from_slice(&0x1000ffffu32.to_le_bytes());
+    iop.hw.timers[0].target=45;
+    iop.hw.timers[0].mode=TM_IRQ_TARGET;
+    for end in [15,32] {
+        iop.scheduled(end,&mut ctx);
+        assert_eq!(iop.cpu.cycles,end);
+        assert_eq!(iop.idle_cycles(),45-end);
+    }
+    iop.scheduled(48,&mut ctx);
+    assert_eq!(iop.hw.timers[0].count,48);
+    assert_ne!(iop.hw.intc.stat & (1<<IOP_INT_RTC0),0);
+    iop.scheduled(64,&mut ctx);
+    iop.hw.ram[0x1000..0x1004].fill(0);
+    iop.scheduled(68,&mut ctx);
+    assert_eq!(iop.hw.timers[0].count,68);
+    assert_eq!(iop.cpu.pc,0x1010);
 }
 
 #[test]
@@ -1680,6 +1847,80 @@ fn vif1_samples_short_packets_before_the_ee_reuses_the_buffer() {
     p.bus.write32(PROG + 64 * 4, 0xac200000); // sw zero,0(r1)
     p.run_cycles(128);
     assert_eq!(p.bus.read32(0x2000), 0);
+    assert_eq!(p.bus.vif1.mark, 0x1234);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn sleeping_sif0_preserves_state_during_vector_iop_overlap() {
+    fn run(threaded: bool) -> Vec<u8> {
+        let mut p = Ps2::new();
+        p.set_recompilers(true);
+        p.vu_worker = threaded.then(|| crate::vujit::Worker::open().unwrap());
+        for (i, pair) in p.bus.vu1.micro.chunks_exact_mut(8).take(260).enumerate() {
+            let upper = if i == 256 { NOPU | E_BIT } else { NOPU };
+            pair[..4].copy_from_slice(&NOPL.to_le_bytes());
+            pair[4..].copy_from_slice(&upper.to_le_bytes());
+        }
+        p.bus.vu1.start(0);
+        p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+        start(&mut p.bus, CH_SIF0, MOD_CHAIN << 2);
+        p.ee.jump(0x8000_0000 | PROG);
+        p.run_cycles(512);
+        assert!(p.bus.dmac.ch[CH_SIF0].running());
+        assert!(!p.bus.vu1.running());
+        p.save_state()
+    }
+    assert!(run(true) == run(false));
+}
+
+#[test]
+fn vif1_burst_matches_single_slots_across_wrap_and_partial_fifo() {
+    for base in [0x8000_3fc0, crate::bus::RAM_MASK - 63] {
+        let mut b = dma_bus();
+        let mut spr = vec![0; 16384];
+        for i in 0..20 {
+            b.dma_write(&mut spr, base + i * 16, [i, i + 1, i + 2, i + 3]);
+        }
+        b.vif1.push_tag([0, 0, 123, 456]);
+        b.dmac.write(CH_BASE[CH_VIF1] + MADR, base);
+        b.dmac.write(CH_BASE[CH_VIF1] + QWC, 20);
+        start(&mut b, CH_VIF1, CHCR_DIR);
+        assert_eq!(b.dma_run(&mut spr, 7), 7);
+        assert_eq!(b.dma_run(&mut spr, 32), 8);
+        assert_eq!(b.dmac.ch[CH_VIF1].qwc, 5);
+        assert_eq!(b.dmac.ch[CH_VIF1].madr, base + 15 * 16);
+        assert_eq!(b.vif1.fifo.pop_front(), Some(123));
+        assert_eq!(b.vif1.fifo.pop_front(), Some(456));
+        for i in 0..15 {
+            for j in 0..4 { assert_eq!(b.vif1.fifo.pop_front(), Some(i + j)); }
+        }
+        assert_eq!(b.dma_run(&mut spr, 32), 5);
+        assert!(!b.dmac.ch[CH_VIF1].running());
+    }
+}
+
+#[test]
+fn vif1_blocked_payload_wakes_when_vector_finishes() {
+    let mut p = Ps2::new();
+    for (i, pair) in p.bus.vu1.micro.chunks_exact_mut(8).take(260).enumerate() {
+        let upper = if i == 256 { NOPU | E_BIT } else { NOPU };
+        pair[..4].copy_from_slice(&NOPL.to_le_bytes());
+        pair[4..].copy_from_slice(&upper.to_le_bytes());
+    }
+    p.bus.vu1.start(0);
+    p.bus.vif1.push([vcode(CMD_FLUSHE, 0, 0), 0, 0, 0]);
+    while p.bus.vif1.can_accept() { p.bus.vif1.push([0;4]); }
+    put_qw(&mut p.bus.ram, 0x2000, [vcode(CMD_MARK, 0, 0x1234), 0, 0, 0]);
+    p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+    p.bus.dmac.write(CH_BASE[CH_VIF1] + MADR, 0x2000);
+    p.bus.dmac.write(CH_BASE[CH_VIF1] + QWC, 1);
+    start(&mut p.bus, CH_VIF1, CHCR_DIR);
+    p.ee.jump(0x8000_0000 | PROG);
+    p.run_cycles(160);
+    assert!(p.bus.vif1_payload_blocked());
+    assert_eq!(p.bus.vif1.mark, 0);
+    p.run_cycles(200);
     assert_eq!(p.bus.vif1.mark, 0x1234);
 }
 
@@ -2219,6 +2460,27 @@ fn gpu_scale_changes_live_between_frames() {
         assert_eq!((w, h), (640 * k, 448 * k), "{k}x");
         assert!(g.native_preview() == sw.native_preview(), "{k}x preview");
         assert!(g.save_state() == sw.save_state(), "{k}x state");
+    }
+}
+
+#[test]
+fn queued_display_drains_before_scale_change_and_state_readback() {
+    let Some([mut sw, _, mut g]) = three_renderers(true) else { return };
+    g.set_lazy_present(true);
+    for scale in [4, 1, 3] {
+        for _ in 0..3 {
+            sw.run_frame();
+            g.run_frame();
+        }
+        g.set_scale(scale);
+        assert!(g.save_state() == sw.save_state(), "readback after resize");
+        g.set_lazy_present(false);
+        sw.run_frame();
+        g.run_frame();
+        let (_, w, h) = g.framebuffer();
+        assert_eq!((w, h), (640 * scale as usize, 448 * scale as usize));
+        assert!(g.native_preview() == sw.native_preview());
+        g.set_lazy_present(true);
     }
 }
 

@@ -159,6 +159,16 @@ impl IopKernel {
                 if let Some(sid) = Self::builtin_sd(sd) {
                     self.builtin_call(sid, h[4..14].to_vec(), ctx);
                 } else if let Some(si) = self.k.servers.iter().position(|s| s.sd == sd) {
+                    // Preserve the module's binding, buffer and initialization,
+                    // including clients already bound in older snapshots.
+                    let s = &self.k.servers[si];
+                    if s.sid == crate::iop_hle::SID_MC && !matches!(h[8], 0xfe | 0x70)
+                        && self.iop.hw.sio2.cards.iter().any(Option::is_some)
+                    {
+                        let send = self.rbytes(s.buf, (h[9] as usize).min(KBUF_SIZE as usize));
+                        self.mc_call(&h[4..14], &send, ctx);
+                        return;
+                    }
                     if self.trace {
                         eprintln!(
                             "iopk rpc {:08X} (module) fn {:#x} send {} recv {:08X}+{} @{}",
@@ -478,7 +488,10 @@ impl IopKernel {
         mut data: Vec<u8>,
         extra: Vec<(u32, Vec<u8>)>,
     ) {
-        let (sd, buf) = Self::builtin_server(sid).unwrap_or((0, 0));
+        let (sd, buf) = self.k.servers.iter()
+            .find(|s| sid == crate::iop_hle::SID_MC && s.sid == sid && s.sd == h[9])
+            .map(|s| (s.sd, s.buf))
+            .or_else(|| Self::builtin_server(sid)).unwrap_or((0, 0));
         let (recv, rsize) = (h[6], h[7]);
         let mut blocks = extra;
         if rsize > 0 && recv != 0 {

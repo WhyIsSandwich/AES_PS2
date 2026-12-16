@@ -3,19 +3,50 @@
 //! faults are checked before entry. MMIO and exceptional instructions run
 //! through the interpreter, including branches with unsafe delay slots.
 use crate::bus::{Bus, RAM_MASK, RAM_WINDOW_END, ROM_BASE};
-use aruanps2_ee::{Ee, Inst, Op, decode};
+use aruanps2_ee::{Ee, EeRegs, Inst, Op, decode};
+
+// The generated EE entry sees one exclusive register file. Derive
+// displacements from the actual layout, including fields before GPRs.
+macro_rules! ee_offset {
+    ($field:ident) => {
+        std::mem::offset_of!(EeRegs, $field) as i32 - std::mem::offset_of!(EeRegs, gpr) as i32
+    };
+}
+const FPR:i32 = ee_offset!(fpr);
+const ACC:i32 = ee_offset!(acc);
+const FCR:i32 = ee_offset!(fcr31);
+const HI:i32 = ee_offset!(hi);
+const LO:i32 = ee_offset!(lo);
 use dynasmrt::{
     AssemblyOffset, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm, VecAssembler, x64::X64Relocation, mmap::MutableBuffer,
 };
 mod alloc;
+mod chain;
 const SIZE: usize = 8192;
 const WAYS: usize = 4;
-const MAX: usize = 24;
+const VISITS: usize = 1 << 18;
+const ADMIT: u8 = 16;
+const EE_HOT: u8 = 4;
+
+#[inline]
+fn visit_index(pc: u32) -> usize {
+    ((pc >> 2) ^ (pc >> 20)) as usize & (VISITS - 1)
+}
+
+#[inline]
+fn cache_index(pc: u32) -> usize {
+    ((pc >> 2) ^ (pc >> 15)) as usize & (SIZE - 1)
+}
+// One bit per possible internal EE branch exit. Keep the IOP's shorter
+// window since its delayed loads use a separate issue model.
+const MAX: usize = 40;
+const IOP_MAX: usize = 24;
 struct Access {
     base: u8,
     offset: u32,
     size: u8,
     span: u16,
+    step: i16,
     store: bool,
 }
 #[derive(Default)]
@@ -28,6 +59,8 @@ struct Prefix {
 // A slab is writable only during compilation, never during execution.
 use std::sync::Arc;
 struct Native {
+    // Host address of the optional guarded entry in this same slab.
+    link: usize,
     slab: usize,
     offset: AssemblyOffset,
     _lease: Arc<()>,
@@ -37,7 +70,7 @@ struct Slab {
     lease: Arc<()>,
 }
 #[derive(Default)]
-struct Arena { slabs: Vec<Slab>, current: usize }
+struct Arena { driver: Option<Native>, links_lost:bool, slabs: Vec<Slab>, current: usize }
 impl Arena {
     fn install(&mut self, bytes: Vec<u8>) -> Option<Native> {
         const SIZE: usize = 16384;
@@ -57,6 +90,11 @@ impl Arena {
         };
         self.current = index;
         let slab = &mut self.slabs[index];
+        // A failed protection change can invalidate cached entry pointers.
+        // Fall back to offset-based lookup permanently in that case.
+        let old=slab.code.as_ref().map(|b|b.as_ptr());
+        let lost=self.links_lost;
+        self.links_lost=true;
         let mut buf = match slab.code.take() {
             Some(code) => code.make_mut().ok()?,
             None => MutableBuffer::new(SIZE.max(bytes.len())).ok()?,
@@ -65,7 +103,8 @@ impl Arena {
         buf.set_len(start + bytes.len());
         buf[start..].copy_from_slice(&bytes);
         slab.code = Some(buf.make_exec().ok()?);
-        Some(Native { slab: index, offset: AssemblyOffset(start), _lease: slab.lease.clone() })
+        self.links_lost=lost || old.is_some_and(|p|p!=slab.code.as_ref().unwrap().as_ptr());
+        Some(Native { link:0, slab: index, offset: AssemblyOffset(start), _lease: slab.lease.clone() })
     }
 
     #[inline]
@@ -75,18 +114,55 @@ impl Arena {
 }
 #[derive(Clone,Copy)]
 enum Timed {
-    Multiply { pipe: usize, write: bool },
+    HiLo { pipe: usize, latency: u64 },
+    Divider(u32),
     Cop0 { rd: usize, word: u32 },
 }
+type Code = unsafe extern "win64" fn(*mut u128, usize, *const *mut u8, u32, *mut [u32; 4],u32) -> u64;
+
+#[inline(always)]
+fn issued(packed:u64, loops:u32, count:u32) -> u32 {
+    // Bit 63 signals a nullified branch-likely delay slot.
+    let remaining = (packed >> 32) as u32;
+    let completed = (loops - (remaining & 0xffff)) * count;
+    // The taken edge of a linked conditional retires just the
+    // prefix and delay slot. Its target uses the same event budget
+    // and the usual fetch, register and memory guards.
+    if remaining & 0x4000_0000 != 0 {
+        completed + ((remaining >> 16) & 0xff) - 1
+    } else {
+        completed - (remaining >> 31)
+    }
+}
+
+#[cfg(feature = "jit-metrics")]
+impl NativeStats {
+    fn record(&mut self, block:&Block, ran:u32, loops:u32) {
+        self.calls += 1;
+        self.issued += ran as u64;
+        self.linked += block.linked as u64;
+        self.memory += (!block.access.is_empty()) as u64;
+        self.repeated += (loops > 1) as u64;
+    }
+}
+
 struct Block {
+    // Optional direct continuation. Source bytes before and after the
+    // delay slot live on independently translated guest pages.
+    continuation: Option<(usize,u32)>,
+    scalar: bool,
+    // Split a hot basic block once if its speculative tail requires MMIO.
+    split_checked: bool,
     timed: Option<(u32,Timed)>,
     prefixes: Vec<Prefix>,
     code: Option<Native>,
     words: Vec<u8>,
     access: Vec<Access>,
     repeat: bool,
+    #[cfg_attr(not(any(test,feature="jit-metrics")), allow(dead_code))]
     linked: bool,
     loop_base: Option<(usize, u32)>,
+    stream: bool,
     fpu: bool,
     fpu_dependencies: u32,
     vu: bool,
@@ -94,10 +170,13 @@ struct Block {
     upper: Vec<aruanps2_vu::Macro>,
 }
 #[derive(Default)]
+#[repr(C)]
 struct Entry {
     pc: u32,
     hot: u8,
+    link: usize,
     block: Option<Box<Block>>,
+    stamps: [u64;2],
 }
 // Auto constructs the game before retiring the firmware machine.
 // Separate CPU arenas prevent the game from evicting firmware on stop.
@@ -105,6 +184,7 @@ struct Entry {
 // A matching PC is only a hint. Every entry still passes its code guard.
 type Spill = std::collections::HashMap<u32,Entry>;
 struct Warm {
+    visits: Box<[u8]>,
     arena: Arena,
     entries: Box<[Entry]>,
     spill: Spill,
@@ -116,13 +196,33 @@ static IOP: Pool = Pool::new(None);
 static BIOS_IOP: Pool = Pool::new(None);
 const SPILL_MAX: usize = 32768;
 
+#[cfg(feature = "jit-metrics")]
+#[derive(Default)]
+struct NativeStats {
+    // Successful Rust entries, including a single entry for each native chain.
+    calls: u64,
+    issued: u64,
+    linked: u64,
+    windows: u64,
+    extended: u64,
+    crossed: u64,
+    memory: u64,
+    fallback: u64,
+    repeated: u64,
+}
+
 #[derive(Default)]
 struct Stats {
+    #[cfg(feature = "jit-metrics")]
+    native: NativeStats,
     compiled: u64,
     elapsed: std::time::Duration,
     restored: usize,
 }
 pub struct Cache {
+    // Cold PCs should not displace executable blocks. Use a compact
+    // saturating admission table before spending a way on a new address.
+    visits: Box<[u8]>,
     pool: Option<&'static Pool>,
     spill: Spill,
     stats: Option<Stats>,
@@ -134,13 +234,15 @@ pub struct Cache {
 // guard, while still catching self-modification and page remaps.
 #[inline(always)]
 fn unchanged(bytes: &[u8], words: &[u8]) -> bool {
-    match words.len() {
-        4 => bytes.get(..4) == Some(words),
-        8 => bytes.get(..8) == Some(words),
-        12 => bytes.get(..12) == Some(words),
-        16 => bytes.get(..16) == Some(words),
-        _ => bytes.starts_with(words),
-    }
+    if words.len() > bytes.len() { return false; }
+    // Two overlapping reads check all bytes without a size-dependent
+    // jump table or reading past the translated page.
+    let n=words.len();
+    if (8..=16).contains(&n) {
+        bytes[..8]==words[..8] && bytes[n-8..n]==words[n-8..]
+    } else if (17..=32).contains(&n) {
+        bytes[..16]==words[..16] && bytes[n-16..n]==words[n-16..]
+    } else { bytes.starts_with(words) }
 }
 impl Drop for Cache {
     fn drop(&mut self) {
@@ -151,6 +253,12 @@ impl Drop for Cache {
         }
         count += self.spill.len();
         if let Some(stats) = &self.stats {
+            #[cfg(feature = "jit-metrics")]
+            if stats.native.calls != 0 {
+                eprintln!("EE native calls={} issued={} linked={} memory={} repeated={} windows={} eligible={} crossed={} fallback={}",
+                    stats.native.calls,stats.native.issued,stats.native.linked,stats.native.memory,stats.native.repeated,stats.native.windows,
+                    stats.native.extended,stats.native.crossed,stats.native.fallback);
+            }
             eprintln!("{} JIT restored={} compiled={} translation_ms={:.2} retained={} spill={} slabs={}",
                 if std::ptr::eq(pool,&EE) {"EE"} else if std::ptr::eq(pool,&BIOS_EE) {"BIOS-EE"} else if std::ptr::eq(pool,&BIOS_IOP) {"BIOS-IOP"} else {"IOP"}, stats.restored,
                 stats.compiled,stats.elapsed.as_secs_f64()*1000.,count,self.spill.len(),self.arena.slabs.len());
@@ -158,7 +266,7 @@ impl Drop for Cache {
         // Never let an empty temporary machine displace a useful arena.
         // Cap retained executable memory at 32 MiB per processor.
         if count == 0 || self.arena.slabs.len() > 2048 { return; }
-        let warm = Warm { arena:std::mem::take(&mut self.arena),
+        let warm = Warm { visits: std::mem::take(&mut self.visits), arena:std::mem::take(&mut self.arena),
             entries:std::mem::take(&mut self.entries), spill:std::mem::take(&mut self.spill) };
         if let Ok(mut idle) = pool.lock() {
             let previous = idle.replace(warm);
@@ -186,7 +294,7 @@ impl Cache {
             if let Some(s) = &mut stats {
                 s.restored = w.entries.iter().filter(|e|e.block.is_some()).count()+w.spill.len();
             }
-            return Self { arena:w.arena,entries:w.entries,spill:w.spill,enabled:true,pool:Some(pool),stats };
+            return Self { visits: w.visits, arena:w.arena,entries:w.entries,spill:w.spill,enabled:true,pool:Some(pool),stats };
         }
         let mut c = Self::new();
         c.pool = Some(pool);
@@ -200,6 +308,7 @@ impl Cache {
     }
     pub fn new() -> Self {
         Self {
+            visits: vec![0; VISITS].into_boxed_slice(),
             pool:None, spill:Spill::new(), stats:None,
             arena: Arena::default(),
             entries: (0..SIZE * WAYS).map(|_| Entry::default()).collect(),
@@ -210,7 +319,7 @@ impl Cache {
     // table discarded native code whenever two hot loops shared a slot.
     #[inline]
     fn slot(&mut self, pc: u32) -> usize {
-        let slot = ((pc >> 2) ^ (pc >> 15)) as usize & (SIZE - 1);
+        let slot = cache_index(pc);
         if self.entries[slot].pc != pc {
             self.promote(slot, pc);
         }
@@ -251,13 +360,27 @@ impl Cache {
     /// the next instruction needs the interpreter, even if an earlier
     /// part of this chain ran natively. Avoid looking up that PC twice.
     #[inline]
+    #[cfg(test)]
     pub fn run_slice(&mut self, cpu: &mut Ee, b: &mut Bus, end: u64) -> bool {
+        let mut horizon = end;
+        self.run_window(cpu, b, end, &mut horizon)
+    }
+
+    /// Only private, unit-cost operations may straddle a service point.
+    /// The caller catches the IOP up before any shared access can issue.
+    #[inline]
+    pub fn run_window(&mut self, cpu: &mut Ee, b: &mut Bus, end: u64, horizon: &mut u64) -> bool {
         if !self.enabled || cpu.in_delay {
             return false;
         }
+        #[cfg(feature = "jit-metrics")]
+        if let Some(stats) = self.stats.as_mut().map(|s| &mut s.native) {
+            stats.windows += 1;
+            stats.extended += (*horizon > end) as u64;
+        }
         // RAM-only blocks cannot change interrupt inputs or coprocessor
         // access. Share one timer budget and retire once per uninterrupted
-        // chain. Recheck code bytes and data addresses on every entry.
+        // chain. Data addresses are checked before every native call.
         let mut pc = cpu.pc;
         // Only RAM/register operations can chain, so a translation is
         // stable until we exit to the interpreter or scheduler.
@@ -269,15 +392,114 @@ impl Cache {
         // Every memory operand consumes one preflight slot in program
         // order. Native code never reads the unused tail of this array.
         let mut offsets = [std::mem::MaybeUninit::<*mut u8>::uninit(); MAX];
+        let mut attempt=true;
         'blocks: loop {
-            let slot = self.slot(pc);
+            // Every dispatch path, including a return from a native chain,
+            // must yield before executing a built-in kernel trampoline.
+            // A chain can arrive here with a nonzero budget from its caller.
+            if pc & 0xffff_e000 == 0x8000_0000 && b.hle.is_some() { break; }
+            let slot = cache_index(pc);
+            if self.entries[slot].pc != pc {
+                let key = visit_index(pc);
+                if self.visits[key] < ADMIT {
+                    self.visits[key] += 1;
+                    break 'blocks;
+                }
+                self.promote(slot, pc);
+            }
+            if attempt && self.entries[slot].link!=0 && !self.arena.links_lost
+                && b.ram.len()>=crate::bus::RAM_SIZE {
+                if self.arena.driver.is_none() {
+                    self.arena.driver=chain::driver(&mut self.arena);
+                    if self.arena.driver.is_none(){self.arena.links_lost=true;}
+                    continue;
+                }
+                if ran_total==0 {
+                    let mut limit=*horizon-cpu.cycles;
+                    if let Some(h)=&b.hle {limit=limit.min(h.block_budget(cpu));}
+                    budget=cpu.block_budget(b.intc.int0(),b.dmac.int1(),limit);
+                }
+                if budget<2 {break;}
+                let Some(ptr)=self.arena.address(self.arena.driver.as_ref().unwrap()) else {break};
+                let regs=std::ptr::addr_of_mut!(cpu.r).wrapping_byte_add(std::mem::offset_of!(EeRegs,gpr)).cast();
+                let extra=chain::Banks {
+                    scratch:cpu.scratchpad.as_mut_ptr(),
+                    trace:b.trace.is_some() || (*horizon > end && b.vu1.running()),
+                    intc:&raw const b.intc.stat,
+                    vif:&raw const b.dmac.ch[crate::dmac::CH_VIF1].chcr,
+                    gif:&raw const b.dmac.ch[crate::dmac::CH_GIF].chcr,
+                    tag:&raw const b.dmac.ch[crate::dmac::CH_GIF].tadr,
+                };
+                let (pages,mask)=cpu.native_mapping();
+                let vector=cpu.cop0[aruanps2_ee::reg::STATUS] & aruanps2_ee::status::CU2 != 0
+                    && !b.vu0.running();
+                let mode=mask as u32 | ((cpu.block_fpu_ready() as u32)<<8) | ((vector as u32)<<9);
+                // SAFETY: The first cache way owns all live link targets.
+                // No entry, slab, or mapping can move during native execution.
+                // Each target guards both its code and all RAM accesses before
+                // modifying state. A miss returns at the unexecuted instruction.
+                let packed=unsafe {
+                    let enter:chain::Run=std::mem::transmute(ptr);
+                    enter(regs,b.ram.jit_ptr(),self.entries.as_ptr(),pages.as_ptr(),pc,budget,mode,b.ram.stamps(),b.vu0.vf.as_mut_ptr(),&extra)
+                };
+                let left=(packed>>32) as u32;
+                let ran=budget-left;
+                if ran!=0 {
+                    #[cfg(feature="jit-metrics")]
+                    if let Some(s)=self.stats.as_mut() {
+                        s.native.calls+=1;
+                        s.native.issued+=ran as u64;
+                    }
+                    pc=packed as u32;
+                    // The native path may have skipped the first translation
+                    // entirely and returned on the adjacent virtual page.
+                    last_va=pc ^ 4096;
+                    ran_total+=ran;
+                    budget=left;
+                    if budget<2 {break;}
+                    attempt=false;
+                    continue;
+                }
+            }
+            attempt=true;
             let e = &mut self.entries[slot];
-            if e.hot < 12 {
+            if e.hot < EE_HOT {
                 e.hot += 1;
                 break 'blocks;
             }
             if e.hot == 255 {
-                break 'blocks;
+                // A short control edge need not unwind the entire native
+                // window. Re-fetch the live word even for a negative cache
+                // entry so self-modifying code never executes stale data.
+                if pc & 3 != 0 || b.trace.is_some() { break; }
+                let Some((pa,false)) = cpu.native_address(pc,false) else { break };
+                let bytes = if pa < RAM_WINDOW_END {
+                    b.ram.get((pa & RAM_MASK) as usize..)
+                } else if (ROM_BASE..=0x1fff_ffff).contains(&pa) {
+                    b.rom.get((pa-ROM_BASE) as usize..)
+                } else { None };
+                let Some(bytes) = bytes.filter(|x|x.len()>=4) else {break};
+                let w = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                if !matches!(w>>26,0|9|16) {break;}
+                let nop = pc & 4095 < 4092 && bytes.get(4..8)==Some(&[0;4]);
+                if ran_total!=0 {
+                    b.now=cpu.cycles+(ran_total+stalls) as u64-1;
+                    cpu.retire_timed_block(ran_total,ran_total+stalls,pc);
+                    ran_total=0;
+                    stalls=0;
+                }
+                if cpu.cycles>=end {return true;}
+                let mut limit=*horizon-cpu.cycles;
+                if let Some(h)=&b.hle {limit=limit.min(h.block_budget(cpu));}
+                budget=cpu.block_budget(b.intc.int0(),b.dmac.int1(),limit);
+                let before=cpu.cycles;
+                if !cpu.native_control(w,nop,b.dmac.cpcond0(),budget){return false;}
+                b.now=cpu.cycles-1;
+                if cpu.cycles>=end || cpu.cycles==before {return true;}
+                pc=cpu.pc;
+                last_va=pc^4096;
+                budget=0;
+                continue;
             }
             let a = if (pc ^ last_va) < 4096 {
                 last_pa | (pc & 4095)
@@ -291,6 +513,7 @@ impl Cache {
                 break 'blocks;
             }
             let len = ((4096 - (pc & 4095)) as usize).min(MAX * 4);
+            let ram_base = b.ram.jit_ptr();
             let bytes = if a < RAM_WINDOW_END {
                 let i = (a & RAM_MASK) as usize;
                 b.ram.get(i..i + len)
@@ -302,16 +525,51 @@ impl Cache {
             };
             let Some(bytes) = bytes else { break };
             if e.block.is_none() {
-                e.block = measured(&mut self.stats,&mut self.arena,pc, bytes, false).map(Box::new);
+                self.visits[visit_index(pc)] = ADMIT;
+                let ordinary = measured(&mut self.stats,&mut self.arena,pc, bytes, false);
+                e.block = ordinary.map(|head| {
+                    if let Some(mut joined) = join_call(&mut self.arena,cpu,b,pc,&head) {
+                        // Retain the already compiled caller when the next
+                        // event leaves no budget for its continuation.
+                        let n = head.words.len()/4;
+                        joined.prefixes.resize_with(n-1, Prefix::default);
+                        joined.prefixes[n-2] = Prefix { hits:64, native:Some(Box::new(head)) };
+                        Box::new(joined)
+                    } else { Box::new(head) }
+                });
+                e.link=e.block.as_ref().and_then(|b|b.code.as_ref()).map_or(0,|c|c.link);
                 if e.block.is_none() {
                     e.hot = 255;
                     break 'blocks;
                 }
             }
             let block = e.block.as_deref_mut().unwrap();
-            if !unchanged(bytes,&block.words) {
-                *e = Entry::default();
-                break 'blocks;
+            // Each physical page has a unique nonzero version until the
+            // next write. A remap, alias store or restore forces comparison.
+            // ROM uses the byte check because the host can replace it.
+            let stamp=if a<RAM_WINDOW_END {b.ram.protect(a)} else {0};
+            if stamp==0 || stamp!=e.stamps[0] {
+                let head=block.continuation.map_or(block.words.len(),|(n,_)|n*4);
+                if !unchanged(bytes,&block.words[..head]) {
+                    *e=Entry::default();
+                    break 'blocks;
+                }
+                e.stamps[0]=stamp;
+            }
+            let mut other_page=u32::MAX;
+            if let Some((n,target))=block.continuation {
+                let Some((pa,tail))=call_target(cpu,b,target) else {break};
+                let stamp=if pa<RAM_WINDOW_END {
+                    other_page=(pa & RAM_MASK)>>12;
+                    b.ram.protect(pa)
+                } else {0};
+                if stamp==0 || stamp!=e.stamps[1] {
+                    if !unchanged(tail,&block.words[n*4..]) {
+                        *e=Entry::default();
+                        break 'blocks;
+                    }
+                    e.stamps[1]=stamp;
+                }
             }
             let count = (block.words.len() / 4 - block.upper.len()) as u32;
             if block.interlock && b.vu0.running() { break; }
@@ -322,17 +580,84 @@ impl Cache {
                 break 'blocks;
             }
             if ran_total == 0 {
-                let mut limit = end - cpu.cycles;
+                let mut limit = *horizon - cpu.cycles;
                 if let Some(h) = &b.hle {
                     limit = limit.min(h.block_budget(cpu));
                 }
                 budget = cpu.block_budget(b.intc.int0(), b.dmac.int1(), limit);
+            }
+            // The common successor has no timing, prefix or iteration
+            // bookkeeping. Preflight RAM operands before entering native
+            // code. Device accesses fall through to the full decoder.
+            if block.scalar && budget >= count {
+                let mut direct = std::ptr::null_mut();
+                let mut ready = true;
+                for (dst,m) in offsets.iter_mut().zip(&block.access) {
+                    let va=cpu.gpr32(m.base as usize).wrapping_add(m.offset);
+                    let va=if m.size==16 {va & !15} else {va};
+                    let Some((pa,spr)) = cpu.native_address(va,m.store) else { break 'blocks };
+                    let off=pa & RAM_MASK;
+                    if pa >= RAM_WINDOW_END || spr {
+                        if !spr && m.store && !block.split_checked {
+                            block.split_checked = true;
+                            // The whole path was guarded before entry. Compile a
+                            // shorter, independently valid path to avoid retrying
+                            // the same device guard at each preceding instruction.
+                            if let Some(short) = before_store(&mut self.arena, pc, block) {
+                                e.link = short.code.as_ref().map_or(0, |code| code.link);
+                                e.block = Some(Box::new(short));
+                                e.stamps = [0; 2];
+                                continue 'blocks;
+                            }
+                        }
+                        ready=false;
+                        break;
+                    }
+                    if pa & (m.size as u32 - 1)!=0 || (off & 4095) + m.span as u32 > 4096
+                        || off as usize + m.span as usize > b.ram.len()
+                        || (m.store && (off >> 12 == other_page ||
+                            (a < RAM_WINDOW_END && off >> 12 == (a & RAM_MASK) >> 12))) {
+                        break 'blocks;
+                    }
+                    if m.store {b.ram.invalidate(off as usize);}
+                    direct=ram_base.wrapping_add(off as usize);
+                    dst.write(direct);
+                }
+                if ready {
+                    let Some(code) = self.arena.address(block.code.as_ref().unwrap()) else { break };
+                    let ptr=if block.access.len()<=1 {direct.cast()} else {offsets.as_mut_ptr().cast()};
+                    // SAFETY: all operands are within guarded RAM spans.
+                    // No VU or timed helper is reachable from this class.
+                    let packed = unsafe {
+                        let call: Code = std::mem::transmute(code);
+                        call(std::ptr::addr_of_mut!(cpu.r).byte_add(std::mem::offset_of!(EeRegs,gpr)).cast(),
+                            0,ptr,1,std::ptr::null_mut(),0)
+                    };
+                    let ran = issued(packed,1,count);
+                    if ran == 0 { break; }
+                    #[cfg(feature = "jit-metrics")]
+                    self.stats.as_mut().map(|s| s.native.record(block,ran,1));
+                    pc = packed as u32;
+                    ran_total += ran;
+                    budget -= ran;
+                    if budget < 2 { break; }
+                    continue;
+                }
+            }
+            // A pipeline stall could change which service point the
+            // instruction crosses. Leave it on the ordinary clock.
+            if *horizon > end && (matches!(block.timed, Some((_, Timed::Divider(_) | Timed::HiLo {..}))) || !block.upper.is_empty()) {
+                let left = end.saturating_sub(cpu.cycles + (ran_total + stalls) as u64);
+                if left == 0 { break; }
+                *horizon = end;
+                budget = budget.min(left as u32);
             }
             // Repeatedly ending a time slice inside the same block is
             // common in polling loops. Cache only hot prefixes. The parent
             // byte check also invalidates every prefix on code changes.
             let (block, count) = if budget < count + (!block.upper.is_empty()) as u32 {
                 if budget < 2 { break 'blocks; }
+                let budget = block.continuation.map_or(budget, |(n,_)| budget.min(n as u32));
                 let index = budget as usize - 2;
                 if block.prefixes.len() <= index {
                     block.prefixes.resize_with(index + 1, Prefix::default);
@@ -345,15 +670,22 @@ impl Cache {
                         prefix.native = measured(&mut self.stats,&mut self.arena,pc, &bytes[..budget as usize * 4], false).map(Box::new);
                     }
                 }
-                let Some(short) = prefix.native.as_deref() else { break 'blocks };
+                // A previously compiled shorter prefix is also safe:
+                // the parent guard covers it and it ends before the deadline.
+                let Some(short) = block.prefixes[..=index].iter().rev()
+                    .find_map(|p| p.native.as_deref()) else { break 'blocks };
                 (short, (short.words.len() / 4) as u32)
             } else { (&*block, count) };
-            let mut status_word: u64;
+            // Each sampled register needs its own stable slot until the
+            // native call returns. Preflight rejects all device writes,
+            // so no instruction in the block can change these values.
+            let mut samples = [std::mem::MaybeUninit::<u64>::uninit(); MAX];
             let mut direct = std::ptr::null_mut::<u8>();
-            let ram = (b.ram.as_mut_ptr(), b.ram.len());
+            let mut stream_runs = if block.stream { budget / count } else { 1 };
+            let ram = (b.ram.jit_ptr(), b.ram.len());
             let spr_bank = (cpu.scratchpad.as_mut_ptr(), cpu.scratchpad.len());
             let iop_bank = (b.iop_ram.as_mut_ptr(), b.iop_ram.len());
-            for (dst, m) in offsets.iter_mut().zip(&block.access) {
+            for (index,(dst, m)) in offsets.iter_mut().zip(&block.access).enumerate() {
                 let va = cpu.gpr32(m.base as usize).wrapping_add(m.offset);
                 // Quadword loads and stores discard the low four address bits.
                 let va = if m.size == 16 { va & !15 } else { va };
@@ -365,7 +697,19 @@ impl Cache {
                 };
                 if pa & (m.size as u32 - 1) != 0 { break 'blocks; }
                 if pa >= RAM_WINDOW_END {
+                    stream_runs = 1;
                     use crate::bus::{IOP_RAM_EE, IOP_RAM_EE_END};
+                    // These status registers have no producer before the
+                    // scheduler's next DMA, IRQ or video event. SIF registers,
+                    // timers and shared IOP RAM must still rendezvous.
+                    if *horizon > end && (b.vu1.running() || !matches!(pa, ROM_BASE..=0x1fff_ffff |
+                        0x1000_3000..=0x1000_3fff | 0x1000_8000..=0x1000_e0ff |
+                        crate::intc::I_STAT | crate::intc::I_MASK | 0x1200_0000..=0x1200_1fff)) {
+                        let left = end.saturating_sub(cpu.cycles + (ran_total + stalls) as u64);
+                        if left < count as u64 { break 'blocks; }
+                        *horizon = end;
+                        budget = budget.min(left as u32);
+                    }
                     if spr { break 'blocks; }
                     // ROM and the lent IOP window are stable for the lifetime
                     // of a native call. Never map a write to firmware.
@@ -380,11 +724,12 @@ impl Cache {
                             if off + m.span as usize > iop_bank.1 { break 'blocks; }
                             iop_bank.0.wrapping_add(off)
                         }
-                        // A single, side-effect-free status read can be
-                        // sampled once per block. The next sync rechecks it.
-                        _ if !m.store && !block.linked && block.access.len()==1
+                        // Only sample pure reads, including those after a
+                        // conditional edge that might not execute. Streaming
+                        // or merged spans require an actual memory bank.
+                        _ if !m.store && !block.stream
                             && m.span == m.size as u16 && b.trace.is_none() => {
-                            status_word = match (pa,m.size) {
+                            let status_word = match (pa,m.size) {
                                 (0x1200_0000..=0x1200_1fff, 1|2|4|8) =>
                                     b.gs.priv_read((pa - 0x1200_0000) & !7) >> (8*(pa & 7)),
                                 (0x1000_0000..=0x1000_1fff | 0x1000_3000..=0x1000_3fff |
@@ -393,7 +738,7 @@ impl Cache {
                                     (b.hw_read32(pa) >> (8*(pa & 3))) as u64,
                                 _ => break 'blocks,
                             };
-                            std::ptr::from_mut(&mut status_word).cast()
+                            std::ptr::from_mut(samples[index].write(status_word)).cast()
                         }
                         _ => break 'blocks,
                     };
@@ -402,22 +747,36 @@ impl Cache {
                 }
                 let offset = pa & RAM_MASK;
                 // A write into the code page could replace a later instruction.
-                if !spr && m.store && a < RAM_WINDOW_END && offset >> 12 == (a & RAM_MASK) >> 12 {
+                if !spr && m.store && (offset >> 12 == other_page ||
+                    (a < RAM_WINDOW_END && offset >> 12 == (a & RAM_MASK) >> 12)) {
                     break 'blocks;
                 }
                 // Prevalidate both memory banks independently. No buffer
                 // can move between preflight and the native call.
                 let bank = if spr { spr_bank } else { ram };
                 if offset as usize + m.span as usize > bank.1 { break 'blocks; }
+                if block.stream && m.step != 0 {
+                    // Stop at the first page boundary of any stream.
+                    // Retry at the new PC with fresh translations, permissions
+                    // and a physical code-page check, including RAM mirrors.
+                    let off = offset & 4095;
+                    let room = if m.step > 0 { 4096 - off - m.span as u32 } else { off };
+                    let step = m.step.unsigned_abs() as u32;
+                    if (offset as usize & !4095) + 4096 > bank.1 {
+                        stream_runs = 1;
+                    } else if (stream_runs - 1) * step > room {
+                        stream_runs = room / step + 1;
+                    }
+                }
+                if !spr && m.store {b.ram.invalidate(offset as usize);}
                 let address = bank.0.wrapping_add(offset as usize);
                 if block.access.len()==1 { direct = address; } else { dst.write(address); }
             }
             // Win64 ABI on both hosts: RCX=GPR, RDX=zero, R8=direct base or validated address list, R9D=iterations.
-            // Stack arguments are FPRs and VU0 vectors.
+            // Stack arguments are VU0 vectors and a forwarded CP0 value.
             let loops = if block.repeat && block.loop_base.is_none_or(|(r,v)| cpu.gpr32(r) == v) {
                 budget / count
-            } else { 1 };
-            type Code = unsafe extern "win64" fn(*mut u128, usize, *const *mut u8, u32, *mut u32, *mut [u32; 4], *mut u32, *mut u32, *mut u128, *mut u128,u32) -> u64;
+            } else { stream_runs };
             let packed = if count == 0 {
                 // Vector-only blocks start immediately at the current PC.
                 pc as u64
@@ -428,8 +787,13 @@ impl Cache {
                     if let Some((at,op))=block.timed {
                         let elapsed=ran_total+stalls+at;
                         match op {
-                            Timed::Multiply{pipe,write}=>{
-                                if !cpu.reserve_hilo(pipe,elapsed,write) {break 'blocks;}
+                            Timed::Divider(_) => {}
+                            Timed::HiLo { pipe, latency } => {
+                                let slack = budget - count - u32::from(!block.upper.is_empty());
+                                let Some(wait) = cpu.reserve_native_hilo(pipe, elapsed, latency, slack)
+                                    else { break 'blocks };
+                                budget -= wait;
+                                stalls += wait;
                             }
                             Timed::Cop0{rd,word}=>{
                                 let Some(v)=cpu.native_cp0(rd,word,elapsed) else {break 'blocks};
@@ -439,32 +803,31 @@ impl Cache {
                     }
                     let call: Code = std::mem::transmute(ptr);
                     call(
-                        cpu.r.gpr.as_mut_ptr(),
+                        // Keep provenance for the entire EeRegs allocation.
+                        std::ptr::addr_of_mut!(cpu.r).byte_add(std::mem::offset_of!(EeRegs,gpr)).cast(),
                         0,
-                        if block.access.len()==1 { direct.cast() } else { offsets.as_ptr().cast() },
+                        if block.access.len()==1 { direct.cast() } else { offsets.as_mut_ptr().cast() },
                         loops,
-                        cpu.r.fpr.as_mut_ptr(),
-                        b.vu0.vf.as_mut_ptr(),
-                        &mut cpu.r.acc,
-                        &mut cpu.r.fcr31,
-                        &mut cpu.r.hi,&mut cpu.r.lo,cp0,
+                        b.vu0.vf.as_mut_ptr(),cp0,
                     )
                 }
             };
-            // Bit 63 signals a nullified branch-likely delay slot.
-            let remaining = (packed >> 32) as u32;
-            let completed = (loops - (remaining & 0xffff)) * count;
-            // The taken edge of a linked conditional retires just the
-            // prefix and delay slot. Its target uses the same event budget
-            // and the usual fetch, register and memory guards.
-            let ran = if remaining & 0x4000_0000 != 0 {
-                completed + ((remaining >> 16) & 0xff) - 1
-            } else {
-                completed - (remaining >> 31)
-            };
+            let ran = issued(packed, loops, count);
+            // A trap in the first instruction must return for precise
+            // single-step handling, even after a successful predecessor.
+            if ran == 0 && count != 0 { break; }
+            #[cfg(feature = "jit-metrics")]
+            self.stats.as_mut().map(|s| s.native.record(block,ran,loops));
             pc = packed as u32;
             ran_total += ran;
             budget -= ran;
+            if let Some((_, Timed::Divider(word))) = block.timed {
+                // Earlier writes are visible now. A last-instruction stall
+                // can cross the deadline just as it can in single stepping.
+                let wait = cpu.native_divider(word, ran_total + stalls - 1);
+                stalls += wait;
+                budget = budget.saturating_sub(wait);
+            }
             // A straight-line block can end in a run of dependent VU macros.
             // Issue one at a time up to the exact event horizon, including
             // the last instruction's pipeline stall just like step_until.
@@ -482,18 +845,23 @@ impl Cache {
                     return true;
                 }
             }
-            // The built-in kernel permits chaining up to its poll deadline,
-            // except on entry to a kernel service or exception vector.
-            if budget < 2 || (b.hle.is_some() && pc & 0xffff_e000 == 0x8000_0000) {
+            if budget < 2 {
                 break;
             }
+        }
+        #[cfg(feature = "jit-metrics")]
+        if let Some(stats) = self.stats.as_mut().map(|s| &mut s.native) {
+            stats.crossed += (*horizon > end && cpu.cycles + (ran_total + stalls) as u64 > end) as u64;
+            stats.fallback += (ran_total == 0) as u64;
         }
         if ran_total == 0 {
             return false;
         }
         b.now = cpu.cycles + (ran_total + stalls) as u64 - 1;
         cpu.retire_timed_block(ran_total, ran_total + stalls, pc);
-        cpu.cycles >= end || b.kick || budget < 2
+        // One remaining scalar cycle cannot start a second native chain.
+        // Fall through directly to step_until, preserving the IRQ poll.
+        cpu.cycles >= end || b.kick || budget == 0
     }
 }
 // RealIop derives Default. EE construction always requests its own pool.
@@ -508,6 +876,47 @@ impl Clone for Cache {
     }
 }
 impl Cache {
+    #[inline]
+    pub(crate) fn idle_iop_head(&self,cpu:&aruanps2_iop::Iop,ram:&[u8])->Option<u32> {
+        use aruanps2_iop::*;
+        let pc = cpu.pc;
+        let sr = cpu.cop0[COP0_SR];
+        if !self.enabled || cpu.load_reg != 0 || pc & 3 != 0
+            || (sr & SR_KUC != 0 && pc >= 0x80000000)
+            || (sr & SR_IEC != 0 && sr & cpu.cop0[COP0_CAUSE] & SR_IM != 0) {
+            return None;
+        }
+        // Retire a side-effect-free branch to itself and its NOP up
+        // to the exact device deadline. An odd slice leaves the slot
+        // visible to the next interrupt. Check both words on every
+        // invocation, even after DMA rewrites them or a state loads.
+        let head = pc.wrapping_sub((cpu.in_delay as u32) * 4);
+        let expected = if cpu.in_delay { head } else { head.wrapping_add(4) };
+        let addr = phys(head);
+        if cpu.next_pc == expected && addr < crate::iop_bus::IOP_RAM_WINDOW
+            && (sr & SR_KUC == 0 || head < 0x7fff_fffc)
+        {
+            let at = addr as usize & (crate::iop_bus::IOP_RAM_SIZE - 1);
+            if let Some(pair) = ram.get(at..at+8) {
+                let words = u64::from_le_bytes(pair.try_into().unwrap());
+                let jump = (2u32 << 26) | ((head >> 2) & 0x03ff_ffff);
+                if words == 0x1000ffff ||
+                    (words == jump as u64 && head & 0x0fff_ffff != 0x0fff_fffc) {
+                    return Some(head);
+                }
+            }
+        }
+        None
+    }
+    #[inline]
+    pub(crate) fn retire_idle(cpu:&mut aruanps2_iop::Iop, head:u32, until:u64) {
+        cpu.cop0[aruanps2_iop::COP0_CAUSE] &= !aruanps2_iop::CAUSE_IP2;
+        cpu.in_delay ^= (until - cpu.cycles) & 1 != 0;
+        cpu.pc = if cpu.in_delay { head.wrapping_add(4) } else { head };
+        cpu.next_pc = if cpu.in_delay { head } else { head.wrapping_add(4) };
+        cpu.cycles = until;
+    }
+
     pub(crate) fn iop_run(
         &mut self,
         cpu: &mut aruanps2_iop::Iop,
@@ -518,14 +927,18 @@ impl Cache {
         use aruanps2_iop::*;
         let pc = cpu.pc;
         let sr = cpu.cop0[COP0_SR];
-        if !self.enabled
-            || cpu.in_delay
-            || cpu.load_reg != 0
-            || pc & 3 != 0
-            || cpu.next_pc != pc.wrapping_add(4)
+        if !self.enabled || cpu.load_reg != 0 || pc & 3 != 0
+            || until <= cpu.cycles
             || (sr & SR_KUC != 0 && pc >= 0x80000000)
-            || (sr & SR_IEC != 0 && sr & cpu.cop0[COP0_CAUSE] & SR_IM != 0)
-            || until <= cpu.cycles + 1
+            || (sr & SR_IEC != 0 && sr & cpu.cop0[COP0_CAUSE] & SR_IM != 0) {
+            return false;
+        }
+        if let Some(head)=self.idle_iop_head(cpu,ram) {
+            Self::retire_idle(cpu,head,until);
+            return true;
+        }
+        let addr=phys(pc);
+        if cpu.in_delay || cpu.next_pc != pc.wrapping_add(4) || until <= cpu.cycles + 1
         {
             return false;
         }
@@ -538,8 +951,7 @@ impl Cache {
         if e.hot == 255 {
             return false;
         }
-        let addr = phys(pc);
-        let len = ((4096 - (pc & 4095)) as usize).min(MAX * 4);
+        let len = ((4096 - (pc & 4095)) as usize).min(IOP_MAX * 4);
         let bytes = if addr < crate::iop_bus::IOP_RAM_WINDOW {
             let i = addr as usize & (crate::iop_bus::IOP_RAM_SIZE - 1);
             ram.get(i..i + len)
@@ -557,16 +969,31 @@ impl Cache {
                 return false;
             }
         }
-        let block = e.block.as_ref().unwrap();
-        if !bytes.starts_with(&block.words) {
+        let block = e.block.as_deref_mut().unwrap();
+        if !unchanged(bytes,&block.words) {
             *e = Entry::default();
             return false;
         }
-        let count = (block.words.len() / 4) as u64;
         let budget = until - cpu.cycles;
-        if budget < count {
-            return false;
-        }
+        // Typical EE windows leave only a handful of IOP cycles. A hot
+        // prefix can run until the next event without interpreting the
+        // entire tail. Compilation excludes unpaired branches and loads.
+        let block = if budget < (block.words.len()/4) as u64 {
+            let index = budget as usize - 2;
+            if block.prefixes.len() <= index {
+                block.prefixes.resize_with(index+1,Prefix::default);
+            }
+            let p = &mut block.prefixes[index];
+            if p.hits < 64 {
+                p.hits += 1;
+                if p.hits == 64 {
+                    p.native = measured(&mut self.stats,&mut self.arena,pc,&bytes[..budget as usize*4],true).map(Box::new);
+                }
+            }
+            let Some(short) = p.native.as_deref() else { return false };
+            short
+        } else { &*block };
+        let count = (block.words.len()/4) as u64;
         let loops = if block.repeat {
             (budget / count).min(65535) as u32
         } else {
@@ -574,7 +1001,7 @@ impl Cache {
         };
         // Preflight every RAM access before issuing any instruction.
         // Leave cache isolation, MMIO and address faults to the interpreter.
-        let mut offsets = [0u32; MAX];
+        let mut offsets = [std::mem::MaybeUninit::<u32>::uninit(); MAX];
         for (off, m) in offsets.iter_mut().zip(&block.access) {
             let va = cpu.gpr[m.base as usize].wrapping_add(m.offset);
             let pa = phys(va);
@@ -583,7 +1010,7 @@ impl Cache {
                 return false;
             }
             let mask = crate::iop_bus::IOP_RAM_SIZE as u32 - 1;
-            *off = pa & mask;
+            let off = off.write(pa & mask);
             if *off as usize + m.size as usize > ram.len()
                 || (m.store && addr < crate::iop_bus::IOP_RAM_WINDOW
                     && *off >> 12 == (addr & mask) >> 12) {
@@ -594,7 +1021,7 @@ impl Cache {
         let packed = unsafe {
             let Some(ptr) = self.arena.address(block.code.as_ref().unwrap()) else { return false };
             let call: Code = std::mem::transmute(ptr);
-            call(cpu.gpr.as_mut_ptr(), ram.as_mut_ptr(), offsets.as_ptr(), loops, &mut cpu.load_val)
+            call(cpu.gpr.as_mut_ptr(), ram.as_mut_ptr(), offsets.as_mut_ptr().cast(), loops, &mut cpu.load_val)
         };
         cpu.cop0[COP0_CAUSE] &= !CAUSE_IP2;
         cpu.cycles += (loops - (packed >> 32) as u32) as u64 * count;
@@ -727,7 +1154,55 @@ fn measured(stats: &mut Option<Stats>, arena: &mut Arena, pc: u32, bytes: &[u8],
     s.compiled += result.is_some() as u64;
     result
 }
+fn call_target<'a>(cpu:&Ee, b:&'a Bus, target:u32) -> Option<(u32,&'a [u8])> {
+    let (a,false) = cpu.native_address(target,false)? else {return None};
+    let n = ((4096 - (target & 4095)) as usize).min(MAX * 4);
+    let bytes = if a < RAM_WINDOW_END {
+        let i = (a & RAM_MASK) as usize;
+        b.ram.get(i..i+n)?
+    } else {
+        let i = a.checked_sub(ROM_BASE)? as usize;
+        b.rom.get(i..i+n)?
+    };
+    Some((a,bytes))
+}
+
+// Compile at most one call across a delay slot. Use the same entry
+// register analysis for operands on both sides. A slow or dependent
+// load still ends the trace, and a short budget uses a caller prefix.
+fn join_call(arena:&mut Arena,cpu:&Ee,b:&Bus,pc:u32,head:&Block)->Option<Block> {
+    let n = head.words.len()/4;
+    if !head.scalar || n<2 || n+2>MAX { return None; }
+    let br=decode(u32::from_le_bytes(head.words[n*4-8..n*4-4].try_into().ok()?));
+    if !matches!(br.op,Op::Jal|Op::J) {return None;}
+    let target=(pc.wrapping_add(n as u32*4-4)&0xf0000000)|(br.imm<<2);
+    if target & 0xffff_e000 == 0x8000_0000 || target == pc {return None;}
+    let (_,bytes)=call_target(cpu,b,target)?;
+    let mut source=head.words.clone();
+    source.extend_from_slice(&bytes[..bytes.len().min((MAX-n)*4)]);
+    let joined=compile_path(arena,pc,&source,false,Some((n,target)))?;
+    (joined.scalar && joined.words.len()>=head.words.len()+8).then_some(joined)
+}
+
+#[cold]
+fn before_store(arena: &mut Arena, pc: u32, block: &Block) -> Option<Block> {
+    // Never splice a target onto the caller's page. A branch without
+    // its delay slot is dropped by compile_path and retried normally.
+    let bytes = &block.words[..block.continuation.map_or(block.words.len(), |(n,_)| n*4)];
+    let at = bytes.chunks_exact(4).position(|w| {
+        memory(decode(u32::from_le_bytes(w.try_into().unwrap())).op)
+            .is_some_and(|(_, write)| write)
+    })?;
+    if at < 2 { return None; }
+    compile(arena, pc, &bytes[..at*4], false)
+}
+
 fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block> {
+    compile_path(arena,pc,bytes,iop,None)
+}
+
+fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
+                continuation:Option<(usize,u32)>) -> Option<Block> {
     let mut timed=None;
     let mut ops: Vec<Inst> = Vec::new();
     let mut access = Vec::new();
@@ -737,30 +1212,42 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
     let mut written = 0u32;
     let mut has_branch = false;
     let mut after_store = false;
-    let mut link = None;
+    let mut exits = 0u64;
     for chunk in bytes.chunks_exact(4) {
         let i = decode(u32::from_le_bytes(chunk.try_into().ok()?));
         // A timed instruction must issue unconditionally. Keep a single
         // reservation per block and never speculate past a trapping op.
         let special = match i.op {
+            Op::DivS|Op::SqrtS|Op::RsqrtS => Some(Timed::Divider(i.raw)),
             Op::Mfc0 if i.rd as usize!=aruanps2_ee::reg::RANDOM =>
                 Some(Timed::Cop0{rd:i.rd as usize,word:i.raw}),
             Op::Mult|Op::Multu|Op::Mult1|Op::Multu1|Op::Mfhi|Op::Mfhi1|Op::Mflo|Op::Mflo1 =>
-                Some(Timed::Multiply {
+                Some(Timed::HiLo {
                     pipe:matches!(i.op,Op::Mult1|Op::Multu1|Op::Mfhi1|Op::Mflo1) as usize,
-                    write:matches!(i.op,Op::Mult|Op::Mult1|Op::Multu|Op::Multu1),
+                    latency: if matches!(i.op, Op::Mult|Op::Multu|Op::Mult1|Op::Multu1) {
+                        aruanps2_ee::MULT_LATENCY
+                    } else { 0 },
                 }),
+            Op::Div|Op::Divu|Op::Div1|Op::Divu1 => Some(Timed::HiLo {
+                pipe: matches!(i.op, Op::Div1|Op::Divu1) as usize,
+                latency: aruanps2_ee::DIV_LATENCY,
+            }),
             _=>None,
         };
         let d = if let Some(t)=special {
-            if iop || has_branch || link.is_some() || timed.is_some()
+            if iop || has_branch || exits != 0 || timed.is_some()
                 || ops.iter().any(|o|trapping(o.op)) {break;}
             timed=Some((ops.len() as u32,t));
-            if i.op==Op::Mfc0 {i.rt} else {i.rd}
+            match i.op {
+                Op::Mfc0 => i.rt,
+                Op::DivS|Op::SqrtS|Op::RsqrtS => 0,
+                Op::Div|Op::Divu|Op::Div1|Op::Divu1 => 0,
+                _ => i.rd,
+            }
         } else if let Some(d)=dest(i) {d} else {break};
         // The fallthrough can use guarded RAM. A failed guard retries
         // from the head with no guest effects. Never speculate MMIO.
-        if link.is_some() && (uses_fpu(i.op) ||
+        if exits != 0 && (uses_fpu(i.op) ||
             matches!(i.op,Op::Qmtc2|Op::Qmfc2) || trapping(i.op)) { break; }
         // Only admit an IOP load with an exception-free, non-branch delay
         // instruction. Both execute in the same validated block. No load
@@ -770,7 +1257,13 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
             let pos = (ops.len() + 1) * 4;
             let Some(word) = bytes.get(pos..pos+4) else { break };
             let next = decode(u32::from_le_bytes(word.try_into().ok()?));
-            if !matches!(next.op,
+            // Consecutive independent transfers share a single RAM
+            // preflight. Delay reads never see an early result: a transfer
+            // consuming the pending register stays on the precise path.
+            let independent = matches!(next.op, Op::Lb | Op::Lbu | Op::Lh | Op::Lhu |
+                Op::Lw | Op::Sw | Op::Sh | Op::Sb)
+                && next.rs != i.rt && next.rt != i.rt;
+            if !independent && !matches!(next.op,
                 Op::Addu | Op::Subu | Op::Addiu | Op::And | Op::Or | Op::Xor | Op::Nor |
                 Op::Sll | Op::Srl | Op::Sra | Op::Andi | Op::Ori | Op::Xori | Op::Lui) {
                 break;
@@ -805,6 +1298,7 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                 offset,
                 size: size as u8,
                 span: size as u16,
+                step: 0,
                 store: w,
             });
             store = w;
@@ -823,46 +1317,67 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
             written |= 1 << d
         }
         ops.push(i);
+        if matches!(special, Some(Timed::Divider(_))) { break; }
         after_store |= store;
-        // Link the fallthrough of a forward conditional branch directly
-        // into the same allocation. Both sides share a code-page guard.
-        // Leave backward edges to the polling-loop emitter.
-        if has_branch && !iop && link.is_none() && ops.len() <= 12 && pc & 0xffff_e000 != 0x8000_0000 {
+        if let Some((n,_)) = continuation {
+            if n == ops.len() {
+                if !has_branch || !matches!(ops[n-2].op,Op::Jal|Op::J) { return None; }
+                has_branch = false;
+                after_store = false;
+                continue;
+            }
+        }
+        // Link either direction's fallthrough. Keep backedges to the
+        // entry for the polling-loop emitter. A callee uses its own PC
+        // and ends at the next branch, with no internal side exits.
+        if has_branch && !iop && continuation.is_none_or(|(n,_)| ops.len()<n) && exits.count_ones() < 4 && ops.len() + 2 <= MAX && pc & 0xffff_e000 != 0x8000_0000 {
             let br = ops[ops.len()-2];
             if matches!(br.op, Op::Beq | Op::Bne | Op::Blez | Op::Bgtz | Op::Bltz | Op::Bgez)
-                && (1..=0x7fff).contains(&br.imm) && !(br.op == Op::Beq && br.rs == br.rt)
+                && br.imm != 0 && br.imm.wrapping_add(ops.len() as u32-1) != 0 && !(br.op == Op::Beq && br.rs == br.rt)
                 && bytes.len() >= (ops.len()+2)*4 {
-                link = Some(ops.len());
+                exits |= 1 << ops.len();
                 has_branch = false;
                 continue;
             }
         }
-        if has_branch || (after_store && ops.len() >= 12 && !branch(i.op)) {
+        if has_branch || (after_store && ops.len() >= 24 && !branch(i.op)) {
             break;
         }
         has_branch = branch(i.op);
+    }
+    // If the final transfer could not be admitted, back up to a
+    // complete instruction group with no pending load at its boundary.
+    if iop {
+        while ops.last().is_some_and(|i| matches!(i.op,
+            Op::Lb | Op::Lbu | Op::Lh | Op::Lhu | Op::Lw)) {
+            ops.pop();
+            access.pop();
+        }
     }
     if ops.last().is_some_and(|i| branch(i.op)) {
         ops.pop();
         has_branch = false
     }
-    if link == Some(ops.len()) {
-        link = None;
+    if exits & (1 << ops.len()) != 0 {
+        exits &= !(1 << ops.len());
         has_branch = true;
     }
     let mut upper = Vec::new();
-    if !iop && link.is_none() && !has_branch && !ops.iter().any(|i| trapping(i.op)) {
+    if !iop && exits == 0 && !has_branch && !matches!(timed, Some((_, Timed::Divider(_))))
+        && !ops.iter().any(|i| trapping(i.op)) {
         for word in bytes[ops.len()*4..].chunks_exact(4) {
             let raw = u32::from_le_bytes(word.try_into().ok()?);
             let Some(op) = aruanps2_vu::decode_macro(raw) else { break };
             upper.push(op);
         }
     }
-    if ops.len()<2 && upper.is_empty() {
+    if ops.len() < 2 && timed.is_none() && upper.is_empty() {
         return None;
     }
     if ops.is_empty() {
         return Some(Block {
+            continuation: None,
+            scalar:false, split_checked: true,
             timed:None,
             prefixes: Vec::new(),
             interlock: true,
@@ -876,6 +1391,7 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
             repeat: false,
             linked:false,
             loop_base: None,
+            stream: false,
         });
     }
     // A branch delay slot may reload the high half of the polling
@@ -889,7 +1405,7 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
     // Only a back edge to this exact PC can use the native loop
     // counter. Avoid budget division and a redundant target comparison
     // for returns, forward branches and calls to other functions.
-    let backedge = has_branch && {
+    let backedge = continuation.is_none() && has_branch && {
         let br=ops[ops.len()-2];
         let base=pc.wrapping_add((ops.len() as u32-1)*4);
         match br.op {
@@ -898,29 +1414,64 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
             _ => base.wrapping_add(br.imm<<2)==pc,
         }
     };
-    let repeat = timed.is_none() && link.is_none() && backedge && access.iter().all(|m|
-        !m.store && (written & (1 << m.base) == 0 || loop_base.is_some()));
-    // A single host base register can cover a whole stack save/restore,
-    // vector stream or struct. Use one translation and a page guard. A
-    // cross-page group retries in the interpreter, never across banks.
-    let mut displacements = [0i32; MAX];
+    // Every iteration sees the preceding stores through the same validated
+    // addresses. Internal exits return the remaining iteration count plus
+    // their prefix length, so they can end a loop without another dispatch.
+    // A pure Count loop can use the native iteration budget. Each
+    // completed trip costs exactly its instruction count. Compare and
+    // the kernel's next event already bound the number of whole trips.
+    let count_loop = matches!(timed, Some((_, Timed::Cop0 {rd: aruanps2_ee::reg::COUNT,..})))
+        && exits == 0 && access.is_empty() && ops.iter().all(|i|
+            !trapping(i.op) && !uses_fpu(i.op) && !likely(i.op)
+            && !matches!(i.op, Op::Qmfc2 | Op::Qmtc2));
+    let repeat = (timed.is_none() || count_loop) && backedge && access.iter().all(|m|
+        (!m.store || !iop) && (written & (1 << m.base) == 0 || loop_base.is_some()));
+    // Map each memory instruction to a checked range. A stack spill can
+    // share one translation even if unrelated loads occur between stores.
+    // Each entry holds the pointer-table byte offset and the byte
+    // displacement within that span, in original instruction order.
+    let mut displacements = [(0i32,0i32); MAX];
     if !iop && access.len() > 1 {
-        let first = &access[0];
-        let size = first.size as u32;
-        let lo = access.iter().map(|m| m.offset as i32).min()?;
-        let hi = access.iter().map(|m| m.offset as i32).max()?;
-        if hi.abs_diff(lo) < 4096 && access.iter().all(|m| m.base == first.base
-            && m.size == first.size && (m.offset.wrapping_sub(lo as u32) & (size-1)) == 0) {
-            for (dst,m) in displacements.iter_mut().zip(&access) {
-                *dst = (m.offset as i32)-lo;
+        let mut spans: Vec<Access> = Vec::with_capacity(access.len());
+        let operands = access.len();
+        for (n,m) in access.drain(..).enumerate() {
+            let at = m.offset as i32;
+            if let Some((j,range)) = spans.iter_mut().enumerate().find(|(_,r)| {
+                let base = r.offset as i32;
+                let end = base as i64 + r.span as i64;
+                r.base == m.base && r.size == m.size
+                    && (r.offset ^ m.offset) & (m.size as u32 - 1) == 0
+                    && end.max(at as i64 + m.size as i64) - (at.min(base) as i64) <= 4096
+            }) {
+                let old = range.offset as i32;
+                let lo = old.min(at);
+                range.span = ((old-lo) as u16 + range.span).max((at-lo) as u16 + m.size as u16);
+                range.offset = lo as u32;
+                range.store |= m.store;
+                displacements[n] = (j as i32*8,at);
+            } else {
+                displacements[n] = (spans.len() as i32*8,at);
+                spans.push(m);
             }
-            let store = access.iter().any(|m| m.store);
-            access.truncate(1);
-            access[0].offset = lo as u32;
-            access[0].span = (hi-lo) as u16 + size as u16;
-            access[0].store = store;
         }
+        for (index,at) in &mut displacements[..operands] {
+            *at = at.wrapping_sub(spans[*index as usize/8].offset as i32);
+        }
+        access = spans;
     }
+    // A backedge can advance several independent streams. Require an
+    // affine, alignment-preserving update for *every* data base, even
+    // when several operands share the same register. Internal branches
+    // may leave early, but only a full iteration updates the host bases.
+    let stream = !iop && !repeat && backedge && timed.is_none()
+        && !access.is_empty() && !ops.iter().any(|i| likely(i.op) || trapping(i.op))
+        && access.iter_mut().all(|m| {
+            let Some((r,delta)) = bases[m.base as usize] else { return false };
+            if r != m.base as usize || delta & (m.size as u32-1) != 0
+                || (delta as i32).unsigned_abs() >= 4096 { return false; }
+            m.step = delta as i16;
+            true
+        });
     let mut a = VecAssembler::<X64Relocation>::new(0);
     let mut slot = 0i32;
     // RAX retains the last scalar write-through result until an emitter
@@ -945,15 +1496,27 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
             ; movsxd rax,eax; mov [rcx+reg],rax; mov eax,pc as i32
             ; mov edx,exit; cmovz eax,edx; shl r9,32; or rax,r9; ret);
     }
+    let pc_at = |n:usize| match continuation {
+        Some((split,to)) if n >= split => to.wrapping_add((n-split) as u32 * 4),
+        _ => pc.wrapping_add(n as u32 * 4),
+    };
+    if exits != 0 {
+        allocated_until = alloc::linked(&mut a, pc, &ops, exits, access.len() == 1,
+                                        &mut slot, &displacements);
+    } else if let Some((split,_))=continuation {
+        allocated_until=alloc::transfer(&mut a,pc,&ops,split,access.len()==1,
+                                         &mut slot,&displacements);
+    }
     for (n, i) in ops.iter().enumerate() {
         use Op::*;
+        if n < allocated_until { continue; }
         if let Some((at,reg)) = delayed {
             if n == at {
                 dynasm!(a;movd DWORD [rcx+reg],xmm2);
                 delayed = None;
             }
         }
-        if link == Some(n) {
+        if n != allocated_until && exits & (1 << n) != 0 {
             let next = pc.wrapping_add(n as u32 * 4) as i32;
             // Exit before the successor if the branch was taken. Keep the
             // delay slot and account only the instructions actually issued.
@@ -961,7 +1524,6 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
             dynasm!(a;cmp r10d,next;je >linked;or r9d,prefix;shl r9,32
                 ;mov eax,r10d;or rax,r9;ret;linked:);
         }
-        if n < allocated_until { continue; }
         // XMM3..5 hold live FPRs, XMM0..2 are the arithmetic inputs.
         // Every external call and non-FMAC operation terminates the range.
         if !arithmetic(i.op) { fp_regs.fill(None); }
@@ -982,21 +1544,40 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
         if let Some((at,special))=timed && at==n as u32 {
             let dst=i.rd as i32*16;
             match special {
+                Timed::Divider(_) => {}
                 Timed::Cop0{..}=>{
-                    if t!=0 {dynasm!(a; movsxd rax,DWORD [rsp+88]; mov [rcx+t],rax);}
+                    if t!=0 {dynasm!(a; movsxd rax,DWORD [rsp+48]; mov [rcx+t],rax);}
                 }
-                Timed::Multiply{pipe,write}=>{
-                    let off=pipe as i32*8;
-                    if write {
+                Timed::HiLo { pipe, latency } => {
+                    let off = pipe as i32 * 8;
+                    if matches!(i.op, Div|Div1|Divu|Divu1) {
+                        // x86 faults on zero and signed MIN / -1. The EE
+                        // defines quotient and remainder for both cases.
+                        dynasm!(a; mov eax,[rcx+s]; mov r11d,[rcx+t]
+                            ; test r11d,r11d; jnz >nonzero; mov edx,eax; mov eax,-1);
+                        if matches!(i.op, Div|Div1) {
+                            dynasm!(a; test edx,edx; jns >store_div; mov eax,1);
+                        }
+                        dynasm!(a; jmp >store_div; nonzero:);
+                        if matches!(i.op, Div|Div1) {
+                            dynasm!(a; cmp r11d,-1; jne >divide; neg eax; xor edx,edx
+                                ; jmp >store_div; divide:; cdq; idiv r11d);
+                        } else {
+                            dynasm!(a; xor edx,edx; div r11d);
+                        }
+                        dynasm!(a; store_div:; movsxd rax,eax; movsxd rdx,edx
+                            ; mov [rcx+HI+off],rdx; mov [rcx+LO+off],rax; xor edx,edx);
+                        continue;
+                    } else if latency != 0 {
                         dynasm!(a; mov eax,[rcx+s]);
                         if matches!(i.op,Mult|Mult1) {dynasm!(a; imul DWORD [rcx+t]);}
                         else {dynasm!(a; mul DWORD [rcx+t]);}
                         dynasm!(a; movsxd rax,eax; movsxd rdx,edx
-                            ; mov r11,[rsp+72]; mov [r11+off],rdx
-                            ; mov r11,[rsp+80]; mov [r11+off],rax; xor edx,edx);
+                            ; mov [rcx+HI+off],rdx
+                            ; mov [rcx+LO+off],rax; xor edx,edx);
                     } else {
-                        let arg=if matches!(i.op,Mfhi|Mfhi1) {72} else {80};
-                        dynasm!(a; mov r11,[rsp+arg]; mov rax,[r11+off]);
+                        let arg=if matches!(i.op,Mfhi|Mfhi1) {HI} else {LO};
+                        dynasm!(a; mov rax,[rcx+arg+off]);
                     }
                     if dst!=0 {dynasm!(a; mov [rcx+dst],rax);}
                 }
@@ -1007,7 +1588,7 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
         let imm = i.imm as i32;
         let z = imm & 65535;
         let shift = i.sa as i8;
-        let here = pc.wrapping_add(n as u32 * 4);
+        let here = pc_at(n);
         if branch(i.op) {
             let fall = here.wrapping_add(8) as i32;
             let target = here.wrapping_add(4).wrapping_add(i.imm << 2) as i32;
@@ -1034,7 +1615,7 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
             }
             if matches!(i.op, Bc1f | Bc1t | Bc1fl | Bc1tl) {
                 let bit = aruanps2_ee::fcr::C as i32;
-                dynasm!(a;mov r10d,fall;mov r11d,target;mov rax,[rsp+64];test DWORD [rax],bit);
+                dynasm!(a;mov r10d,fall;mov r11d,target;test DWORD [rcx+FCR],bit);
                 match i.op {
                     Bc1f => dynasm!(a;cmovz r10d,r11d),
                     Bc1t => dynasm!(a;cmovnz r10d,r11d),
@@ -1092,11 +1673,12 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                 dynasm!(a;mov r11d,[r8+slot]);
                 slot += 4;
             } else {
+                let (index,disp) = displacements[slot as usize/8];
                 if access.len()==1 {
-                    let disp = displacements[slot as usize/8];
                     dynasm!(a;lea r11,[r8+disp]);
                 } else {
-                    dynasm!(a;mov r11,[r8+slot]);
+                    dynasm!(a;mov r11,[r8+index]);
+                    if disp != 0 { dynasm!(a;add r11,disp); }
                 }
                 slot += 8;
             }
@@ -1104,23 +1686,23 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                 Lqc2 => {
                     let vf = i.rt as i32 * 16;
                     if vf != 0 {
-                        dynasm!(a;movdqu xmm0,[rdx+r11];mov rax,[rsp+48];movdqu [rax+vf],xmm0);
+                        dynasm!(a;movdqu xmm0,[rdx+r11];mov rax,[rsp+40];movdqu [rax+vf],xmm0);
                     }
                     continue;
                 }
                 Sqc2 => {
                     let vf = i.rt as i32 * 16;
-                    dynasm!(a;mov rax,[rsp+48];movdqu xmm0,[rax+vf];movdqu [rdx+r11],xmm0);
+                    dynasm!(a;mov rax,[rsp+40];movdqu xmm0,[rax+vf];movdqu [rdx+r11],xmm0);
                     continue;
                 }
                 Lwc1 => {
                     let ft = i.rt as i32 * 4;
-                    dynasm!(a;mov eax,[rdx+r11];mov r11,[rsp+40];mov [r11+ft],eax);
+                    dynasm!(a;mov eax,[rdx+r11];mov [rcx+FPR+ft],eax);
                     continue;
                 }
                 Swc1 => {
                     let ft = i.rt as i32 * 4;
-                    dynasm!(a;mov rax,[rsp+40];mov eax,[rax+ft];mov [rdx+r11],eax);
+                    dynasm!(a;mov eax,[rcx+FPR+ft];mov [rdx+r11],eax);
                     continue;
                 }
                 Lq => {
@@ -1147,7 +1729,6 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                 _ => return None,
             }
         } else {
-            // The fifth win64 argument follows the return address and shadow space.
             let foff = i.rd as i32 * 4;
             let fd = i.sa as i32 * 4;
             if arithmetic(i.op) {
@@ -1158,7 +1739,7 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                     // With normal inputs in this interval both the product
                     // and a cancellation result remain normal or exactly
                     // zero. Use EVEX per-operation rounding, never MXCSR.
-                    dynasm!(a;mov r11,[rsp+40]);
+                    dynasm!(a;lea r11,[rcx+FPR]);
                     for (k,r) in [i.rd,i.rt].into_iter().enumerate() {
                         let x=k as u8;
                         let at=r as i32*4;
@@ -1172,7 +1753,7 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                             ;sub eax,80<<23;cmp eax,96<<23;jae >slow_fp;valid:);
                     }
                     if op>=28 {
-                        dynasm!(a;mov rax,[rsp+56];movd xmm2,DWORD [rax];movd eax,xmm2
+                        dynasm!(a;movd xmm2,DWORD [rcx+ACC];movd eax,xmm2
                             ;and eax,0x7fff_ffff;jz >valid;sub eax,80<<23
                             ;cmp eax,96<<23;jae >slow_fp;valid:);
                     }
@@ -1185,9 +1766,9 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                         a.extend([0x62u8,0xf1,0x6e,0x78,if op&1==0 {0x58} else {0x5c},0xc0]);
                     }
                     let clear = !(aruanps2_ee::fcr::O|aruanps2_ee::fcr::U) as i32;
-                    dynasm!(a;mov rax,[rsp+64];and DWORD [rax],clear);
+                    dynasm!(a;and DWORD [rcx+FCR],clear);
                     if matches!(op,24..=26|30|31) {
-                        dynasm!(a;mov rax,[rsp+56];movd DWORD [rax],xmm0);
+                        dynasm!(a;movd DWORD [rcx+ACC],xmm0);
                     } else {
                         dynasm!(a;movd DWORD [r11+fd],xmm0);
                         // Keep a result if read again before the next
@@ -1216,7 +1797,7 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                 // Five pushes align the Win64 call and leave 32 bytes of home space.
                 let addr = scalar as *const () as i64;
                 dynasm!(a;push rcx;push rdx;push r8;push r9;push r10;sub rsp,32
-                    ;mov rcx,[rsp+112];mov rdx,[rsp+128];mov r8,[rsp+136]
+                    ;lea rdx,[rcx+ACC];lea r8,[rcx+FCR];lea rcx,[rcx+FPR]
                     ;mov r9d,i.raw as i32;mov rax,QWORD addr;call rax
                     ;add rsp,32;pop r10;pop r9;pop r8;pop rdx;pop rcx);
                 if fast {
@@ -1225,7 +1806,7 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                         if let Some(r) = reg {
                             let host=j as u8+3;
                             let at=*r as i32*4;
-                            dynasm!(a;mov r11,[rsp+40];movd Rx(host),DWORD [r11+at]);
+                            dynasm!(a;lea r11,[rcx+FPR];movd Rx(host),DWORD [r11+at]);
                         }
                     }
                     dynasm!(a;after_fp:);
@@ -1233,27 +1814,27 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                 continue;
             }
             if matches!(i.op, MovS | AbsS | NegS) {
-                dynasm!(a;mov r11,[rsp+40];mov eax,[r11+foff]);
+                dynasm!(a;mov eax,[rcx+FPR+foff]);
                 match i.op {
                     AbsS => dynasm!(a;and eax,0x7fff_ffff),
                     NegS => dynasm!(a;xor eax,i32::MIN),
                     _ => {}
                 }
-                dynasm!(a;mov [r11+fd],eax);
+                dynasm!(a;mov [rcx+FPR+fd],eax);
                 continue;
             }
             // Interlocked moves have already checked VU0 at block entry.
             if matches!(i.op, Qmfc2 | Qmtc2) {
                 let vf = i.rd as i32 * 16;
                 if i.op == Qmtc2 && vf != 0 {
-                    dynasm!(a;mov r11,[rsp+48];movdqu xmm0,[rcx+t];movdqu [r11+vf],xmm0);
+                    dynasm!(a;mov r11,[rsp+40];movdqu xmm0,[rcx+t];movdqu [r11+vf],xmm0);
                 } else if i.op == Qmfc2 && d != 0 {
-                    dynasm!(a;mov r11,[rsp+48];movdqu xmm0,[r11+vf];movdqu [rcx+d],xmm0);
+                    dynasm!(a;mov r11,[rsp+40];movdqu xmm0,[r11+vf];movdqu [rcx+d],xmm0);
                 }
                 continue;
             }
             if i.op == Mtc1 {
-                dynasm!(a;mov r11,[rsp+40];mov eax,[rcx+t];mov [r11+foff],eax);
+                dynasm!(a;mov eax,[rcx+t];mov [rcx+FPR+foff],eax);
                 continue;
             }
             if trapping(i.op) {
@@ -1290,7 +1871,7 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                 else { dynasm!(a;mov rax,[rcx+s]); }
             }
             match i.op {
-                Mfc1 => dynasm!(a;mov r11,[rsp+40];movsxd rax,DWORD [r11+foff]),
+                Mfc1 => dynasm!(a;movsxd rax,DWORD [rcx+FPR+foff]),
                 op if packed(op) => {
                     dynasm!(a;movdqu xmm0,[rcx+s];movdqu xmm1,[rcx+t]);
                     match i.op {
@@ -1432,8 +2013,18 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
         dynasm!(a;movd DWORD [rcx+reg],xmm2);
     }
     if !has_branch {
-        let addr = pc.wrapping_add(ops.len() as u32 * 4) as i32;
+        let addr = pc_at(ops.len()) as i32;
         dynasm!(a;mov r10d,addr)
+    }
+    // Standalone calls always request one or more trips. A zero trip
+    // count is reserved for a tail jump from the native chain guard.
+    // These scalar bodies have no stack arguments or early returns.
+    let tail_link = !iop && timed.is_none() && upper.is_empty() && !repeat && !stream
+        && exits == 0 && ops.iter().all(|i| !trapping(i.op) && !likely(i.op)
+            && !matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
+    let tail = tail_link.then(|| a.new_dynamic_label());
+    if let Some(label) = tail {
+        dynasm!(a;test r9d,r9d;jz =>label);
     }
     dynasm!(a;dec r9d);
     // A register-only loop with no writes cannot change its condition.
@@ -1442,7 +2033,7 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
     // RAM polling is also stable when each changed input is overwritten
     // before use. RAM, scratchpad and device clocks stay fixed in a slice.
     let mut defined = 1u32;
-    let inert = !dependent_load && repeat && ops.iter().all(|i| {
+    let inert = !count_loop && exits == 0 && !access.iter().any(|m| m.store) && !dependent_load && repeat && ops.iter().all(|i| {
         if uses_fpu(i.op) || trapping(i.op) || packed(i.op)
             || matches!(i.op, Op::Qmtc2 | Op::Qmfc2 | Op::Lqc2 | Op::Movz | Op::Movn) {
             return false;
@@ -1459,6 +2050,25 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
     });
     if inert {
         dynasm!(a;cmp r10d,pc as i32;jne >done;xor r9d,r9d;done:);
+    } else if count_loop && repeat {
+        let elapsed = ops.len() as i32;
+        // The sixth argument is private to this entry. Count wraps at 32 bits.
+        dynasm!(a;jz >done;cmp r10d,pc as i32;jne >done
+            ;add DWORD [rsp+48],elapsed;jmp <start;done:);
+    } else if stream {
+        dynasm!(a;jz >done;cmp r10d,pc as i32;jne >done);
+        for (i,m) in access.iter().enumerate() {
+            if m.step == 0 { continue; }
+            let step = m.step as i32;
+            if access.len()==1 {
+                dynasm!(a;add r8,step);
+            } else {
+                // R8 points into the caller's private preflight scratch.
+                let at = i as i32 * 8;
+                dynasm!(a;add QWORD [r8+at],step);
+            }
+        }
+        dynasm!(a;jmp <start;done:);
     } else if repeat {
         dynasm!(a;jz >done;cmp r10d,pc as i32;je <start;done:);
     }
@@ -1466,12 +2076,42 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
     if ops.iter().any(|i| likely(i.op)) {
         dynasm!(a;annul:;dec r9d;bts r9d,31;mov eax,r10d;shl r9,32;or rax,r9;ret);
     }
+    let scalar_block = !iop && timed.is_none() && upper.is_empty() && !repeat && !stream
+            && !ops.iter().any(|i|
+                matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
+    let vector = ops.iter().any(|i|matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
+    let fpu = ops.iter().any(|i|uses_fpu(i.op));
+    // Stable memory addresses can be guarded once for all iterations.
+    // Exits with partial issue or a likely delay slot still use the
+    // standalone path so their fractional trip can be retired precisely.
+    let whole = exits == 0 && !ops.iter().any(|i| trapping(i.op) || likely(i.op));
+    let entry = if !iop && timed.is_none() && upper.is_empty() && (!repeat || inert || whole) && !stream {
+        let successor = if !has_branch {
+            Some(pc_at(ops.len()))
+        } else {
+            let br=ops[ops.len()-2];
+            matches!(br.op, Op::J | Op::Jal).then(||
+                (pc_at(ops.len()-2).wrapping_add(4) & 0xf000_0000) | (br.imm<<2))
+        };
+        chain::emit(&mut a,pc,&bytes[..ops.len()*4],&access,continuation,successor,
+            exits!=0 || ops.iter().any(|i|trapping(i.op)),ops.iter().any(|i|likely(i.op)),fpu,vector,inert,repeat && !inert,loop_base,tail)
+    } else {None};
+    // A non-linkable PC can still have a standalone translation.
+    if entry.is_none() && let Some(label)=tail {
+        dynasm!(a;=>label;ud2);
+    }
+    let mut native=arena.install(a.finalize().ok()?)?;
+    if let Some(at)=entry {
+        native.link=arena.address(&native)?.wrapping_add(at) as usize;
+    }
     Some(Block {
+        continuation,
+        scalar:scalar_block, split_checked: false,
         timed,
         prefixes: Vec::new(),
         interlock: !upper.is_empty() || ops.iter().any(|i| matches!(i.op, Op::Qmfc2 | Op::Qmtc2) && i.raw & 1 != 0),
-        vu: !upper.is_empty() || ops.iter().any(|i| matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2)),
-        fpu: ops.iter().any(|i| uses_fpu(i.op)),
+        vu: !upper.is_empty() || vector,
+        fpu: matches!(timed, Some((_, Timed::Divider(_)))) || fpu,
         fpu_dependencies: ops.iter().fold(0, |mask, i| mask | match i.op {
             Op::Swc1 => 1 << i.rt,
             Op::Mfc1 => 1 << i.rd,
@@ -1479,13 +2119,14 @@ fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block>
                 (1 << i.rd) | (1 << i.rt) | (1 << i.sa),
             _ => 0,
         }),
-        code: Some(arena.install(a.finalize().ok()?)?),
+        code: Some(native),
         words: bytes[..(ops.len()+upper.len()) * 4].to_vec(),
         upper,
         access,
         repeat,
-        linked:link.is_some(),
+        linked:exits != 0,
         loop_base,
+        stream,
     })
 }
 
@@ -1516,6 +2157,64 @@ mod tests {
     }
 
     #[test]
+    fn native_chain_checks_scratchpad_mapping_and_device_status() {
+        let mut b=Bus::new();
+        let mut c=Cache::new();
+        c.enabled=true;
+        let mut e=Ee::new();
+        e.cop0[reg::STATUS]=0; // ERL bypasses TLB entries in kuseg.
+        e.tlb[0]=aruanps2_ee::TlbEntry{mask:0x6000,hi:0x70000000,lo0:0x80000006,lo1:0,g:true};
+        e.refresh();
+        let pc=0x80004000;
+        c.entry(pc).hot=12;
+        // SW, LW with a different virtual base, LW from a live status port.
+        for (i,w) in [0xac220000,0x8c830000,0x8ca60000,0x0000000c].into_iter().enumerate() {
+            b.write32(0x4000+i as u32*4,w);
+        }
+        for i in 1..=4 {
+            e.jump(pc);
+            e.gpr[1]=0x70003ffc;
+            e.gpr[4]=e.gpr[1];
+            e.gpr[2]=i;
+            e.gpr[5]=0xb000f000;
+            b.intc.stat=i as u32+2;
+            let end=e.cycles+3;
+            assert!(c.run(&mut e,&mut b,end));
+            assert_eq!((e.gpr[3],e.gpr[6]),(i,i+2));
+        }
+        e.tlb[0].lo0 &= !4;
+        e.refresh();
+        e.jump(pc);
+        e.gpr[2]=99;
+        let end=e.cycles+3;
+        assert!(!c.run(&mut e,&mut b,end));
+        assert_eq!(e.scratchpad[0x3ffc],4);
+    }
+
+    #[test]
+    fn linked_status_poll_retires_only_complete_trips() {
+        let start = 0x80004000;
+        let mut b = Bus::new();
+        let mut c = Cache::new();
+        let mut e = Ee::new();
+        c.enabled = true;
+        c.entry(start).hot = 12;
+        // LW I_STAT, BEQ to the load, LUI to restore its base.
+        for (i,w) in [0x8c22f000,0x1040fffe,0x3c011001,0xc].into_iter().enumerate() {
+            b.write32(0x4000+i as u32*4,w);
+        }
+        e.jump(start);
+        e.gpr[1] = 0x10010000;
+        assert!(c.run(&mut e,&mut b,6));
+        assert_ne!(c.entry(start).link,0);
+        assert!(c.run(&mut e,&mut b,127));
+        assert_eq!((e.pc,e.cycles),(start,126));
+        b.intc.raise(crate::intc::INT_VBON);
+        assert!(c.run(&mut e,&mut b,129));
+        assert_eq!((e.pc,e.gpr[2],e.cycles),(start+12,4,129));
+    }
+
+    #[test]
     fn native_bus_windows_recheck_each_slice() {
         let start = 0x80004000;
         let mut b = Bus::new();
@@ -1541,6 +2240,223 @@ mod tests {
                 assert_eq!(fast.gpr,slow.gpr);
             }
         }
+    }
+
+
+
+    #[test]
+    fn protected_ram_invalidates_mirrored_cpu_dma_and_bulk_writes() {
+        let mut b=Bus::new();
+        let a=b.ram.protect(0x4000);
+        let bstamp=b.ram.protect(0x5000);
+        assert_eq!(a,b.ram.protect(0x2004004));
+        b.write32(0x2004004,0x24020003);
+        assert_ne!(a,b.ram.protect(0x4000));
+        assert_eq!(bstamp,b.ram.protect(0x5000));
+        b.dma_write(&mut [],0x4005000,[1,2,3,4]);
+        assert_ne!(bstamp,b.ram.protect(0x5000));
+        let v=b.ram.protect(0x4000);
+        b.ram[0x4001]=3;
+        assert_ne!(v,b.ram.protect(0x4000));
+    }
+
+    #[test]
+    fn boot_boundary_linked_returns_stop_at_kernel_hooks() {
+        use crate::kernel::{Kernel, K_IDLE, K_RET_HANDLER, K_RET_THREAD, K_RET_USYS};
+        let mut b=Bus::new();
+        let mut c=Cache::new();
+        c.enabled=true;
+        let mut cpu=Ee::new();
+        let start=0x80004000;
+        b.hle=Some(Box::new(Kernel::new()));
+        b.write32(0x4000,0x03e00008); // jr ra
+        b.write32(0x4004,0x24420001); // addiu v0,v0,1
+        c.entry(start).hot=12;
+        for hook in [K_RET_THREAD,K_RET_HANDLER,K_RET_USYS,K_IDLE] {
+            c.entry(hook).hot=12;
+            for _ in 0..2 {
+                cpu.jump(start);
+                cpu.gpr[31]=hook as u128;
+                let before=cpu.cycles;
+                assert!(c.run(&mut cpu,&mut b,before+100));
+                assert_ne!(c.entry(start).link,0);
+                assert_eq!((cpu.pc,cpu.cycles),(hook,before+2));
+            }
+        }
+    }
+
+    #[test]
+    fn linked_coprocessor_transfers_check_availability_at_entry() {
+        use aruanps2_ee::status::{CU1,CU2};
+        let mut b=Bus::new();
+        let mut c=Cache::new();
+        c.enabled=true;
+        let mut cpu=Ee::new();
+        let start=0x80004000;
+        // LQC2 vf1,0(a0); SQC2 vf1,16(a0); LWC1 f3,0(a0); SWC1 f3,32(a0).
+        for (i,word) in [0xd8810000,0xf8810010,0xc4830000,0xe4830020,12].into_iter().enumerate() {
+            b.write32(0x4000+i as u32*4,word);
+        }
+        c.entry(start).hot=12;
+        cpu.gpr[4]=0x80006000;
+        cpu.cop0[reg::STATUS]|=CU1|CU2;
+        for i in 1..=2 {
+            cpu.jump(start);
+            b.write32(0x6000,i);
+            b.write32(0x600c,i+8);
+            let end=cpu.cycles+4;
+            assert!(c.run(&mut cpu,&mut b,end));
+            assert_ne!(c.entry(start).link,0);
+            assert_eq!(b.vu0.vf[1],[i,0,0,i+8]);
+            assert_eq!(b.read32(0x601c),i+8);
+            assert_eq!(b.read32(0x6020),i);
+        }
+        for disabled in [CU1,CU2] {
+            cpu.jump(start);
+            cpu.cop0[reg::STATUS]=(cpu.cop0[reg::STATUS]|CU1|CU2)&!disabled;
+            b.write32(0x6000,7);
+            let end=cpu.cycles+4;
+            assert!(!c.run(&mut cpu,&mut b,end));
+            assert_eq!(cpu.pc,start);
+            assert_eq!(b.vu0.vf[1][0],2);
+        }
+    }
+
+    #[test]
+    fn chain_observes_store_to_next_target_and_stack_page_change() {
+        let mut b=Bus::new();
+        let mut c=Cache::new();
+        c.enabled=true;
+        let mut cpu=Ee::new();
+        let start=0x80004ff4;
+        // SW v0,0(sp); ADDIU sp,sp,4096; ADDIU v1,zero,8.
+        for (off,word) in [(0x4ff4,0xafa20000),(0x4ff8,0x27bd1000),(0x4ffc,0x24030008),
+                           (0x5000,0x8fa40000),(0x5004,0x24850001),(0x5008,0xc)] {
+            b.write32(off,word);
+        }
+        b.write32(0x7000,41);
+        c.entry(start).hot=12;
+        c.entry(start+12).hot=12;
+        for i in 1..=2 {
+            cpu.jump(start);
+            cpu.gpr[29]=0x80006000;
+            cpu.gpr[2]=30;
+            assert!(c.run(&mut cpu,&mut b,i*5));
+            assert_eq!(cpu.gpr[5],42);
+        }
+        cpu.jump(start);
+        cpu.gpr[29]=0xa2005000;
+        cpu.gpr[2]=0x24040001;
+        assert!(c.run(&mut cpu,&mut b,15));
+        assert_eq!(cpu.pc,0x80005000);
+        assert_eq!(b.read32(0x5000),0x24040001);
+        assert!(c.entry(start+12).block.is_none());
+    }
+
+    #[test]
+    fn tail_transfer_reads_return_register_before_delay_slot() {
+        let mut b=Bus::new();
+        let mut c=Cache::new();
+        c.enabled=true;
+        let mut cpu=Ee::new();
+        let start=0x80004000;
+        c.entry(start).hot=12;
+        for (off,word) in [(0x4000,0x2402000a),(0x4004,0x08001800),(0x4008,0x24420005),
+                           (0x6000,0x24430001),(0x6004,0x03e00008),(0x6008,0x241f0001)] {
+            b.write32(off,word);
+        }
+        for end in [6,12] {
+            cpu.jump(start);
+            cpu.gpr[31]=0x80007100;
+            assert!(c.run(&mut cpu,&mut b,end));
+            assert_eq!((cpu.pc,cpu.gpr[3],cpu.gpr[31]),(0x80007100,16,1));
+            assert_eq!(c.entry(start).block.as_ref().unwrap().continuation,Some((3,0x80006000)));
+        }
+    }
+
+    #[test]
+    fn native_chain_exits_on_adjacent_untranslated_page() {
+        let start=0x80004ff8;
+        let mut b=Bus::new();
+        let mut c=Cache::new();
+        c.enabled=true;
+        b.write32(0x4ff8,0x24420001);
+        b.write32(0x4ffc,0x24420002);
+        b.write32(0x5000,0x24420004);
+        b.write32(0x5004,0x24420008);
+        b.write32(0x5008,0xc);
+        let mut cpu=Ee::new();
+        cpu.jump(start);
+        c.entry(start).hot=12;
+        assert!(c.run(&mut cpu,&mut b,2));
+        assert_ne!(c.entry(start).link,0);
+        // The second page has no compiled target yet. Resume in the
+        // ordinary dispatcher, translating this page for the first time.
+        c.entry(start+8).hot=12;
+        cpu.jump(start);
+        assert!(c.run(&mut cpu,&mut b,6));
+        assert_eq!((cpu.cycles,cpu.pc,cpu.gpr[2]),(6,start+16,18));
+        cpu.jump(start);
+        assert!(c.run(&mut cpu,&mut b,10));
+        assert_eq!((cpu.cycles,cpu.pc,cpu.gpr[2]),(10,start+16,33));
+        b.write32(0x5004,0x24420010);
+        cpu.jump(start);
+        assert!(c.run(&mut cpu,&mut b,14));
+        assert_eq!((cpu.cycles,cpu.pc,cpu.gpr[2]),(12,start+8,36));
+    }
+
+    #[test]
+    fn call_trace_guards_both_pages_and_respects_the_delay_slot() {
+        let start = 0x80004ff8;
+        let mut b = Bus::new();
+        let mut c = Cache::new();
+        c.enabled = true;
+        b.write32(0x4ff8, 0x0c001800); // jal 0x80006000
+        b.write32(0x4ffc, 0x24020007);
+        b.write32(0x6000, 0x24430001);
+        b.write32(0x6004, 0x03e00008);
+        b.write32(0x6008, 0x24640001);
+        let mut cpu = Ee::new();
+        cpu.jump(start);
+        c.entry(start).hot=12;
+        assert!(c.run(&mut cpu,&mut b,5));
+        assert_eq!(cpu.pc,0x80005000);
+        assert_eq!(cpu.gpr[4],9);
+        assert_eq!(c.entry(start).block.as_ref().unwrap().continuation, Some((2,0x80006000)));
+        cpu.jump(start);
+        b.write32(0x6000, 0x24430002);
+        assert!(!c.run(&mut cpu,&mut b,10));
+        assert_eq!(cpu.pc,start);
+        c.entry(start).hot=12;
+        assert!(c.run(&mut cpu,&mut b,10));
+        assert_eq!(cpu.gpr[4],10);
+        cpu.jump(start);
+        assert!(c.run(&mut cpu,&mut b,13));
+        assert_eq!((cpu.pc,cpu.cycles),(0x80006000,12));
+    }
+
+    #[test]
+    fn idle_iop_branch_preserves_a_split_delay_slot() {
+        let mut c=Cache::new();
+        c.enabled=true;
+        let mut cpu=aruanps2_iop::Iop::new();
+        let mut ram=vec![0u8;4096];
+        ram[..4].copy_from_slice(&0x1000ffffu32.to_le_bytes());
+        for end in [16,17] {
+            cpu.jump_to(0);
+            cpu.cycles=0;
+            c.entry(0).hot=32;
+            assert!(c.iop_run(&mut cpu,&mut ram,&[],end));
+            assert_eq!(cpu.in_delay,end==17);
+            assert_eq!(cpu.cycles,end);
+            assert_eq!((cpu.pc,cpu.next_pc), if end==17 {(4,0)} else {(0,4)});
+        }
+        assert!(c.iop_run(&mut cpu,&mut ram,&[],18));
+        assert_eq!((cpu.pc,cpu.next_pc,cpu.in_delay),(0,4,false));
+        assert!(c.iop_run(&mut cpu,&mut ram,&[],19));
+        ram[4]=1;
+        assert!(!c.iop_run(&mut cpu,&mut ram,&[],20));
+        assert!(cpu.in_delay);
     }
 
     #[test]
@@ -1583,6 +2499,158 @@ mod tests {
             assert_eq!(cpu.cycles,if taken {2} else {4});
             assert_eq!(cpu.pc,start + if taken {20} else {16});
             assert_eq!(c.entry(start).block.as_ref().unwrap().words.len(),16);
+        }
+    }
+
+    #[test]
+    fn multiple_exits_preserve_live_values_delays_and_cost() {
+        let start = 0x80004000;
+        for extra in [0x24420001, 0x00401025, 0x0040100b] {
+            for (one,three,cycles,target,value) in [(1,1,2,32,7),(0,1,5,40,9),(0,0,7,28,12)] {
+                let mut b = Bus::new();
+                let mut c = Cache::new();
+                c.enabled = true;
+                c.entry(start).hot = 12;
+                let mut cpu = Ee::new();
+                cpu.jump(start);
+                cpu.r.gpr[1] = one;
+                cpu.r.gpr[3] = three;
+                // The MOVN case forces a handoff to generic native emission.
+                for (n,w) in [0x14200007,0x24020007,extra,0x14600006,0x24420002,
+                              0x24420001,0x24420002,12].into_iter().enumerate() {
+                    b.write32(0x4000+n as u32*4,w);
+                }
+                assert!(c.run(&mut cpu,&mut b,7));
+                assert_eq!(c.entry(start).block.as_ref().unwrap().words.len(),28);
+                assert_eq!(cpu.pc,start+target);
+                assert_eq!(cpu.cycles,cycles);
+                assert_eq!(cpu.gpr32(2),value + u32::from(one==0 && extra==0x24420001));
+            }
+        }
+    }
+
+    #[test]
+    fn linked_loop_retires_partial_last_iteration_after_stores() {
+        let start=0x80004000;
+        let mut b=Bus::new();
+        let mut c=Cache::new();
+        c.enabled=true;
+        c.entry(start).hot=12;
+        let mut cpu=Ee::new();
+        cpu.jump(start);
+        cpu.gpr[1]=7;
+        cpu.gpr[4]=0x80006000;
+        for (n,w) in [0x2421ffff,0x10200005,0x24420001,0xac820000,0x1000fffb,0,12]
+            .into_iter().enumerate() {
+            b.write32(0x4000+n as u32*4,w);
+        }
+        assert!(c.run(&mut cpu,&mut b,128));
+        let block=c.entry(start).block.as_ref().unwrap();
+        assert!(block.repeat && block.linked);
+        assert_eq!(cpu.pc,start+28);
+        assert_eq!(cpu.cycles,39);
+        assert_eq!(cpu.gpr32(2),7);
+        assert_eq!(b.read32(0x6000),6);
+    }
+
+    #[test]
+    fn linked_signed_branch_reads_before_delay_write() {
+        for (opcode, value, taken) in [(0x04200004, -1i64, true), (0x04210004, -1, false),
+                                      (0x04200004, 0, false), (0x04210004, 0, true)] {
+            let start = 0x80004000;
+            let mut b = Bus::new();
+            let mut c = Cache::new();
+            c.enabled = true;
+            c.entry(start).hot = 12;
+            let mut cpu = Ee::new();
+            cpu.jump(start);
+            cpu.r.gpr[1] = value as u128;
+            for (n,w) in [opcode,0x24210001,0x24220007,0x24430001,12].into_iter().enumerate() {
+                b.write32(0x4000+n as u32*4,w);
+            }
+            assert!(c.run(&mut cpu,&mut b,4));
+            assert!(c.entry(start).block.as_ref().unwrap().linked);
+            assert_eq!(cpu.gpr32(1),(value+1) as u32);
+            assert_eq!(cpu.gpr32(3),if taken {0} else {(value+9) as u32});
+            assert_eq!(cpu.pc,start + if taken {20} else {16});
+        }
+    }
+
+    #[test]
+    fn interleaved_streams_stop_before_a_mirrored_code_store() {
+        let start = 0x80004000;
+        let mut b = Bus::new();
+        let mut c = Cache::new();
+        c.enabled = true;
+        c.entry(start).hot = 12;
+        let mut cpu = Ee::new();
+        cpu.jump(start);
+        cpu.gpr[2] = 0xa0003ff0;
+        // Descending pairs of source words, ascending destination pairs.
+        // The source crosses a page after one iteration, the destination
+        // enters the mirrored code page after two.
+        for (i,w) in [0x8c230004,0xac430000,0x8c240000,0xac440004,
+                      0x2421fff8,0x1000fffa,0x24420008].into_iter().enumerate() {
+            b.write32(0x4000+i as u32*4,w);
+        }
+        cpu.gpr[1] = 0x80007000;
+        for i in 0..4 { b.write32(0x6ff8+i*4, i+10); }
+        assert!(c.run(&mut cpu,&mut b,70));
+        let compiled = c.entry(start).block.as_ref().unwrap();
+        assert!(compiled.stream);
+        assert_eq!(compiled.access.len(),2);
+        assert_eq!((cpu.pc,cpu.cycles),(start,14));
+        assert_eq!(cpu.gpr32(2),0xa0004000);
+        assert_eq!(b.read32(0x4000),0x8c230004);
+        assert_eq!([0,4,8,12].map(|i| b.read32(0x3ff0+i)),[13,12,11,10]);
+    }
+
+    #[test]
+    fn two_base_loop_keeps_overlapping_load_store_order() {
+        let start = 0x80004000;
+        let mut b = Bus::new();
+        let mut c = Cache::new();
+        c.enabled = true;
+        c.entry(start).hot = 12;
+        let mut cpu = Ee::new();
+        cpu.jump(start);
+        cpu.gpr[1] = 0x80006000;
+        cpu.gpr[2] = 0x80006004;
+        cpu.gpr[4] = 5;
+        for (n,w) in [0x8c230000,0xac430000,0x24210004,0x2484ffff,
+                      0x1480fffb,0x24420004,12].into_iter().enumerate() {
+            b.write32(0x4000+n as u32*4,w);
+        }
+        b.write32(0x6000,0xabcd);
+        assert!(c.run(&mut cpu,&mut b,300));
+        assert!(c.entry(start).block.as_ref().unwrap().stream);
+        assert_eq!((cpu.pc,cpu.cycles),(start+24,30));
+        for n in 1..=5 { assert_eq!(b.read32(0x6000+n*4),0xabcd); }
+    }
+
+    #[test]
+    fn native_stream_revalidates_on_entry_to_code_page() {
+        for delta in [4i32, -4] {
+            let start = 0x80004000;
+            let mut b = Bus::new();
+            let mut c = Cache::new();
+            c.enabled = true;
+            c.entry(start).hot = 12;
+            let mut cpu = Ee::new();
+            cpu.jump(start);
+            let edge = if delta > 0 { 0x4000 } else { 0x4ffc };
+            cpu.r.gpr[1] = (0xa0000000u32 + edge).wrapping_sub((delta*4) as u32) as u128;
+            cpu.r.gpr[2] = 123;
+            for (n,w) in [0xac220000,0x24210000 | delta as u16 as u32,0x1000fffd,0].into_iter().enumerate() {
+                b.write32(0x4000+n as u32*4,w);
+            }
+            assert!(c.run(&mut cpu,&mut b,16));
+            assert_eq!(c.entry(start).block.as_ref().unwrap().access[0].step as i32,delta);
+            assert_eq!(cpu.pc,start);
+            assert_eq!(cpu.gpr32(1),0xa0000000+edge);
+            for j in 1..=4 {assert_eq!(b.read32(edge.wrapping_sub((delta*j) as u32)),123);}
+            assert!(!c.run(&mut cpu,&mut b,32));
+            assert_ne!(b.read32(edge),123);
         }
     }
 
@@ -1654,7 +2722,7 @@ mod tests {
                 b.write32(0x4000+n*4,w);
             }
             b.write32(0x4050,12);
-            *c.entry(start) = Entry { pc:start,hot:12,block:None };
+            *c.entry(start) = Entry { pc:start,hot:12,link:0,block:None,stamps:[0;2] };
             let end = cpu.cycles+20;
             assert!(c.run(&mut cpu,&mut b,end));
             for _ in 0..20 { reference.step(&mut b); }
@@ -1791,6 +2859,29 @@ mod tests {
     }
 
     #[test]
+    fn native_status_reads_keep_independent_samples_and_resample() {
+        let start = 0x80000000;
+        let mut c = Cache::new();
+        c.enabled = true;
+        c.entry(start).hot = 12;
+        let mut b = Bus::new();
+        let mut cpu = Ee::new();
+        cpu.gpr[1] = 0x1000f000;
+        cpu.gpr[4] = 0x1000f010;
+        b.intc.raise(crate::intc::INT_VBON);
+        for (i,w) in [0x8c220000,0x8c830000,0x00432825,0x0000000c].into_iter().enumerate() {
+            b.write32(i as u32*4,w);
+        }
+        for mask in [0,8] {
+            b.write32(0x1000f010,mask);
+            cpu.jump(start);
+            let end=cpu.cycles+3;
+            assert!(c.run(&mut cpu,&mut b,end));
+            assert_eq!((cpu.gpr[2],cpu.gpr[3],cpu.gpr[5]),(4,mask as u128,4|mask as u128));
+        }
+    }
+
+    #[test]
     fn status_poll_folds_lui_and_observes_next_interrupt() {
         let start = 0x80000000;
         let mut c = Cache::new();
@@ -1887,6 +2978,79 @@ mod tests {
         assert!(!c.run(&mut cpu, &mut b, end));
     }
 
+    fn assert_same_ee(a: &Ee, b: &Ee) {
+        let (mut x, mut y) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
+        a.save(&mut x);
+        b.save(&mut y);
+        assert!(x.buf == y.buf, "EE registers or pipeline state differ");
+    }
+
+    #[test]
+    fn both_integer_dividers_and_dependent_reads_match() {
+        let pc = 0x80004000;
+        let mut bus = Bus::new();
+        let mut cache = Cache::new();
+        cache.enabled = true;
+        for word in [0x0022001a, 0x0022001b, 0x7022001a, 0x7022001b] {
+            for (n, d) in [(0, 0), (3, 0), (u32::MAX, 0), (0x80000000, u32::MAX),
+                           (0x80000001, 7), (1234567, 33), (17, u32::MAX)] {
+                let bank = word & 0x70000000;
+                for (i, op) in [word, 0x24630001, bank | 0x2012, 0x24850001, 12].into_iter().enumerate() {
+                    bus.write32(0x4000 + i as u32 * 4, op);
+                }
+                let (mut fast, mut slow) = (Ee::new(), Ee::new());
+                for cpu in [&mut fast, &mut slow] {
+                    cpu.jump(pc);
+                    cpu.gpr[1] = n as u128;
+                    cpu.gpr[2] = d as u128;
+                    cpu.hi = u128::MAX;
+                    cpu.lo = !0x11223344u128;
+                }
+                for at in [pc, pc + 8] {
+                    *cache.entry(at) = Entry { pc: at, hot: 12, ..Default::default() };
+                }
+                assert!(cache.run(&mut fast, &mut bus, 2));
+                for _ in 0..2 { slow.step(&mut bus); }
+                assert_same_ee(&fast, &slow);
+                // The wait would cross the horizon. No reservation may leak.
+                assert!(!cache.run(&mut fast, &mut bus, 4));
+                assert_same_ee(&fast, &slow);
+                assert!(cache.run(&mut fast, &mut bus, 40));
+                for _ in 0..2 { slow.step(&mut bus); }
+                assert_same_ee(&fast, &slow);
+            }
+        }
+    }
+
+    #[test]
+    fn divider_suffix_observes_writes_and_stalls_across_deadline() {
+        let pc = 0x80004000;
+        let mut bus = Bus::new();
+        let mut cache = Cache::new();
+        cache.enabled = true;
+        for op in [3, 4, 0x16] {
+            for bits in [0u32, 0x40000000, 0xc0000000, 0x7fffffff] {
+                for (i, word) in [0x44811000, 0x460208c0 | op, 0x460208c3, 12].into_iter().enumerate() {
+                    bus.write32(0x4000 + i as u32 * 4, word);
+                }
+                let (mut fast, mut slow) = (Ee::new(), Ee::new());
+                for cpu in [&mut fast, &mut slow] {
+                    cpu.jump(pc);
+                    cpu.cop0[reg::STATUS] |= aruanps2_ee::status::CU1;
+                    cpu.gpr[1] = bits as u128;
+                    cpu.fpr[1] = 0x40400000;
+                }
+                for at in [pc, pc + 8] {
+                    *cache.entry(at) = Entry { pc: at, hot: 12, ..Default::default() };
+                }
+                assert!(cache.run(&mut fast, &mut bus, 2));
+                assert!(cache.run(&mut fast, &mut bus, 3));
+                for _ in 0..3 { slow.step(&mut bus); }
+                assert_same_ee(&fast, &slow);
+            }
+        }
+    }
+
     #[test]
     fn timed_ops_preserve_issue_clock_and_hilo_halves() {
         let start=0x80004000;
@@ -1920,6 +3084,59 @@ mod tests {
     }
 
     #[test]
+    fn native_count_loop_rechecks_each_trip_and_stops_at_compare() {
+        let start = 0x80004000;
+        let mut b = Bus::new();
+        // mfc0 t0,Count / bne t0,t1,head / addiu t2,t2,1
+        for (i,w) in [0x40084800,0x1509fffe,0x254a0001,12].into_iter().enumerate() {
+            b.write32(0x4000 + 4*i as u32,w);
+        }
+        let mut cache = Cache::new();
+        cache.enabled = true;
+        cache.entry(start).hot = 12;
+        for exit in [6, 90] {
+            let mut fast = Ee::new();
+            fast.jump(start);
+            fast.cop0[reg::COUNT] = u32::MAX - 2;
+            fast.cop0[reg::COMPARE] = 15;
+            fast.gpr[9] = exit;
+            let mut reference = Ee::new();
+            reference.r = fast.r.clone();
+            assert!(cache.run(&mut fast, &mut b, 60));
+            assert!(cache.entry(start).block.as_ref().unwrap().repeat);
+            for _ in 0..if exit == 6 { 12 } else { 18 } { reference.step(&mut b); }
+            assert_same_ee(&fast, &reference);
+            assert_eq!(fast.cop0,reference.cop0);
+        }
+    }
+
+    #[test]
+    fn speculative_device_store_does_not_block_earlier_branch() {
+        let start = 0x80004000;
+        let mut b = Bus::new();
+        // Taken BEQ skips the MMIO store. Keep the NOP delay slot.
+        for (i,w) in [0x11090002,0,0xad6a0000,12].into_iter().enumerate() {
+            b.write32(0x4000+4*i as u32,w);
+        }
+        let mut cache = Cache::new();
+        cache.enabled = true;
+        cache.entry(start).hot = 12;
+        let mut fast = Ee::new();
+        fast.gpr[11] = 0xb000f000;
+        for x in [0,1] {
+            fast.jump(start);
+            fast.gpr[8]=x;
+            let mut reference = Ee::new();
+            reference.r = fast.r.clone();
+            let end = fast.cycles + 32;
+            assert!(cache.run(&mut fast,&mut b,end));
+            reference.step(&mut b);
+            reference.step(&mut b);
+            assert_same_ee(&fast,&reference);
+        }
+    }
+
+    #[test]
     fn countdown_stops_on_zero_or_timer_and_preserves_high_half() {
         let start=0x80000000;
         let mut b=Bus::new();
@@ -1938,6 +3155,31 @@ mod tests {
             assert!(c.run(&mut cpu,&mut b,100));
             assert_eq!(cpu.gpr[1],(9u128<<64)|(expected as i64 as u64 as u128));
             assert_eq!((cpu.cycles,cpu.pc),(cycles,start+next));
+        }
+    }
+
+    #[test]
+    fn linked_repeat_keeps_partial_budget_and_returns_unspent_trips() {
+        let start = 0x80004000;
+        let mut b = Bus::new();
+        // Count down by one, accumulating in the branch delay slot.
+        for (i,w) in [0x2421ffff, 0x1420fffe, 0x24420001, 0x0000000c].into_iter().enumerate() {
+            b.write32(0x4000+i as u32*4, w);
+        }
+        let mut cache = Cache::new();
+        cache.enabled = true;
+        cache.entry(start).hot = 12;
+        for (counter, budget) in [(12, 17), (2, 55), (27, 82), (65535,65535)] {
+            let mut cpu = Ee::new();
+            cpu.jump(start);
+            cpu.gpr[1] = counter;
+            assert!(cache.run(&mut cpu, &mut b, budget));
+            assert_ne!(cache.entry(start).link, 0);
+            let trips = counter.min(budget as u128 / 3);
+            assert_eq!(cpu.cycles, 3 * trips as u64);
+            assert_eq!(cpu.gpr[2], trips);
+            assert_eq!(cpu.gpr[1], counter - trips);
+            assert_eq!(cpu.pc, if counter == trips { start + 12 } else { start });
         }
     }
 
@@ -1974,6 +3216,28 @@ mod tests {
         assert!(c.run(&mut cpu, &mut b, 3));
         assert_eq!((cpu.pc, cpu.cycles), (start + 4, 1));
         assert_eq!((cpu.gpr[1],cpu.gpr[2],cpu.gpr[3]), (0x7fffffff,1,0));
+        cpu.step(&mut b);
+        assert_eq!((cpu.cop0[reg::CAUSE] >> 2) & 31, 12);
+    }
+
+    #[test]
+    fn first_instruction_overflow_after_hot_jump_returns_for_retry() {
+        let start = 0x80004000;
+        let mut c = Cache::new();
+        c.enabled = true;
+        c.entry(start).hot = 12;
+        c.entry(start + 16).hot = 12;
+        let mut b = Bus::new();
+        let mut cpu = Ee::new();
+        cpu.jump(start);
+        cpu.gpr[1] = 0x7fffffff;
+        b.write32(0x4000, 0x10000003);
+        b.write32(0x4004, 0x24420001);
+        b.write32(0x4010, 0x20210001);
+        b.write32(0x4014, 0x24630001);
+        b.write32(0x4018, 12);
+        assert!(!c.run_slice(&mut cpu,&mut b,128));
+        assert_eq!((cpu.pc,cpu.cycles,cpu.gpr[2]), (start+16,2,1));
         cpu.step(&mut b);
         assert_eq!((cpu.cop0[reg::CAUSE] >> 2) & 31, 12);
     }
@@ -2047,6 +3311,29 @@ mod tests {
         let end=cpu.cycles+2;
         assert!(!next.run(&mut cpu,&mut b,end));
         assert_eq!(cpu.pc,start);
+    }
+
+    #[test]
+    fn cold_collisions_leave_native_entry_resident() {
+        let start = 0x80004000;
+        let mut bus = Bus::new();
+        let mut cpu = Ee::new();
+        let mut cache = Cache::new();
+        cache.enabled = true;
+        bus.write32(0x4000, 0x24020001);
+        bus.write32(0x4004, 0x24420001);
+        bus.write32(0x4008, 12);
+        cpu.jump(start);
+        cache.entry(start).hot = 12;
+        assert!(cache.run(&mut cpu, &mut bus, 2));
+        for n in 1..10 {
+            let other = start ^ (n * 0x8004);
+            assert_eq!(cache_index(start), cache_index(other));
+            cpu.jump(other);
+            assert!(!cache.run(&mut cpu, &mut bus, 4));
+            assert_eq!(cache.entries[cache_index(start)].pc, start);
+        }
+        assert!(cache.spill.is_empty());
     }
 
     #[test]
@@ -2243,10 +3530,12 @@ mod tests {
         b.write32(0x1000, 0x7fffffff);
         cpu.gpr[1] = 0x80001000;
         cpu.gpr[2] = 1 << 112;
-        for _ in 0..14 {
+        for _ in 0..(ADMIT + EE_HOT) {
             cpu.jump(0x80000000);
-            c.run(&mut cpu, &mut b, 100);
+            assert!(!c.run(&mut cpu, &mut b, 100));
         }
+        cpu.jump(0x80000000);
+        assert!(c.run(&mut cpu, &mut b, 100));
         assert_eq!(cpu.gpr[2], (1 << 112) | 0xffffffff80000000);
         assert_eq!(b.read32(0x1004), 0x80000000);
         cpu.jump(0x80000000);
@@ -2255,6 +3544,27 @@ mod tests {
         cpu.gpr[1] = 0xb0002000;
         assert!(!c.run(&mut cpu, &mut b, 100));
     }
+    #[test]
+    fn native_float_moves_address_the_register_file() {
+        let start = 0x80004000;
+        let mut b = Bus::new();
+        let mut c = Cache::new();
+        c.enabled = true;
+        c.entry(start).hot = 12;
+        let mut cpu = Ee::new();
+        cpu.jump(start);
+        cpu.cop0[reg::STATUS] |= aruanps2_ee::status::CU1;
+        cpu.fpr[1] = 0xc1234567;
+        for (i, op) in [6, 5, 7].into_iter().enumerate() {
+            let src = i as u32 + 1;
+            b.write32(0x4000 + i as u32 * 4, 0x46000000 | src<<11 | (src+1)<<6 | op);
+        }
+        b.write32(0x400c, 12);
+        let end = cpu.cycles + 3;
+        assert!(c.run(&mut cpu, &mut b, end));
+        assert_eq!(&cpu.fpr[2..5], &[0xc1234567, 0x41234567, 0xc1234567]);
+    }
+
     #[test]
     fn native_fpu_rounding_dependencies_and_escape() {
         let start = 0x80004000;
@@ -2314,6 +3624,34 @@ mod tests {
     }
 
     #[test]
+    fn iop_pipeline_pairs_independent_loads_and_stores() {
+        let start = 0x80000000;
+        let mut c = Cache::new();
+        c.enabled = true;
+        c.entry(start).hot = 32;
+        let mut cpu = aruanps2_iop::Iop::new();
+        cpu.jump_to(start);
+        cpu.gpr[1] = 0x1000;
+        let mut ram = vec![0u8; 8192];
+        // LW r2 / LW r3 / SW r2 / SW r3
+        for (i,w) in [0x8c220000u32,0x8c230004,0xac220008,0xac23000c,12].into_iter().enumerate() {
+            ram[i*4..i*4+4].copy_from_slice(&w.to_le_bytes());
+        }
+        ram[4096] = 42;
+        ram[4100] = 93;
+        assert!(!c.iop_run(&mut cpu, &mut ram, &[], 2));
+        assert!(c.iop_run(&mut cpu, &mut ram, &[], 4));
+        assert_eq!((cpu.cycles,cpu.load_reg,cpu.load_val), (4,0,93));
+        assert_eq!((ram[4104],ram[4108]), (42,93));
+        // A store in the delay slot reading the pending destination
+        // needs its old value. Never forward the freshly loaded one.
+        ram[4..8].copy_from_slice(&0xac220008u32.to_le_bytes());
+        cpu.jump_to(start);
+        c.entry(start).block = None;
+        assert!(!c.iop_run(&mut cpu, &mut ram, &[], 8));
+    }
+
+    #[test]
     fn iop_memory_checks_delay_and_aliases() {
         let start = 0x80000000;
         let mut c = Cache::new();
@@ -2344,6 +3682,26 @@ mod tests {
             assert_eq!(cpu.gpr[target as usize],11);
             assert_eq!(ram[4100], if target == 2 {11} else {42});
         }
+    }
+
+    #[test]
+    fn iop_prefix_stops_before_pending_load_and_revalidates_code() {
+        let mut c = Cache::new();
+        c.enabled = true;
+        let mut cpu = aruanps2_iop::Iop::new();
+        let start = 0x80000000;
+        cpu.jump_to(start);
+        c.entry(start).hot = 32;
+        let mut ram = vec![0;4096];
+        for (i,w) in [0x24210001u32,0x24210002,0x8c020000,0,12].into_iter().enumerate() {
+            ram[i*4..i*4+4].copy_from_slice(&w.to_le_bytes());
+        }
+        for _ in 0..63 { assert!(!c.iop_run(&mut cpu,&mut ram,&[],3)); }
+        assert!(c.iop_run(&mut cpu,&mut ram,&[],3));
+        assert_eq!((cpu.pc,cpu.gpr[1],cpu.load_reg),(start+8,3,0));
+        cpu.jump_to(start);
+        ram[0] = 4;
+        assert!(!c.iop_run(&mut cpu,&mut ram,&[],5));
     }
 
     #[test]

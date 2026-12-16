@@ -459,6 +459,13 @@ impl Ee {
         self.cop0[reg::STATUS] & status::CU1 != 0 && self.cycles >= self.fdiv_ready
     }
 
+    /// Read-only translation table and segment mask for native RAM guards.
+    #[inline(always)]
+    pub fn native_mapping(&self) -> (&[u32],u8) {
+        const _: () = assert!(tlb::P_R == 1 && tlb::P_W == 2 && tlb::P_S == 4);
+        (&self.pages,self.seg_ok)
+    }
+
     /// Single page-table lookup for native accesses. Return bus addresses
     /// unchanged for the MMIO slow path. No architectural fault state is
     /// updated here: failed guards retry through the ordinary instruction.
@@ -485,12 +492,20 @@ impl Ee {
     }
 
     /// The caller has checked every guard including the code allocation.
-    /// On a dependency stall let single-step execution charge the wait.
-    pub fn reserve_hilo(&mut self, pipe:usize, elapsed:u32, multiply:bool)->bool {
-        let issue=self.r.cycles+elapsed as u64;
-        if self.pipe_ready[pipe]>issue {return false;}
-        if multiply {self.pipe_ready[pipe]=issue+MULT_LATENCY;}
-        true
+    /// Charge an in-block HI/LO dependency only when the whole block
+    /// still fits. Failed reservations must leave the pipeline unchanged.
+    #[inline]
+    pub fn reserve_native_hilo(&mut self, pipe: usize, elapsed: u32, latency: u64,
+                               slack: u32) -> Option<u32> {
+        let issue = self.r.cycles + elapsed as u64;
+        let wait = self.pipe_ready[pipe].saturating_sub(issue);
+        if wait > slack as u64 { return None; }
+        if latency != 0 { self.pipe_ready[pipe] = issue + wait + latency; }
+        Some(wait as u32)
+    }
+
+    pub fn reserve_hilo(&mut self, pipe: usize, elapsed: u32, multiply: bool) -> bool {
+        self.reserve_native_hilo(pipe, elapsed, if multiply { MULT_LATENCY } else { 0 }, 0).is_some()
     }
 
     /// Translate without side effects before entering a native block.
@@ -524,6 +539,58 @@ impl Ee {
         if self.irq_pending() { return 0; }
         let until = self.cop0[reg::COMPARE].wrapping_sub(self.cop0[reg::COUNT]);
         limit.min(if until == 0 { u64::MAX } else { until as u64 }).min(65535) as u32
+    }
+
+    /// Handle a control edge between translated blocks. The caller has
+    /// validated fetch, IRQ and kernel deadlines and excluded delay slots.
+    /// CP0 writes can change address translation and interrupt delivery,
+    /// so the next block must establish a new budget and mapping.
+    #[inline]
+    pub fn native_control(&mut self, word: u32, nop_delay: bool, condition: bool, budget: u32) -> bool {
+        if budget == 0 { return false; }
+        let pc = self.pc;
+        let next = pc.wrapping_add(4);
+        match word >> 26 {
+            0 if word & 63 == 0x0c => {
+                self.raise(Exc::Sys, pc, false);
+                self.tick(EXCEPTION_CYCLES, None);
+                return true;
+            }
+            0 if word & 63 == 0x0f || word == 0 => (),
+            9 => {
+                let v = self.gpr32((word >> 21 & 31) as usize).wrapping_add(word as i16 as u32);
+                self.r.set_gpr32((word >> 16 & 31) as usize, v);
+            }
+            16 if self.cop0_usable() => match word >> 21 & 31 {
+                4 => {
+                    let v = self.gpr32((word >> 16 & 31) as usize);
+                    self.mtc0((word >> 11 & 31) as usize, word, v);
+                    self.r.jump(next);
+                    self.tick(1, Some((Op::Mtc0, false)));
+                    return true;
+                }
+                16 if word == 0x42000018 => {
+                    self.eret();
+                    self.tick(1, Some((Op::Eret, false)));
+                    return true;
+                }
+                // A BC0 polling loop sees the same DMA condition until the
+                // next service point. Only retire whole branch/NOP pairs.
+                8 if nop_delay && budget >= 2 && word >> 18 & 7 == 0 => {
+                    let taken = condition == (word & 0x10000 != 0);
+                    let dest = next.wrapping_add((word as i16 as u32) << 2);
+                    let issued = if taken && dest == pc { budget & !1 }
+                        else if !taken && word & 0x20000 != 0 { 1 } else { 2 };
+                    self.retire_block(issued, if taken {dest} else {next.wrapping_add(4)});
+                    return true;
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+        self.r.jump(next);
+        self.tick(1, Some((Op::Addiu, false)));
+        true
     }
 
     /// Retire the unit-cost instructions of a block, including Random wrap.

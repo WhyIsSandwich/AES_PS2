@@ -22,19 +22,22 @@ pub struct GpuRenderer {
     waited: u64,
     /// A finished picture collected while making room in `present`.
     done: Option<Picture>,
-    previous: Option<(Crtc, u16)>,
+    previous: Option<(Crtc, u16, bool)>,
 }
 
 // Double-buffered field renderers can alternate XYOFFSET by half a
 // native row. Scan out both buffers on the same vertical grid. Require
 // matching display timing and opposite fields so a steady offset, a mode
 // change or a progressive picture never triggers the correction.
-fn field_shift(previous: Option<(Crtc, u16)>, c: Crtc, y: u16) -> bool {
-    previous.is_some_and(|(p, old)| {
+fn field_shift(previous: Option<(Crtc, u16, bool)>, c: Crtc, y: u16) -> bool {
+    previous.is_some_and(|(p, old, shifted)| {
         c.interlaced() && c.field_mode() && p.smode2 == c.smode2
             && p.odd != c.odd && p.pmode == c.pmode
             && p.display1 == c.display1 && p.display2 == c.display2
-            && old & 15 == 0 && y.checked_sub(old) == Some(8)
+            // The producer can miss a flip. Retain the proven phase
+            // while scanning the very same buffer, even as parity toggles.
+            && ((old & 15 == 0 && y.checked_sub(old) == Some(8))
+                || (shifted && old == y && p.dispfb1 == c.dispfb1 && p.dispfb2 == c.dispfb2))
     })
 }
 
@@ -157,7 +160,7 @@ impl Renderer for GpuRenderer {
 impl GpuRenderer {
     fn scan_out(&mut self, c: Crtc, y: u16, opts: &PresentOpts) -> bool {
         let shift = !opts.field_offset && field_shift(self.previous, c, y);
-        self.previous = Some((c, y));
+        self.previous = Some((c, y, shift));
         let stabilize = c.interlaced() && c.field_mode() && !opts.field_offset;
         self.g.present_field(&c, opts, shift, stabilize)
     }
@@ -166,24 +169,31 @@ impl GpuRenderer {
 
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
-// Ownership of the GPU and one reusable event vector passes between the
-// machine and a single worker. At most one field can be outstanding.
-// Readbacks, state changes and mid-field submissions are ordering barriers.
-struct Field {
-    gpu: Box<GpuRenderer>,
+// Two reusable command buffers permit preparing the next DMA batch
+// during scanout. A display submission collects the preceding field
+// before returning. Barriers drain both workers in submission order.
+struct Batch {
     events: Vec<GsEvent>,
-    display: Crtc,
-    y: u16,
-    opts: PresentOpts,
+    display: Option<(Crtc, u16, PresentOpts)>,
 }
-
+enum Command {
+    Submit(Option<Box<GpuRenderer>>, Batch),
+    Barrier,
+}
+enum Reply {
+    Complete(Batch, Option<RenderedPicture>, Option<String>),
+    Idle(Box<GpuRenderer>),
+}
 struct Parallel {
     scale: u32,
     name: String,
-    tx: SyncSender<Field>,
-    rx: Receiver<(Field, Option<RenderedPicture>)>,
-    local: Option<Field>,
+    tx: SyncSender<Command>,
+    rx: Receiver<Reply>,
+    local: Option<Box<GpuRenderer>>,
+    free: Vec<Vec<GsEvent>>,
+    presenting: bool,
     picture: Option<RenderedPicture>,
+    error: Option<String>,
     waited: u64,
 }
 
@@ -193,51 +203,109 @@ pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
     {
         return Box::new(gpu);
     }
-    let (tx, jobs) = sync_channel::<Field>(1);
-    let (reply, rx) = sync_channel(1);
-    let worker = std::thread::Builder::new().name("PS2 GS".into()).spawn(move || {
-        while let Ok(mut f) = jobs.recv() {
-            if !f.events.is_empty() {
-                f.gpu.submit(&f.events);
-                f.events.clear();
+    let (tx, jobs) = sync_channel(2);
+    let (reply, rx) = sync_channel(2);
+    // Keep completion in submission order, including barriers. There
+    // are still only two reusable event buffers. The reader owns no
+    // rendering state and can return a picture during GS preparation.
+    type Read = Box<dyn FnOnce() -> (Picture, wgpu::Buffer) + Send>;
+    let (send, ready) = sync_channel::<(Reply, Option<Read>)>(2);
+    let (recycle, spare) = sync_channel(2);
+    let reader = std::thread::Builder::new().name("PS2 scanout".into()).spawn(move || {
+        while let Ok((mut result, read)) = ready.recv() {
+            if let (Reply::Complete(_, pic, _), Some(read)) = (&mut result, read) {
+                let (frame, buffer) = read();
+                *pic = Some(shown(frame));
+                let _ = recycle.try_send(buffer);
             }
-            f.gpu.scan_out(f.display, f.y, &f.opts);
-            let pic = f.gpu.finish();
-            // The worker's GPU wait overlaps emulation. Charge only
-            // main-thread stalls when computing adaptive resolution.
-            f.gpu.take_waited();
-            if reply.send((f, pic)).is_err() { break; }
+            if reply.send(result).is_err() { break; }
+        }
+    });
+    if reader.is_err() { return Box::new(gpu); }
+    let worker = std::thread::Builder::new().name("PS2 GS".into()).spawn(move || {
+        let mut active = None;
+        while let Ok(job) = jobs.recv() {
+            let result = match job {
+                Command::Barrier => (Reply::Idle(active.take().expect("GS owner")), None),
+                Command::Submit(owner, mut batch) => {
+                    if owner.is_some() {
+                        debug_assert!(active.is_none());
+                        active = owner;
+                    }
+                    let g = active.as_mut().expect("GS owner");
+                    if !batch.events.is_empty() {
+                        g.submit(&batch.events);
+                        batch.events.clear();
+                    }
+                    let read = batch.display.as_ref().and_then(|(display,y,opts)| {
+                        while let Ok(buf) = spare.try_recv() { g.g.recycle_buffer(buf); }
+                        g.scan_out(*display, *y, opts);
+                        g.g.pending_scanout().map(|f| Box::new(f) as Read)
+                    });
+                    g.take_waited();
+                    (Reply::Complete(batch, None, g.error()), read)
+                }
+            };
+            if send.send(result).is_err() { break; }
         }
     });
     if worker.is_err() { return Box::new(gpu); }
     Box::new(Parallel {
-        scale: gpu.g.scale(),
-        name: gpu.name().to_owned(), tx, rx, waited: 0, picture: None,
-        local: Some(Field {
-            gpu: Box::new(gpu), events: Vec::new(), display: Crtc::default(),
-            y: 0, opts: PresentOpts::default(),
-        }),
+        scale: gpu.g.scale(), name: gpu.name().to_owned(), tx, rx,
+        waited: 0, picture: None, local: Some(Box::new(gpu)),
+        free: vec![Vec::new(),Vec::new()], presenting: false, error: None,
     })
 }
 
 impl Parallel {
-    fn collect(&mut self, block: bool) {
-        if self.local.is_some() { return; }
-        let (f, pic) = if block {
+    fn collect(&mut self, block: bool) -> bool {
+        let result = if block {
             let start = Instant::now();
             let ready = self.rx.recv().expect("GS worker stopped");
             self.waited += start.elapsed().as_nanos() as u64;
             ready
         } else {
-            let Ok(ready) = self.rx.try_recv() else { return };
+            let Ok(ready) = self.rx.try_recv() else { return false };
             ready
         };
-        self.local = Some(f);
-        self.picture = pic;
+        match result {
+            Reply::Idle(g) => self.local = Some(g),
+            Reply::Complete(batch, pic, error) => {
+                if batch.display.is_some() {
+                    self.picture = pic;
+                    self.presenting = false;
+                }
+                self.free.push(batch.events);
+                if error.is_some() { self.error = error; }
+            }
+        }
+        true
     }
+
+    fn enqueue(&mut self, events:&mut Vec<GsEvent>, display:Option<(Crtc,u16,PresentOpts)>) -> bool {
+        while self.free.is_empty() {
+            self.collect(true);
+        }
+        if self.error().is_some() { return false; }
+        let show = display.is_some();
+        let events = std::mem::replace(events,self.free.pop().unwrap());
+        self.tx.send(Command::Submit(self.local.take(),Batch { events, display }))
+            .expect("GS worker stopped");
+        // Offer work before the rendezvous. Keep the same one-field
+        // latency and two-buffer memory bound, including during load.
+        if show {
+            while self.presenting { self.collect(true); }
+            self.presenting = true;
+        }
+        true
+    }
+
     fn renderer(&mut self) -> &mut GpuRenderer {
-        self.collect(true);
-        &mut self.local.as_mut().unwrap().gpu
+        if self.local.is_none() {
+            self.tx.send(Command::Barrier).expect("GS worker stopped");
+            while self.local.is_none() { self.collect(true); }
+        }
+        self.local.as_mut().unwrap()
     }
 }
 
@@ -256,56 +324,92 @@ impl Renderer for Parallel {
         self.scale = self.renderer().g.scale();
         self.picture = None;
     }
-    fn queue_field(&mut self, gs: &mut Gs, opts: &PresentOpts) -> bool {
+    fn queue_batch(&mut self, events:&mut Vec<GsEvent>) -> bool {
+        self.enqueue(events,None)
+    }
+    fn queue_field(&mut self, gs:&mut Gs, opts:&PresentOpts) -> bool {
         let c = Crtc::from_gs(gs);
         let layout = super::present::layout(&c);
         if layout.w == 0 || layout.h == 0 { return false; }
         let Some(events) = gs.events.as_mut() else { return false };
-        self.collect(true);
-        let mut f = self.local.take().unwrap();
-        if f.gpu.error().is_some() {
-            self.local = Some(f);
-            return false;
-        }
-        f.display = c;
-        f.opts = *opts;
-        f.y = (gs.regs[crate::gs::regs::XYOFFSET_1 as usize] >> 32) as u16;
-        std::mem::swap(events, &mut f.events);
-        self.tx.send(f).expect("GS worker stopped");
-        true
+        let y = (gs.regs[crate::gs::regs::XYOFFSET_1 as usize] >> 32) as u16;
+        self.enqueue(events,Some((c,y,*opts)))
     }
     fn present(&mut self, gs: &Gs, o: &PresentOpts) -> bool {
-        self.collect(true);
+        self.renderer();
         self.picture = None;
         self.renderer().present(gs, o)
     }
     fn take_picture(&mut self) -> Option<RenderedPicture> {
-        self.collect(false);
-        self.picture.take().or_else(|| self.local.as_mut()?.gpu.take_picture())
+        while self.collect(false) {}
+        self.picture.take().or_else(|| self.local.as_mut()?.take_picture())
     }
     fn finish(&mut self) -> Option<RenderedPicture> {
         self.renderer().finish().or(self.picture.take())
     }
-    fn error(&self) -> Option<String> { self.local.as_ref()?.gpu.error() }
+    fn error(&self) -> Option<String> { self.error.clone().or_else(|| self.local.as_ref()?.error()) }
     fn take_waited(&mut self) -> u64 {
-        std::mem::take(&mut self.waited) + self.local.as_mut().map_or(0, |f| f.gpu.take_waited())
+        std::mem::take(&mut self.waited) + self.local.as_mut().map_or(0, |g| g.take_waited())
     }
     fn report(&self) -> String {
-        self.local.as_ref().map_or_else(|| format!("GPU renderer {} at {}x (field in flight)\n", self.name, self.scale), |f| f.gpu.report())
+        self.local.as_ref().map_or_else(|| format!("GPU renderer {} at {}x (worker owns renderer)\n", self.name, self.scale), |g| g.report())
     }
+}
+
+#[test]
+fn queued_scanout_keeps_submission_order_across_a_barrier() {
+    let gpu = match GpuRenderer::open() {
+        Ok(g) => g,
+        Err(e) if e.contains("adapter") || e.contains("64-bit") || e.contains("forced") => return,
+        Err(e) => panic!("{e}"),
+    };
+    let mut r = with_worker(gpu);
+    let mut gs = Gs::new();
+    gs.events = Some(Vec::new());
+    gs.pmode = 1 | (1 << 5) | (1 << 7);
+    gs.dispfb1 = 1 << 9;
+    gs.display1 = (63 << 32) | (63 << 44);
+    let opts = PresentOpts::default();
+    for color in [0x332211, 0x665544, 0x998877] {
+        gs.bgcolor = color;
+        if !r.queue_field(&mut gs, &opts) {
+            assert!(r.present(&gs, &opts));
+        }
+    }
+    let final_frame = r.finish().expect("last field before barrier");
+    assert_eq!(final_frame.pixels[0], 0x778899);
+    assert!(r.take_picture().is_none());
+    gs.bgcolor = 0xefcdab;
+    if !r.queue_field(&mut gs, &opts) {
+        assert!(r.present(&gs, &opts));
+    }
+    assert_eq!(r.finish().unwrap().pixels[0], 0xabcdef);
+    assert_eq!(final_frame.pixels[0], 0x778899);
 }
 
 #[test]
 fn align_only_alternating_half_row_fields() {
     let a = Crtc { smode2: 3, ..Default::default() };
     let b = Crtc { odd: true, ..a };
-    assert!(field_shift(Some((a, 0x7900)), b, 0x7908));
-    assert!(!field_shift(Some((a, 0x7908)), b, 0x7908));
-    assert!(!field_shift(Some((a, 0x7900)), a, 0x7908));
-    assert!(!field_shift(Some((a, 0x7900)), b, 0x7910));
+    assert!(field_shift(Some((a, 0x7900, false)), b, 0x7908));
+    assert!(!field_shift(Some((a, 0x7908, false)), b, 0x7908));
+    assert!(!field_shift(Some((a, 0x7900, false)), a, 0x7908));
+    assert!(!field_shift(Some((a, 0x7900, false)), b, 0x7910));
     for mode in [0, 1, 2] {
         let p = Crtc { smode2: mode, ..a };
         let q = Crtc { smode2: mode, ..b };
-        assert!(!field_shift(Some((p, 0)), q, 8));
+        assert!(!field_shift(Some((p, 0, false)), q, 8));
     }
+}
+
+#[test]
+fn repeated_scanout_keeps_phase_only_on_the_same_buffer() {
+    let a = Crtc { smode2: 3, ..Default::default() };
+    let b = Crtc { odd: true, dispfb2: 32, ..a };
+    let held = Crtc { odd: false, ..b };
+    assert!(field_shift(Some((a, 0, false)), b, 8));
+    assert!(field_shift(Some((b, 8, true)), held, 8));
+    assert!(field_shift(Some((held, 8, true)), b, 8));
+    assert!(!field_shift(Some((b, 8, true)), a, 8));
+    assert!(!field_shift(Some((b, 8, true)), held, 0));
 }

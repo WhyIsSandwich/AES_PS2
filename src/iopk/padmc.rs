@@ -1,9 +1,4 @@
-//! Built-in padman / xpadman and mcserv RPC services for games that use the
-//! console's ROM drivers (games that ship PADMAN / MCSERV on the disc run
-//! those on the IOP instead). Every controller / memory card exchange goes
-//! through the SIO2 registers (`sio2.rs`): the pad protocol of `pad.rs`
-//! on ports 0 / 1, the memory card command set on ports 2 / 3.
-//!
+//! Built-in pad service and serial card probe. See card_rpc for file operations.
 //! Sources: the ps2sdk libpad / libmc documentation (RPC function numbers,
 //! the pad areas' layouts and state values), ps2tek's SIO2 and controller
 //! pages (SEND3 words, the 0x42 poll, the 0x43 / 0x44 / 0x4F config
@@ -11,7 +6,6 @@
 //! the RPC-level IOP gives (see `iop_hle`).
 
 use super::*;
-use crate::iop_hle::{MC_NO_CARD, SID_MC};
 use crate::sio2::{
     DEV_CARD, DEV_PAD, R_CTRL, R_FIFOIN, R_FIFOOUT, R_ISTAT, R_RECV1, R_SEND3, RECV1_CONNECTED,
     SIO2_BASE,
@@ -261,29 +255,7 @@ impl IopKernel {
     /// slot).
     pub(crate) fn mc_present(&mut self, slot: u32, ctx: &mut IopCtx) -> bool {
         let r = self.sio2_xfer(2 + (slot & 1), &[DEV_CARD, MC_PROBE, 0, 0], ctx);
-        r.is_some_and(|b| b.get(3) == Some(&crate::sio2::MC_ACK))
+        r.is_some_and(|b| b.contains(&crate::sio2::MC_ACK))
     }
 
-    /// mcserv (0x80000400): init answers 0 ("0 = successful", libmc.h
-    /// mcInit); with no card in the port the call's slot names (probed
-    /// through SIO2), [`MC_NO_CARD`]. Cards that answer get the same "no
-    /// card" answer for now: the card file system is not served yet.
-    pub(crate) fn mc_call(&mut self, h: &[u32], send: &[u8], ctx: &mut IopCtx) {
-        let fno = h[4];
-        if fno == 0xFE {
-            self.answer(SID_MC, h, &[0, 0, 0], Vec::new());
-            return;
-        }
-        let port = le(send, 1) & 1;
-        if self.mc_present(port, ctx) {
-            let key = ("mcserv (card present)".to_string(), fno);
-            if !self.missing.contains_key(&key) {
-                self.note(format!(
-                    "mcserv function {fno:#x}: card in port {port}, not served"
-                ));
-            }
-            *self.missing.entry(key).or_insert(0) += 1;
-        }
-        self.answer(SID_MC, h, &[MC_NO_CARD as u32], Vec::new());
-    }
 }

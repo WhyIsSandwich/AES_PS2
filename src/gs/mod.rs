@@ -52,6 +52,9 @@ pub enum GsEvent {
     },
     /// 64 bits of host -> local data taken by the transfer in progress.
     Image(u64),
+    /// Adjacent HWREG writes. Only the first len words are initialized
+    /// with transfer data. A non-image command always ends a batch.
+    ImageBatch { words: [u64; 32], len: u8 },
 }
 
 /// Size of the ring of recent register writes kept for debug dumps.

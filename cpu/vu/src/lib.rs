@@ -615,14 +615,17 @@ impl Vu {
     }
 
     /// Retire pending results before issuing a pipeline observer.
-    pub fn native_sync(&mut self, ready:u64, wait:u32) -> u64 {
+    /// Q and P do not read MAC or CLIP. Q changes separate status bits,
+    /// so scalar consumers may leave the arithmetic issue log pending.
+    #[inline]
+    pub fn native_scalar_sync(&mut self, ready:u64, wait:u32) -> u64 {
         let until = match wait {
             1 => self.q_pend.map_or(ready,|q| ready.max(q.due)),
             2 | 3 => self.p_pend.last().map_or(ready,|&(due,_)| ready.max(due-(wait==3) as u64)),
             _ => ready,
         };
         self.cycle=until;
-        self.settle();
+        self.settle_scalars(until);
         until
     }
 
@@ -642,18 +645,47 @@ impl Vu {
         result.mac.unwrap_or(0)
     }
 
-    /// A native arithmetic run neither observes flags nor issues Q/P.
+    /// A native arithmetic run may interleave independent scalar events.
     /// Land old events in order, preserving the four-cycle MAC latency.
     /// Each entry holds an issue clock and the two lane masks from
     /// movmskps (negative and zero) in host lane order.
     pub fn finish_arithmetic(&mut self, events: &[[u64;2]]) {
         let end = self.cycle;
-        self.cycle = end - 1;
+        self.retire_arithmetic(events,end-1);
+        self.cycle = end;
+    }
+
+    /// Retire through the issue clock of a flag observer. This includes
+    /// writes that became ready during the observer's operand stall.
+    pub fn retire_arithmetic(&mut self, events:&[[u64;2]], through:u64) {
+        self.cycle = through;
+        let end = through.saturating_add(1);
         self.settle();
         // Pre-existing flag writes precede all writes from this run. Q
         // changes disjoint status bits. Only events still in flight need
         // queue storage, and no instruction in the run observes flags.
-        for &[issue, masks] in events {
+        // MAC writes replace the current flags but accumulate sticky
+        // flags. Retire a run of ordinary sign/zero records with one
+        // status update. CLIP, exceptional values and future writes
+        // retain their exact order and individual issue clocks.
+        let mut events = events;
+        while let Some((&[issue, masks], tail)) = events.split_first() {
+            if masks < 256 && issue + FLAG_LATENCY < end {
+                let mut last = masks;
+                let mut seen = masks;
+                events = tail;
+                while let Some((&[at, bits], rest)) = events.split_first() {
+                    if bits >= 256 || at + FLAG_LATENCY >= end { break; }
+                    seen |= bits;
+                    last = bits;
+                    events = rest;
+                }
+                self.mac = (last as u8).reverse_bits() as u16;
+                let zs = |bits: u64| ((bits & 0xf0 != 0) as u16) | (((bits & 15 != 0) as u16) << 1);
+                self.status = (self.status & !15) | zs(last) | (zs(seen) << 6);
+                continue;
+            }
+            events = tail;
             let (kind,val) = if masks & (1<<16) != 0 {
                 (EV_MAC,masks as u32 & 0xffff)
             } else if masks & 256 != 0 {
@@ -668,7 +700,6 @@ impl Vu {
                 self.flag_q.push_back(ev);
             }
         }
-        self.cycle = end;
     }
 
     /// Issue after the native code has found the latest required lane.
@@ -803,6 +834,11 @@ impl Vu {
             let ev = self.flag_q.pop_front().unwrap();
             apply_ev(&mut self.mac, &mut self.status, &mut self.clip, ev);
         }
+        self.settle_scalars(now);
+    }
+
+    #[inline]
+    fn settle_scalars(&mut self, now:u64) {
         if let Some(q) = self.q_pend
             && q.due <= now
         {

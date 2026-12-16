@@ -304,6 +304,33 @@ const ALL_PSM: [u32; 13] = [
 ];
 
 #[test]
+fn gpu_upload_batches_preserve_partial_pixels_and_cursor() {
+    for mode in [PSMCT32,PSMCT24,PSMCT16,PSMT8,PSMT4] {
+        let (mut a,mut b) = (new_gs(),new_gs());
+        b.local_draw = false;
+        b.events = Some(Vec::new());
+        for gs in [&mut a,&mut b] {
+            gs.write_reg(BITBLTBUF,(mode as u64)<<56);
+            gs.write_reg(TRXREG, 13 | (41<<32));
+            gs.write_reg(TRXDIR,0);
+        }
+        let mut words = Vec::new();
+        for n in 0..300u64 {
+            let d = 0xabcdef0123456789 ^ n;
+            if a.xfer.dir != 0 { words.push(d); }
+            a.write_hwreg(d);
+            b.write_hwreg(d);
+            assert_eq!(a.xfer,b.xfer);
+        }
+        let mut packed = Vec::new();
+        for e in b.events.unwrap() {
+            if let GsEvent::ImageBatch{words,len}=e {packed.extend_from_slice(&words[..len as usize]);}
+        }
+        assert_eq!(packed,words);
+    }
+}
+
+#[test]
 fn host_transfers_round_trip_in_every_mode() {
     for psm in ALL_PSM {
         let mut g = Gs::new();
@@ -1475,6 +1502,36 @@ fn gif_packed_draws_and_reports_events() {
     assert!(!gif.in_packet(0));
     assert_eq!(fb(&g, 3, 4), 0x8033_2211);
     assert_eq!(g.regs[PRIM as usize], PRIM_POINT as u64);
+}
+
+#[test]
+fn packed_path1_batch_matches_scalar_writes_and_adc() {
+    for desc in [0x412,0x512,0x41f2,0x51f2] {
+        let stride = if desc>0xfff {4} else {3};
+        let (mut a, mut b) = (new_gs(), new_gs());
+        let (mut fast, mut slow) = (Gif::new(), Gif::new());
+        let t = tag(7, true, Some(PRIM_TRIANGLE_STRIP), FLG_PACKED, stride as _, desc);
+        for g in [&mut a,&mut b] {
+            g.local_draw = false;
+            g.events = Some(Vec::new());
+        }
+        fast.qword(0,t,&mut a);
+        slow.qword(0,t,&mut b);
+        let mut words = Vec::new();
+        for n in 0..7 {
+            words.push([n,2,0x3f800000+n,0]);
+            if stride==4 { words.push([u32::MAX;4]); }
+            words.extend([[0x1234,5,6,n],
+                [10*n,0x123456,0x12345678,if n == 4 { 0x8000 } else { 0x234 }]]);
+        }
+        assert_eq!(fast.vertices(&words[..3*stride+2],&mut a),Some((3*stride,GifEvent::InTag)));
+        assert_eq!(fast.vertices(&words[3*stride..],&mut a),Some((4*stride,GifEvent::PacketEnd)));
+        for w in words { slow.qword(0,w,&mut b); }
+        assert_eq!(a.events,b.events);
+        assert_eq!(a.regs,b.regs);
+        assert_eq!(a.recent,b.recent);
+        assert!(!fast.in_packet(0));
+    }
 }
 
 #[test]

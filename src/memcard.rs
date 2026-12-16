@@ -23,6 +23,7 @@
 //! stamp.
 
 use std::path::Path;
+pub(crate) mod fs;
 
 pub const PAGE: usize = 512;
 pub const SPARE: usize = 16;
@@ -374,6 +375,7 @@ pub fn format(clock: Timestamp) -> Vec<u8> {
 }
 
 /// A card image: pages with their spare areas.
+#[derive(Clone)]
 pub struct Card {
     data: Vec<u8>,
     dirty: bool,
@@ -427,6 +429,8 @@ impl Card {
     pub fn bytes(&self) -> &[u8] {
         &self.data
     }
+
+    pub fn is_dirty(&self) -> bool { self.dirty }
 
     /// True when pages changed since the last save / take.
     pub fn take_dirty(&mut self) -> bool {
@@ -538,9 +542,11 @@ impl Card {
 
     /// The relative clusters of a chain starting at `first`.
     pub fn chain(&self, sb: &Superblock, first: u32) -> Result<Vec<u32>, String> {
+        if sb.alloc_end > CLUSTERS || sb.alloc_offset > CLUSTERS - sb.alloc_end { return Err("invalid card geometry".into()); }
         let mut out = vec![first];
         let mut cur = first;
         loop {
+            if cur >= sb.alloc_end {return Err("invalid card chain".into());}
             let e = self.fat_entry(sb, cur)?;
             if e == FAT_END {
                 return Ok(out);
@@ -558,6 +564,7 @@ impl Card {
 
     /// The bytes of a chain, `len` of them.
     fn read_chain(&self, sb: &Superblock, first: u32, len: usize) -> Result<Vec<u8>, String> {
+        if len > PAGES as usize * PAGE { return Err("invalid card file length".into()); }
         let mut out = Vec::with_capacity(len);
         for c in self.chain(sb, first)? {
             if out.len() >= len {
@@ -591,7 +598,8 @@ impl Card {
             return Err(format!("{} is not a directory", dir.name));
         }
         let sb = self.superblock()?;
-        self.read_dir_at(&sb, dir.cluster)
+        let data = self.read_chain(&sb, dir.cluster, dir.length as usize * ENTRY)?;
+        Ok(data.chunks(ENTRY).map(DirEntry::parse).collect())
     }
 
     /// The contents of a file entry.

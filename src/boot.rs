@@ -17,7 +17,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::bios::{self, BiosFiles, BootMode, LocalTime};
-use crate::bus::RAM_MASK;
 use crate::cdvd::{Cdvd, CdvdSetup};
 use crate::disc::Disc;
 use crate::elf;
@@ -200,9 +199,13 @@ impl Ps2 {
             if pa as u64 + s.memsz as u64 > kernel::MEM_SIZE as u64 {
                 return Err(format!("segment at {:08X} past the end of memory", s.vaddr));
             }
-            let ram = &mut self.bus.ram;
-            for i in 0..s.memsz as usize {
-                ram[(pa as usize + i) & RAM_MASK as usize] = s.data.get(i).copied().unwrap_or(0);
+            // The parser bounds filesz by memsz. Invalidate the affected
+            // physical pages once, including any zero-filled tail.
+            if s.memsz != 0 {
+                let dst = self.bus.ram.write_span(pa as usize, s.memsz as usize);
+                let (data, bss) = dst.split_at_mut(s.data.len());
+                data.copy_from_slice(&s.data);
+                bss.fill(0);
             }
         }
         kernel::setup_tlb(&mut self.ee);

@@ -752,6 +752,17 @@ impl Cdvd {
         self.raise(why);
     }
 
+    /// The built-in file server can stream an ISO directly into IOP
+    /// memory. Charge one IOP cycle per DMA word, omitting mechanical
+    /// seek latency for this path. Keep the FIFO, interrupts and actual
+    /// completion order. Firmware and module commands use optical timing.
+    pub(crate) fn stream_to_iop(&mut self, now: u64) {
+        if let Job::Read { per, size, .. } = &mut self.job {
+            *per = u64::from(*size).div_ceil(4);
+            self.due = now + *per;
+        }
+    }
+
     /// Words for DMA channel 3: up to `n` when that many are there.
     pub fn dma_take(&mut self, n: usize) -> Option<Vec<u32>> {
         if self.fifo.len() < n {
@@ -763,6 +774,15 @@ impl Cdvd {
     /// A read is still running or its data is not all taken.
     pub fn reading(&self) -> bool {
         matches!(self.job, Job::Read { .. }) || !self.fifo.is_empty()
+    }
+
+    #[cfg(target_arch="x86_64")]
+    pub(crate) fn quiescent(&self)->bool {
+        self.media_known && self.job==Job::Idle && self.fifo.is_empty() && !self.irq_pending
+    }
+
+    pub(crate) fn seeking(&self) -> bool {
+        self.job == Job::Plain && self.ncmd == N_SEEK
     }
 
     // ---- RTC ----------------------------------------------------------

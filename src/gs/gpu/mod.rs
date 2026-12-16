@@ -95,7 +95,9 @@ pub struct Core {
     draw_layout: wgpu::PipelineLayout,
     #[cfg(test)]
     draw_module: wgpu::ShaderModule,
+    triangles: Option<(wgpu::RenderPipeline, wgpu::TextureView)>,
     k_draw: wgpu::ComputePipeline,
+    k_rect: wgpu::ComputePipeline,
     k_clut: wgpu::ComputePipeline,
     k_upload: wgpu::ComputePipeline,
     k_copy: wgpu::ComputePipeline,
@@ -241,9 +243,13 @@ impl Core {
         } else {
             None
         };
+        let hardware = adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE)
+            && std::env::var_os("AES_PS2_COMPUTE_ONLY").is_none();
+        let fragment = if hardware { wgpu::ShaderStages::FRAGMENT } else { wgpu::ShaderStages::empty() };
+        let vertex = if hardware { wgpu::ShaderStages::VERTEX } else { wgpu::ShaderStages::empty() };
         let storage = |b: u32, ro: bool| wgpu::BindGroupLayoutEntry {
             binding: b,
-            visibility: wgpu::ShaderStages::COMPUTE,
+            visibility: wgpu::ShaderStages::COMPUTE | fragment | if ro && b == 3 { vertex } else { wgpu::ShaderStages::empty() },
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: ro },
                 has_dynamic_offset: false,
@@ -253,7 +259,7 @@ impl Core {
         };
         let uniform = |b: u32, size: u64| wgpu::BindGroupLayoutEntry {
             binding: b,
-            visibility: wgpu::ShaderStages::COMPUTE,
+            visibility: wgpu::ShaderStages::COMPUTE | fragment | vertex,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: true,
@@ -316,6 +322,33 @@ impl Core {
         };
         // The kernels compile in parallel on the driver's side where it
         // can; build them all now.
+        let triangles = hardware.then(|| {
+            let format = wgpu::TextureFormat::R8Unorm;
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("GS independent triangles"), layout: Some(&draw_layout),
+                vertex: wgpu::VertexState {
+                    module: &draw_module, entry_point: Some("triangle_vertex"),
+                    buffers: &[], compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &draw_module, entry_point: Some("triangle_fragment"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format, blend: None, write_mask: wgpu::ColorWrites::empty(),
+                    })], compilation_options: Default::default(),
+                }),
+                primitive: Default::default(), multisample: Default::default(),
+                depth_stencil: None, multiview_mask: None, cache: cache.as_ref(),
+            });
+            // The GS writes swizzled storage directly. Only the extent
+            // of this discarded target matters to the rasterizer.
+            let view = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("GS coverage"), size: wgpu::Extent3d { width: 2048, height: 2048, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+            }).create_view(&Default::default());
+            (pipeline, view)
+        });
+        let k_rect = make(&draw_layout, &draw_module, "rectangles");
         let k_draw = make(&draw_layout, &draw_module, "draw");
         let k_clut = make(&draw_layout, &draw_module, "clut");
         let k_upload = make(&draw_layout, &draw_module, "upload");
@@ -357,7 +390,9 @@ impl Core {
             draw_layout,
             #[cfg(test)]
             draw_module,
+            triangles,
             k_draw,
+            k_rect,
             k_clut,
             k_upload,
             k_copy,
@@ -435,6 +470,7 @@ pub(crate) fn recycle_scanout(pixels: Arc<Vec<u32>>) {
 }
 
 struct Pending {
+    submission: wgpu::SubmissionIndex,
     buf: wgpu::Buffer,
     w: usize,
     h: usize,
@@ -663,6 +699,8 @@ impl GsGpu {
 
     fn pipeline(&self, k: Kernel) -> &wgpu::ComputePipeline {
         match k {
+            Kernel::Triangles => unreachable!("render pass"),
+            Kernel::Rect => &self.core.k_rect,
             Kernel::Draw => &self.core.k_draw,
             Kernel::Clut => &self.core.k_clut,
             Kernel::Upload => &self.core.k_upload,
@@ -672,16 +710,34 @@ impl GsGpu {
     }
 
     fn encode(&self, enc: &mut wgpu::CommandEncoder, ops: impl Iterator<Item=(Kernel,u32)>) {
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("gs"),
-            timestamp_writes: None,
-        });
+        let mut compute = None;
         let bind = self.bind.as_ref().expect("gs bind group");
         let mut last: Option<Kernel> = None;
         for (i, (kern, groups)) in ops.enumerate() {
             if groups == 0 {
                 continue;
             }
+            if kern == Kernel::Triangles {
+                drop(compute.take());
+                last = None;
+                let (pipeline, view) = self.core.triangles.as_ref().unwrap();
+                let mut draw = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("GS triangles"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view, resolve_target: None, depth_slice: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Discard },
+                    })],
+                    depth_stencil_attachment: None, timestamp_writes: None,
+                    occlusion_query_set: None, multiview_mask: None,
+                });
+                draw.set_pipeline(pipeline);
+                draw.set_bind_group(0, bind, &[(i as u64 * OP_STRIDE) as u32]);
+                draw.draw(0..3, 0..groups);
+                continue;
+            }
+            let pass = compute.get_or_insert_with(|| enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gs"), timestamp_writes: None,
+            }).forget_lifetime());
             if last != Some(kern) {
                 pass.set_pipeline(self.pipeline(kern));
                 last = Some(kern);
@@ -696,6 +752,7 @@ impl GsGpu {
     /// once; the GPU runs it while the machine goes on.
     pub fn submit(&mut self, events: &[GsEvent]) {
         let k = self.k;
+        self.rec.triangle_pass = self.core.triangles.is_some();
         self.rec.begin(k);
         for e in events {
             self.rec.event(e);
@@ -1056,13 +1113,14 @@ impl GsGpu {
             }),
         };
         enc.copy_buffer_to_buffer(buf(&self.pics[cur]), 0, &rb, 0, size);
-        self.core.queue.submit([enc.finish()]);
+        let submission = self.core.queue.submit([enc.finish()]);
         let mapped = Arc::new(AtomicBool::new(false));
         let m2 = mapped.clone();
         rb.slice(..size).map_async(wgpu::MapMode::Read, move |_| {
             m2.store(true, Ordering::Release)
         });
         self.pending.push_back(Pending {
+            submission,
             buf: rb,
             w: ow,
             h: oh,
@@ -1092,8 +1150,31 @@ impl GsGpu {
     /// The oldest picture in flight (waits for the GPU); None when none.
     pub fn finish(&mut self) -> Option<Picture> {
         let p = self.pending.pop_front()?;
+        let (pic, buf) = Self::read_scanout(&self.core.device, p);
+        self.recycle_buffer(buf);
+        Some(pic)
+    }
+
+    pub(crate) fn recycle_buffer(&mut self, buf: wgpu::Buffer) {
+        if self.spare.len() < 4 {
+            let cap = buf.size();
+            self.spare.push((buf, cap));
+        }
+    }
+
+    // Only the staged copy and its submission fence leave the GS.
+    // The device handle is shared, all rendering state stays here.
+    pub(crate) fn pending_scanout(&mut self) -> Option<impl FnOnce() -> (Picture, wgpu::Buffer) + Send + 'static + use<>> {
+        let p = self.pending.pop_front()?;
+        let device = self.core.device.clone();
+        Some(move || Self::read_scanout(&device, p))
+    }
+
+    fn read_scanout(device: &wgpu::Device, p: Pending) -> (Picture, wgpu::Buffer) {
         if !p.mapped.load(Ordering::Acquire) {
-            let _ = self.core.device.poll(wgpu::PollType::wait_indefinitely());
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: Some(p.submission), timeout: None,
+            });
         }
         let n = p.w * p.h;
         let mut px = SCANOUT.try_lock().map(|mut v|std::mem::take(&mut *v)).unwrap_or_default();
@@ -1118,16 +1199,7 @@ impl GsGpu {
             }
         }
         p.buf.unmap();
-        let cap = p.buf.size();
-        if self.spare.len() < 4 {
-            self.spare.push((p.buf, cap));
-        }
-        Some(Picture {
-            pixels: Arc::new(px),
-            w: p.w,
-            h: p.h,
-            k: p.k,
-        })
+        (Picture { pixels: Arc::new(px), w: p.w, h: p.h, k: p.k }, p.buf)
     }
 
     /// The newest finished picture without waiting (older finished ones

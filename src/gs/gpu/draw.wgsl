@@ -262,8 +262,13 @@ fn texel_at(lvl: u32, x: i32, y: i32) -> u32 {
     var j = 0u;
     if g_hi {
         let k = i32(g_k);
-        tx = divf32(x, k);
-        ty = divf32(y, k);
+        if k == 4 {
+            tx = x >> 2u;
+            ty = y >> 2u;
+        } else {
+            tx = divf32(x, k);
+            ty = divf32(y, k);
+        }
         j = u32(y - ty * k) * g_k + u32(x - tx * k);
     }
     tx = wrap(tx, cw(10u), max(w, 1), i32(cw(12u)) >> lvl, i32(cw(13u)) >> lvl);
@@ -351,6 +356,12 @@ fn log2_recip_q(q32: u32) -> i32 {
 }
 
 fn lod_of(q32: u32) -> i32 {
+    if (pw(37u) & 8u) != 0u { return bitcast<i32>(pw(37u)) >> 16u; }
+    // If both filters always sample the same level with the same
+    // kernel, the LOD cannot change a texel or the filtering choice.
+    if cw(18u) == (cw(19u) & 1u) && (cw(19u) & 6u) == 0u {
+        return 0;
+    }
     let k = bitcast<i32>(cw(21u));
     if cw(16u) != 0u {
         return k;
@@ -369,15 +380,20 @@ struct Attr {
     q: u64,
     u: i32,
     v: i32,
+    projected: bool,
 }
 
 // Texture coordinates (12.4 texels) and LOD (texcoord in raster.rs).
 fn texcoord(a: Attr) -> vec3<i32> {
+    if a.projected { return vec3<i32>(a.u, a.v, lod_of(f64to32(a.q))); }
     if (cw(0u) & 16u) != 0u {
         return vec3<i32>(a.u, a.v, lod_of(0x3F800000u));
     }
     let w = u64(1023u + min(cw(4u), 10u) + 4u) << 52u;
     let h = u64(1023u + min(cw(5u), 10u) + 4u) << 52u;
+    if a.q == F64_ONE {
+        return vec3<i32>(ffloor_i(fmul(a.s, w)), ffloor_i(fmul(a.t, h)), lod_of(0x3F800000u));
+    }
     let u = ffloor_i(fmul(fdiv(a.s, a.q), w));
     let v = ffloor_i(fmul(fdiv(a.t, a.q), h));
     return vec3<i32>(u, v, lod_of(f64to32(a.q)));
@@ -450,6 +466,19 @@ fn blend_channel(al: u32, cs: i32, cd: i32, as_: i32, ad: i32) -> i32 {
 // One fragment through the pipeline (shade in pixel.rs). (x, y) is the
 // native pixel, (hx, hy) the pixel at the drawing resolution, j its
 // sample plane.
+// Depth rejection has no side effects. Keep writes after alpha and
+// destination tests, but avoid interpolation and sampling on hidden pixels.
+fn visible(x: u32, y: u32, j: u32, z: u32) -> bool {
+    let te = cw(34u);
+    if (te & 0x10000u) == 0u { return true; }
+    let mode = (te >> 17u) & 3u;
+    if mode < 2u { return mode == 1u; }
+    let psm = cw(41u);
+    let zs = min(z, z_max(psm));
+    let zd = read_pixel(psm, cw(40u) * 32u, cw(37u), x, y, j);
+    return select(zs > zd, zs >= zd, mode == 2u);
+}
+
 fn shade(x: i32, y: i32, hx: u32, hy: u32, j: u32, a: Attr, uvl: vec3<i32>) {
     if x < i32(cw(29u)) || x > i32(cw(30u)) || y < i32(cw(31u)) || y > i32(cw(32u)) {
         return;
@@ -496,7 +525,10 @@ fn shade(x: i32, y: i32, hx: u32, hy: u32, j: u32, a: Attr, uvl: vec3<i32>) {
     let fpsm = cw(38u);
     let fbp = cw(36u) * 32u;
     let fbw = cw(37u);
-    let dst = read_pixel(fpsm, fbp, fbw, ux, uy, j);
+    var dst = 0u;
+    if (attr & 8u) != 0u || cw(39u) != 0u || fb_is24(fpsm) || (te & 0x4001u) != 0u {
+        dst = read_pixel(fpsm, fbp, fbw, ux, uy, j);
+    }
     let is16 = fb_is16(fpsm);
     let is24 = fb_is24(fpsm);
     if (te & (1u << 14u)) != 0u && !is24 {
@@ -514,25 +546,6 @@ fn shade(x: i32, y: i32, hx: u32, hy: u32, j: u32, a: Attr, uvl: vec3<i32>) {
     let zbp = cw(40u) * 32u;
     let zs = min(a.z, z_max(zpsm));
     if (te & (1u << 16u)) != 0u {
-        let zd = read_pixel(zpsm, zbp, fbw, ux, uy, j);
-        var zpass = false;
-        switch (te >> 17u) & 3u {
-            case 0u: {
-                zpass = false;
-            }
-            case 1u: {
-                zpass = true;
-            }
-            case 2u: {
-                zpass = zs >= zd;
-            }
-            default: {
-                zpass = zs > zd;
-            }
-        }
-        if !zpass {
-            return;
-        }
         if w_z && cw(42u) == 0u {
             write_pixel(zpsm, zbp, fbw, ux, uy, zs, j);
         }
@@ -589,7 +602,7 @@ fn shade(x: i32, y: i32, hx: u32, hy: u32, j: u32, a: Attr, uvl: vec3<i32>) {
 // ----------------------------------------------------------- primitives
 
 fn vattr(n: u32) -> Attr {
-    return Attr(vz(n), vcol(n), vf(n), f32to64(vs(n)), f32to64(vt(n)), f32to64(vq(n)), vu(n), vv(n));
+    return Attr(vz(n), vcol(n), vf(n), f32to64(vs(n)), f32to64(vt(n)), f32to64(vq(n)), vu(n), vv(n), false);
 }
 
 struct Hit {
@@ -778,40 +791,73 @@ fn sum3(w: W3, a: i64, b: i64, c: i64) -> i64 {
 }
 
 fn fl3(w: W3, s0: u32, s1: u32, s2: u32) -> u64 {
+    // With nonnegative weights of at most 29 bits, a common
+    // binary32 attribute times their sum is exact in binary64.
+    if s0 == s1 && s1 == s2 && (s0 & 0x7F800000u) != 0x7F800000u
+        && w.area < 536870912li && w.w0 >= 0li && w.w1 >= 0li && w.w2 >= 0li {
+        return f32to64(s0);
+    }
     let m0 = fmul(i64to64(w.w0), f32to64(s0));
     let m1 = fmul(i64to64(w.w1), f32to64(s1));
     let m2 = fmul(i64to64(w.w2), f32to64(s2));
     return fdiv(fadd(fadd(m0, m1), m2), i64to64(w.area));
 }
 
+fn tri_z(w: W3) -> u32 {
+    let covered = w.w0 >= 0li && w.w1 >= 0li && w.w2 >= 0li;
+    if vz(0u) == vz(1u) && vz(1u) == vz(2u) {
+        return vz(0u);
+    } else if covered && w.area <= 2147483647li {
+        return u32(sum3(w,u2i(vz(0u)),u2i(vz(1u)),u2i(vz(2u))));
+    } else {
+        // Z: the weighted sum needs 66 bits; split Z in 16-bit halves.
+        let zh = sum3(w, u2i(vz(0u) >> 16u), u2i(vz(1u) >> 16u), u2i(vz(2u) >> 16u));
+        let sh = w.w0 * u2i(vz(0u) >> 16u) + w.w1 * u2i(vz(1u) >> 16u) + w.w2 * u2i(vz(2u) >> 16u);
+        let rh = sh - zh * w.area;
+        let lo = w.w0 * u2i(vz(0u) & 0xFFFFu) + w.w1 * u2i(vz(1u) & 0xFFFFu) + w.w2 * u2i(vz(2u) & 0xFFFFu);
+        return clampz((zh << 16u) + divf((rh << 16u) + lo, w.area));
+    }
+}
+
 fn tri_attr(w: W3) -> Attr {
     var a: Attr;
-    if (cw(0u) & 1u) != 0u {
+    let covered = w.w0 >= 0li && w.w1 >= 0li && w.w2 >= 0li;
+    if (cw(0u) & 1u) != 0u && (pw(8u) != pw(18u) || pw(18u) != pw(28u)) {
         let c0 = vcol(0u);
         let c1 = vcol(1u);
         let c2 = vcol(2u);
-        a.c = vec4<i32>(i32(sum3(w, i64(c0.x), i64(c1.x), i64(c2.x))), i32(sum3(w, i64(c0.y), i64(c1.y), i64(c2.y))),
+        // For covered pixels the sum is bounded by area * 255.
+        if covered && w.area <= 8421504li {
+            a.c = (c0 * i32(w.w0) + c1 * i32(w.w1) + c2 * i32(w.w2)) / i32(w.area);
+        } else {
+            a.c = vec4<i32>(i32(sum3(w, i64(c0.x), i64(c1.x), i64(c2.x))), i32(sum3(w, i64(c0.y), i64(c1.y), i64(c2.y))),
             i32(sum3(w, i64(c0.z), i64(c1.z), i64(c2.z))), i32(sum3(w, i64(c0.w), i64(c1.w), i64(c2.w))));
+        }
     } else {
         let p = pw(36u);
         a.c = vec4<i32>(i32(p & 0xFFu), i32((p >> 8u) & 0xFFu), i32((p >> 16u) & 0xFFu), i32(p >> 24u));
     }
-    // Z: the weighted sum needs 66 bits; split Z in 16-bit halves.
-    let zh = sum3(w, u2i(vz(0u) >> 16u), u2i(vz(1u) >> 16u), u2i(vz(2u) >> 16u));
-    let sh = w.w0 * u2i(vz(0u) >> 16u) + w.w1 * u2i(vz(1u) >> 16u) + w.w2 * u2i(vz(2u) >> 16u);
-    let rh = sh - zh * w.area;
-    let lo = w.w0 * u2i(vz(0u) & 0xFFFFu) + w.w1 * u2i(vz(1u) & 0xFFFFu) + w.w2 * u2i(vz(2u) & 0xFFFFu);
-    a.z = clampz((zh << 16u) + divf((rh << 16u) + lo, w.area));
-    a.f = i32(sum3(w, i64(vf(0u)), i64(vf(1u)), i64(vf(2u))));
+    if (cw(0u) & 4u) != 0u {
+        a.f = i32(sum3(w, i64(vf(0u)), i64(vf(1u)), i64(vf(2u))));
+    }
     a.q = F64_ONE;
     if (cw(0u) & 2u) != 0u {
         if (cw(0u) & 16u) != 0u {
             a.u = i32(sum3(w, i64(vu(0u)), i64(vu(1u)), i64(vu(2u))));
             a.v = i32(sum3(w, i64(vv(0u)), i64(vv(1u)), i64(vv(2u))));
         } else {
-            a.s = fl3(w, vs(0u), vs(1u), vs(2u));
-            a.t = fl3(w, vt(0u), vt(1u), vt(2u));
-            a.q = fl3(w, vq(0u), vq(1u), vq(2u));
+            let fixed_lod = (pw(37u) & 8u) != 0u || cw(16u) != 0u || (cw(18u) == (cw(19u) & 1u) && (cw(19u) & 6u) == 0u);
+            let scaled = project_triangle(w);
+            if scaled.z != 0 {
+                a.projected = true;
+                if !fixed_lod { a.q = fl3(w, vq(0u), vq(1u), vq(2u)); }
+                a.u = scaled.x;
+                a.v = scaled.y;
+            } else {
+                a.s = fl3(w, vs(0u), vs(1u), vs(2u));
+                a.t = fl3(w, vt(0u), vt(1u), vt(2u));
+                a.q = fl3(w, vq(0u), vq(1u), vq(2u));
+            }
         }
     }
     return a;
@@ -819,16 +865,6 @@ fn tri_attr(w: W3) -> Attr {
 
 fn tri_in(w: i64, e: u32) -> bool {
     return w > 0li || (w == 0li && ((pw(37u) >> e) & 1u) != 0u);
-}
-
-fn triangle(k: i32, X: i32, Y: i32) -> Hit {
-    var h: Hit;
-    let w = tri_w(k, X, Y);
-    h.ok = tri_in(w.w0, 0u) && tri_in(w.w1, 1u) && tri_in(w.w2, 2u);
-    if h.ok {
-        h.a = tri_attr(w);
-    }
-    return h;
 }
 
 // Brings a coordinate (12.4 texels, up to +-2^30) into +-2^25 so it can
@@ -862,13 +898,16 @@ fn tex_uv(kind: u32, k: i32, X: i32, Y: i32, a: Attr) -> vec3<i32> {
     }
     let px = divf32(X, k);
     let py = divf32(Y, k);
-    var na: Attr;
+    var n: vec2<i32>;
     if kind == 6u {
-        na = sprite_attr(1, px, py);
+        let coords = texcoord(sprite_attr(1, px, py));
+        n = vec2<i32>(fold(coords.x), fold(coords.y));
     } else {
-        na = tri_attr(tri_w(1, px, py));
+        // Only FST triangles receive anchors from the recorder.
+        let w = tri_w(1, px, py);
+        n.x = fold(i32(sum3(w, i64(vu(0u)), i64(vu(1u)), i64(vu(2u)))));
+        n.y = fold(i32(sum3(w, i64(vv(0u)), i64(vv(1u)), i64(vv(2u)))));
     }
-    let n = vec2<i32>(fold(texcoord(na).x), fold(texcoord(na).y));
     if (fl & 1u) != 0u {
         var sub = X - px * k;
         if (fl & 4u) != 0u {
@@ -886,13 +925,52 @@ fn tex_uv(kind: u32, k: i32, X: i32, Y: i32, a: Attr) -> vec3<i32> {
     return t;
 }
 
-fn raster(pi: u32, X: u32, Y: u32) {
+// Exact signed fixed-point interpolation. The recorder proves both
+// products fit in i32, including reversed rectangles and native anchors.
+fn rect_axis(pos:i32, k:i32, origin:i32, end:i32, uv:i32, limit:i32, anchor:bool, flip:bool) -> i32 {
+    let extent = abs(end - origin);
+    let delta = select(uv - limit, limit - uv, end >= origin);
+    if anchor && k > 1 {
+        let base = pos / k;
+        let sub = select(pos % k, k - 1 - pos % k, flip);
+        let value = fold(uv + divf32((base * 16 - origin) * delta, extent));
+        return k * 16 * (value >> 4u) + 16 * sub + (value & 15);
+    }
+    let value = uv + divf32((pos * 16 - origin * k) * delta, extent * k);
+    return select(fold(value) * k, value, k == 1);
+}
+
+fn raster(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool) {
     P = pi * PW;
+    let lo = pw(38u);
+    let hi = pw(39u);
+    if native.x < (lo & 65535u) || native.y < (lo >> 16u)
+        || native.x > (hi & 65535u) || native.y > (hi >> 16u) {
+        return;
+    }
     C = pw(1u) * CW;
     let k = i32(g_k);
     let kind = pw(0u);
     let x = i32(X);
     let y = i32(Y);
+    if rect {
+        if x < ceil16(min(vx(0u),vx(1u))*k) || x >= ceil16(max(vx(0u),vx(1u))*k) ||
+           y < ceil16(min(vy(0u),vy(1u))*k) || y >= ceil16(max(vy(0u),vy(1u))*k) { return; }
+        var a: Attr;
+        a.z = vz(1u);
+        a.c = vcol(1u);
+        a.f = vf(1u);
+        var uv = vec3<i32>(0);
+        if (cw(0u) & 2u) != 0u {
+            let fl = pw(3u);
+            uv.x = rect_axis(x,k,vx(0u),vx(1u),vu(0u),vu(1u),(fl&1u)!=0u,(fl&4u)!=0u);
+            uv.y = rect_axis(y,k,vy(0u),vy(1u),vv(0u),vv(1u),(fl&2u)!=0u,(fl&8u)!=0u);
+            uv.z = lod_of(0x3F800000u);
+        }
+        if !visible(native.x,native.y,(Y%g_k)*g_k+X%g_k,a.z) { return; }
+        shade(i32(native.x),i32(native.y),X,Y,(Y%g_k)*g_k+X%g_k,a,uv);
+        return;
+    }
     var h: Hit;
     switch kind {
         case 0u: {
@@ -905,17 +983,50 @@ fn raster(pi: u32, X: u32, Y: u32) {
             h = sprite(k, x, y);
         }
         default: {
-            h = triangle(k, x, y);
+            let w = tri_w(k, x, y);
+            if !(tri_in(w.w0, 0u) && tri_in(w.w1, 1u) && tri_in(w.w2, 2u)) { return; }
+            let z = tri_z(w);
+            if !visible(native.x,native.y,(Y%g_k)*g_k+X%g_k,z) { return; }
+            h.ok = true;
+            h.a = tri_attr(w);
+            h.a.z = z;
         }
     }
     if !h.ok {
         return;
     }
+    if (kind < 3u || kind == 6u) && !visible(native.x,native.y,(Y%g_k)*g_k+X%g_k,h.a.z) { return; }
     var uvl = vec3<i32>(0);
     if (cw(0u) & 2u) != 0u {
         uvl = tex_uv(kind, k, x, y, h.a);
     }
-    shade(divf32(x, k), divf32(y, k), X, Y, (Y % g_k) * g_k + X % g_k, h.a, uvl);
+    shade(i32(native.x), i32(native.y), X, Y, (Y % g_k) * g_k + X % g_k, h.a, uvl);
+}
+
+// Hardware coverage for batches with proven exclusive pixel ownership.
+// Translate GS integer sample positions to host pixel centers. The
+// viewport is power-of-two so all 12.4 inputs are exactly representable.
+struct VertexOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) id: u32,
+}
+@vertex
+fn triangle_vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> VertexOut {
+    let pi = opw(0u) + i;
+    let base = pi * PW + 4u + v * 10u;
+    let coord = vec2<f32>(f32(prims[base]), f32(prims[base+1u]));
+    let xy = coord * (f32(opw(1u)) / 16.0) + vec2<f32>(0.5);
+    let clip = xy * vec2<f32>(1.0/1024.0, -1.0/1024.0) + vec2<f32>(-1.0, 1.0);
+    return VertexOut(vec4<f32>(clip, 0.0, 1.0), pi);
+}
+
+@fragment
+fn triangle_fragment(f: VertexOut) -> @location(0) f32 {
+    let k = opw(1u);
+    setup(k > 1u, k);
+    let xy = vec2<u32>(f.clip.xy);
+    raster(f.id, xy.x, xy.y, xy / k, false);
+    return 0.0;
 }
 
 // ------------------------------------------------------------- kernels
@@ -931,7 +1042,16 @@ fn setup(hi: bool, k: u32) {
 @compute @workgroup_size(64)
 fn draw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
     @builtin(local_invocation_index) li: u32) {
-    let group = wg.x + wg.y * nw.x;
+    draw_group(wg.x + wg.y * nw.x, li, false);
+}
+
+@compute @workgroup_size(64)
+fn rectangles(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
+    @builtin(local_invocation_index) li: u32) {
+    draw_group(wg.x + wg.y * nw.x, li, true);
+}
+
+fn draw_group(group:u32, li:u32, rect:bool) {
     let k = opw(1u);
     let t = group / (k * k);
     if t >= opw(3u) {
@@ -954,10 +1074,23 @@ fn draw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
     let ox = (txy & 0xFFFFu) * side;
     let oy = (txy >> 16u) * side;
     let sub = group % (k * k);
-    let x = ox + (sub % k) * 8u + li % 8u;
-    let y = oy + (sub / k) * 8u + li / 8u;
+    // At 4x, 16 samples of each GS word are consecutive in him.
+    // Send consecutive lanes to consecutive samples, then to the
+    // other three words of the same swizzled 2x2 quad.
+    var x: u32;
+    var y: u32;
+    var pixel: vec2<u32>;
+    if k == 4u {
+        x = ox + (sub & 3u) * 8u + ((li >> 2u) & 4u) + (li & 3u);
+        y = oy + (sub >> 2u) * 8u + ((li >> 3u) & 4u) + ((li >> 2u) & 3u);
+        pixel = vec2<u32>(x >> 2u, y >> 2u);
+    } else {
+        x = ox + (sub % k) * 8u + li % 8u;
+        y = oy + (sub / k) * 8u + li / 8u;
+        pixel = vec2<u32>(x, y) / k;
+    }
     for (var i = 0u; i < ln; i++) {
-        raster(bins[ls + i], x, y);
+        raster(bins[ls + i], x, y, pixel, rect);
     }
 }
 

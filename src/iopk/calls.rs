@@ -248,6 +248,7 @@ impl IopKernel {
                     t.wait = Wait::None;
                     t.frames.clear();
                     self.k.events.retain(|e| !(e.kind == EV_WAKE && e.id == a0));
+                    self.refresh_deadline();
                     self.ret(0);
                 }
                 Some(_) => self.reti(KE_ILLEGAL_CONTEXT),
@@ -323,6 +324,7 @@ impl IopKernel {
                 Some(i) if self.k.threads[i].status & THS_WAIT != 0 => {
                     self.ret(0);
                     self.k.events.retain(|e| !(e.kind == EV_WAKE && e.id == a0));
+                    self.refresh_deadline();
                     self.wake(i, KE_RELEASE_WAIT as u32);
                 }
                 Some(_) => self.reti(KE_NOT_WAIT),
@@ -470,6 +472,7 @@ impl IopKernel {
                 self.k
                     .events
                     .retain(|e| !(e.kind == EV_ALARM && ids.contains(&e.id)));
+                self.refresh_deadline();
                 self.reti(if ids.is_empty() { -105 } else { 0 });
             }
             "USec2SysClock" => {

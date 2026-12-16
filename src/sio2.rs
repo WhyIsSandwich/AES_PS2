@@ -69,7 +69,7 @@ pub struct CardSlot {
 impl Clone for CardSlot {
     fn clone(&self) -> Self {
         CardSlot {
-            card: Card::from_bytes(self.card.bytes().to_vec()).expect("card image"),
+            card: self.card.clone(),
             term: self.term,
             page: self.page,
             off: self.off,
@@ -281,6 +281,7 @@ impl Sio2 {
                 let term = r.u8()?;
                 let page = r.u32()?;
                 let off = r.u32()? as usize;
+                if off > RAW_PAGE { return Err("card offset out of range".into()); }
                 if let Some(s) = c.as_mut() {
                     s.term = term;
                     s.page = page;

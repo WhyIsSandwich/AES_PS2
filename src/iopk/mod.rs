@@ -55,6 +55,7 @@ mod calls;
 mod devs;
 mod fsv;
 mod padmc;
+mod card_rpc;
 mod libtab;
 mod loader;
 mod sifk;
@@ -141,7 +142,7 @@ pub const MODSTART_PRIORITY: u32 = 8;
 pub const MODSTART_STACK: u32 = 0x4000;
 
 pub const STATE_MAGIC: u32 = 0x4B50_4F49; // "IOPK"
-pub const STATE_VERSION: u32 = 2;
+pub const STATE_VERSION: u32 = 3;
 
 // Thread states / wait types (ps2sdk thbase.h).
 pub const THS_RUN: u32 = 0x01;
@@ -946,6 +947,10 @@ snap_struct!(Ks {
 pub struct IopKernel {
     pub iop: RealIop,
     pub k: Ks,
+    card_service: card_rpc::Service,
+    // Derived from k.events. Keep serialized order and same-cycle sequence
+    // numbers intact, but do not walk the queue on every CPU instruction.
+    next_due: u64,
     /// Recent kernel events (report only, not machine state).
     pub log: VecDeque<String>,
     /// Unknown / unimplemented calls by (library, function) with counts
@@ -962,6 +967,8 @@ impl Clone for IopKernel {
         IopKernel {
             iop: self.iop.clone(),
             k: self.k.clone(),
+            card_service: self.card_service.clone(),
+            next_due: self.next_due,
             log: self.log.clone(),
             missing: self.missing.clone(),
             trace: self.trace,
@@ -992,6 +999,8 @@ impl IopKernel {
         let mut k = IopKernel {
             iop: RealIop::new(),
             k: Ks::default(),
+            card_service: Default::default(),
+            next_due: u64::MAX,
             log: VecDeque::new(),
             missing: Default::default(),
             trace: std::env::var_os("PS2_IOPTRACE").is_some(),
@@ -1003,12 +1012,14 @@ impl IopKernel {
 
     /// Power-on / reboot state of the kernel (the clock is kept).
     fn boot(&mut self) {
+        self.card_service = Default::default();
         let keep = (
             std::mem::take(&mut self.k.reboots),
             std::mem::take(&mut self.k.ioprp),
             self.k.ee_buf,
             self.k.seq,
         );
+        self.next_due = u64::MAX;
         self.k = Ks {
             next_id: 1,
             sregs: vec![0; 32],
@@ -1201,6 +1212,7 @@ impl IopKernel {
     pub(crate) fn add_event(&mut self, due: u64, kind: u32, id: u32, words: Vec<u32>) {
         self.k.seq += 1;
         let seq = self.k.seq;
+        self.next_due = self.next_due.min(due);
         self.k.events.push(Event {
             due,
             seq,
@@ -1210,13 +1222,11 @@ impl IopKernel {
         });
     }
 
-    fn next_event_due(&self) -> u64 {
-        self.k
-            .events
-            .iter()
-            .map(|e| e.due)
-            .min()
-            .unwrap_or(u64::MAX)
+    #[inline]
+    fn next_event_due(&self) -> u64 { self.next_due }
+
+    fn refresh_deadline(&mut self) {
+        self.next_due = self.k.events.iter().map(|e| e.due).min().unwrap_or(u64::MAX);
     }
 
     // ---- threads / scheduling ----------------------------------------------
@@ -1626,6 +1636,7 @@ impl IopKernel {
                 true
             }
         });
+        self.refresh_deadline();
         due.sort_by_key(|e| (e.due, e.seq));
         let mut calls = Vec::new();
         for e in due {
@@ -1746,6 +1757,22 @@ impl IopKernel {
     }
 
     /// The machine-visible clock of the idle IOP advances to `t`.
+    // Native RAM/register blocks cannot enqueue events or change the
+    // running thread. Share the deadline until a trap or device access.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn run_native_chain(&mut self, until: u64, ctx: &mut IopCtx) -> bool {
+        let due = self.next_event_due();
+        let limit = until.min(due);
+        if !self.iop.block(limit, ctx) { return false; }
+        while self.iop.cpu.cycles < limit
+            && (self.iop.cpu.pc & 0x1fff_ffff) >= TRAP_END
+            && self.iop.block(limit, ctx)
+        {}
+        if self.iop.cpu.cycles >= due { self.run_events(ctx); }
+        true
+    }
+
     fn idle_until(&mut self, t: u64) {
         if t > self.iop.cpu.cycles {
             self.iop.cpu.cycles = t;
@@ -1830,14 +1857,57 @@ impl IopKernel {
     }
 }
 
+impl IopKernel {
+    // The kernel must wake for its own work even when no hardware IRQ is due.
+    #[cfg(target_arch="x86_64")]
+    #[inline]
+    fn sleeping(&self) -> bool {
+        self.idle() && !self.k.pad_due && self.k.tx.is_empty()
+            && self.k.cd.read.is_none() && self.k.sd.block.iter().all(Option::is_none)
+    }
+}
+
 impl IopSide for IopKernel {
+    #[cfg(target_arch="x86_64")]
+    fn idle_cycles(&self) -> u64 {
+        // Kernel events run *before* device retirement. Preserve their last
+        // preceding service point even when the EE crosses multiple slices.
+        if !self.sleeping() { return 0; }
+        let cycles = self.next_due.saturating_sub(self.iop.cpu.cycles);
+        self.iop.hardware_idle_cycles().min(cycles.saturating_sub(16))
+    }
+
+    #[cfg(target_arch="x86_64")]
+    fn run_scheduled(&mut self, until: u64, ctx: &mut IopCtx) {
+        if until > self.iop.cpu.cycles && until < self.next_due && self.sleeping()
+            && !ctx.sif.sbus_to_iop && ctx.sif.fifo1.is_empty() && ctx.sif.fifo0.is_empty()
+            && let Some(cd) = ctx.cdvd.as_deref_mut()
+            && cd.quiescent() && self.iop.defer_clocks(until, cd)
+        {
+            self.iop.cpu.cycles = until;
+            return;
+        }
+        self.iop.flush_clocks();
+        self.run(until, ctx);
+    }
+
+    #[cfg(target_arch="x86_64")]
+    fn flush_scheduled(&mut self) { self.iop.flush_clocks(); }
+
+    fn fifo_signalling(&self) -> bool { true }
+
     fn run(&mut self, until: u64, ctx: &mut IopCtx) {
         if std::mem::take(&mut ctx.sif.sbus_to_iop) {
             self.iop.hw.intc.raise(crate::iop_bus::IOP_INT_SBUS);
         }
-        self.sif_receive(ctx);
-        self.run_events(ctx);
+        if !ctx.sif.fifo1.is_empty() { self.sif_receive(ctx); }
         let start = self.iop.cpu.cycles;
+        if self.next_due <= start { self.run_events(ctx); }
+        // A sleeping CPU cannot change the hardware until an interrupt
+        // or a kernel deadline. Keep the same device retirement time.
+        if self.idle() && until < self.next_due && !self.iop.hw.intc.pending() {
+            self.idle_until(until);
+        }
         while self.iop.cpu.cycles < until {
             if self.idle() {
                 let t = until.min(self.next_event_due());
@@ -1848,8 +1918,7 @@ impl IopSide for IopKernel {
                 // serviced
             } else {
                 #[cfg(target_arch = "x86_64")]
-                if self.iop.block(until.min(self.next_event_due()), ctx) {
-                    if self.iop.cpu.cycles >= self.next_event_due() { self.run_events(ctx); }
+                if self.run_native_chain(until, ctx) {
                     continue;
                 }
                 self.iop.hw.now = self.iop.cpu.cycles;
@@ -1870,12 +1939,12 @@ impl IopSide for IopKernel {
         self.iop.hw.timers_advance(ran);
         self.iop.hw.devices_advance(self.iop.cpu.cycles, ran, ctx);
         self.iop.hw.dma_run(ctx);
-        self.cd_poll(ctx);
-        self.sd_feed();
+        if self.k.cd.read.is_some() { self.cd_poll(ctx); }
+        if self.k.sd.block.iter().any(Option::is_some) { self.sd_feed(); }
         if std::mem::take(&mut self.k.pad_due) {
             self.pad_update(ctx);
         }
-        self.sif_flush(ctx);
+        if !self.k.tx.is_empty() { self.sif_flush(ctx); }
     }
 
     fn cycles(&self) -> u64 {
@@ -1903,19 +1972,26 @@ impl IopSide for IopKernel {
         self.iop.cpu.save(w);
         self.iop.hw.save(w);
         self.k.put(w);
+        self.card_service.put(w);
     }
 
     fn load(&mut self, r: &mut Reader) -> Result<(), String> {
         if r.u32()? != STATE_MAGIC {
             return Err("savestate has no built-in IOP kernel state".into());
         }
-        if r.u32()? != STATE_VERSION {
+        let version = r.u32()?;
+        if !matches!(version, 2 | STATE_VERSION) {
             return Err("IOP kernel state of another version".into());
         }
         let mut n = IopKernel::new();
         n.iop.cpu.load(r)?;
+        // Persistent media belongs to the live session. Restore only the
+        // serial cursor and file handles, never roll the image back.
+        n.iop.hw.sio2.cards = std::mem::take(&mut self.iop.hw.sio2.cards);
         n.iop.hw.load(r)?;
         n.k = Ks::get(r)?;
+        if version >= 3 { n.card_service = card_rpc::Service::get(r)?; }
+        n.refresh_deadline();
         n.trace = self.trace;
         n.tty = self.tty;
         *self = n;

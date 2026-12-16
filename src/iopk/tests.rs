@@ -313,6 +313,7 @@ impl Rig {
         while self.k.cycles() < end {
             let until = (self.k.cycles() + 16).min(end);
             let mut ctx = IopCtx {
+                ee_ram: &[],
                 sif: &mut self.sif,
                 rom: &[],
                 rom1: &[],
@@ -1233,6 +1234,38 @@ fn temp_disc(name: &str, sectors: u32) -> crate::disc::Disc {
 }
 
 #[test]
+fn cdvdman_seek_is_exclusive_and_reports_completion_without_data_dma() {
+    const SEEK: u32 = 7;
+    const CALLBACK: u32 = 37;
+    let mut a = Asm::new();
+    a.imports("cdvdman", &[SEEK, CALLBACK]);
+    let append = emit_append(&mut a);
+    let entry = a.at();
+    a.prologue();
+    a.la(A0, append);
+    a.call("cdvdman", CALLBACK);
+    for sector in [50, 20] {
+        a.li(A0, sector);
+        a.call("cdvdman", SEEK);
+        a.addu(A0, V0, ZERO);
+        a.jal(append);
+    }
+    a.li(V0, 0);
+    a.epilogue();
+    let mut r = Rig::new();
+    r.disc = Some(temp_disc("seek", 64));
+    let id = r.start(&a.irx("seek", entry));
+    r.run(10_000);
+    assert_eq!(r.log(id), vec![1, 0]);
+    assert!(r.k.k.cd.busy);
+    r.run(crate::cdvd::SEEK_CYCLES + crate::cdvd::SPIN_UP_CYCLES);
+    assert_eq!(r.log(id), vec![1, 0, 4]);
+    assert_eq!(r.k.k.cd.next_lba, 50);
+    assert!(!r.k.k.cd.busy);
+    assert_eq!(r.k.k.cd.reads, 0);
+}
+
+#[test]
 fn cdvdman_reads_sectors_with_the_drive_timing() {
     let mut a = Asm::new();
     a.imports("thbase", &[CREATE_THREAD, START_THREAD]);
@@ -1396,6 +1429,23 @@ fn cdvdfsv_reads_into_ee_memory_through_the_drive() {
     assert_eq!(bl[end].2[8], crate::iop_hle::SIF_CMD_RPC_CALL);
     assert_eq!(r.ee_words(0x30_0000).unwrap()[0], 1);
     assert_eq!(r.cd.ncmd, crate::cdvd::N_READ_CD);
+}
+
+#[test]
+fn direct_iop_stream_replies_after_dma_without_an_optical_seek_pause() {
+    let mut r = Rig::new();
+    r.disc = Some(temp_disc("stream_dma", 300));
+    ee_init(&mut r);
+    r.run(100);
+    let sd = bind(&mut r, crate::iop_hle::SID_CD_NCMD);
+    call(&mut r, sd, 0x0D, &[40, 256, 0x0008_0000], 4);
+    r.run(RPC_LATENCY);
+    assert!(r.blocks().iter().all(|b| b.0 != EE_BUF));
+    r.run(IOP_HZ / 120);
+    assert_eq!(r.k.r8(0x0008_0000),40);
+    assert_eq!(r.k.r8(0x000f_ffff),39);
+    assert!(!r.cd.reading());
+    assert_eq!(r.ee_words(0x30_0000).unwrap()[0],1);
 }
 
 #[test]
@@ -1655,6 +1705,25 @@ fn builtin_padman_polls_the_pad_through_sio2_every_vblank() {
 }
 
 #[test]
+fn mcserv_reports_a_formatted_ps2_card_over_sif() {
+    let mut r = Rig::new();
+    r.k.iop.hw.sio2.insert_card(0, crate::memcard::Card::formatted(Default::default()));
+    ee_init(&mut r);
+    r.run(100);
+    let sd = bind(&mut r, crate::iop_hle::SID_MC);
+    call(&mut r, sd, 0xfe, &[0; 12], 12);
+    r.run(RPC_LATENCY + 200);
+    assert_eq!(ee_bytes(&r, 0x30_0000, 4), [0; 4]);
+    call(&mut r, sd, 1, &[0,0,0,1,1,1,0,0x310000], 4);
+    r.run(RPC_LATENCY + 300);
+    assert_eq!(ee_bytes(&r, 0x30_0000, 4), [0; 4]);
+    let info = ee_bytes(&r, 0x310000, 148);
+    assert_eq!(info[0], 2);
+    assert!(u32::from_le_bytes(info[4..8].try_into().unwrap()) > 8000);
+    assert_eq!(info[144], 1);
+}
+
+#[test]
 fn builtin_mcserv_probes_the_card_slot_through_sio2() {
     let mut r = Rig::new();
     ee_init(&mut r);
@@ -1743,6 +1812,36 @@ fn state(k: &IopKernel) -> Vec<u8> {
     let mut w = Writer::new();
     k.save(&mut w);
     w.buf
+}
+
+#[cfg(target_arch="x86_64")]
+#[test]
+fn sleeping_kernel_preserves_sample_deadlines_and_wakes_for_sbus() {
+    let mut a = Rig::new();
+    let mut b = Rig::new();
+    a.run(16);
+    b.run(16);
+    assert!(b.k.idle_cycles() > 16);
+    let mut ctx = IopCtx {
+        ee_ram: &[],
+        sif: &mut b.sif, rom: &[], rom1: &[], rom2: &[],
+        cdvd: Some(&mut b.cd), disc: None, pads: &mut b.pads,
+    };
+    for n in 2..=301 {
+        if n == 122 {
+            a.sif.sbus_to_iop = true;
+            ctx.sif.sbus_to_iop = true;
+        }
+        a.run(16);
+        b.k.run_scheduled(n * 16, &mut ctx);
+        if n == 2 { assert_eq!(b.k.iop.hw.now, 16); }
+        if n == 122 { assert!(!ctx.sif.sbus_to_iop); }
+        assert_eq!(a.k.iop.hw.spu2.0.samples(), b.k.iop.hw.spu2.0.samples());
+    }
+    b.k.flush_scheduled();
+    assert_eq!(state(&a.k), state(&b.k));
+    b.k.vblank(true);
+    assert_eq!(b.k.idle_cycles(), 0);
 }
 
 #[test]

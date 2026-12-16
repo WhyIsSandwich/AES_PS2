@@ -25,6 +25,7 @@ wgpu = { version = "30.0.1", optional = true, features = ["static-dxc"] }
 dynasmrt = "5"
 
 [features]
+jit-metrics = []
 default = ["host-gpu"]
 host-gpu = ["dep:wgpu"]
 

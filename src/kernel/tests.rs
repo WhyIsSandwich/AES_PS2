@@ -820,6 +820,24 @@ fn second_elf() -> Vec<u8> {
     e
 }
 
+#[cfg(target_arch="x86_64")]
+#[test]
+fn boot_boundary_elf_invalidates_only_loaded_pages() {
+    let mut p=Ps2::new();
+    let mut program=Asm::new();
+    program.code.push(0x2402000a);
+    let at=BASE as usize;
+    p.bus.ram[at..at+8193].fill(0xff);
+    let pages=[BASE,BASE+4096,BASE+8192].map(|pa|p.bus.ram.protect(pa));
+    p.boot_hle(&elf(&[(BASE,&program)],4093),"host:test.elf").unwrap();
+    assert_eq!(&p.bus.ram[at..at+4],&0x2402000au32.to_le_bytes());
+    assert!(p.bus.ram[at+4..at+4097].iter().all(|&b|b==0));
+    assert_eq!(p.bus.ram[at+4097],0xff);
+    assert_ne!(pages[0],p.bus.ram.protect(BASE));
+    assert_ne!(pages[1],p.bus.ram.protect(BASE+4096));
+    assert_eq!(pages[2],p.bus.ram.protect(BASE+8192));
+}
+
 #[test]
 fn disc_boot_reads_system_cnf_and_load_exec_runs_the_next_program() {
     let cnf = b"BOOT2 = cdrom0:\\FIRST.ELF;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n".to_vec();

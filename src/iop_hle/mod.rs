@@ -1342,6 +1342,8 @@ impl IopHle {
 }
 
 impl IopSide for IopHle {
+    fn fifo_signalling(&self) -> bool { true }
+
     fn run(&mut self, until: u64, ctx: &mut IopCtx) {
         if until > self.cycles {
             self.cycles = until;
