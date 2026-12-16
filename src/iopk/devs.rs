@@ -189,6 +189,9 @@ impl IopKernel {
         let Some(j) = self.k.cd.jobs.front_mut() else {
             return;
         };
+        let progress = if j.sid == crate::iop_hle::SID_CD_NCMD && matches!(j.h.get(4), Some(1..=3)) {
+            j.v0
+        } else { 0 };
         let start = j.done * j.bs;
         j.done += n;
         let (skip, want, ee, dst) = (j.skip, j.want, j.ee, j.dst);
@@ -202,7 +205,13 @@ impl IopKernel {
                 let data = self.rbytes(buf + (lo - start), (hi - lo) as usize);
                 let at = dst + (lo - skip);
                 if ee {
-                    self.emit_now(vec![(at, data)], None, false);
+                    let mut blocks = vec![(at, data)];
+                    if progress != 0 && progress & 15 == 0 {
+                        // This is a separate quadword DMA, visible while the
+                        // read is pending, before the completion interrupt.
+                        blocks.push((progress, (hi as u128 - skip as u128).to_le_bytes().to_vec()));
+                    }
+                    self.emit_now(blocks, None, false);
                 } else {
                     self.wbytes(at, &data);
                 }
@@ -771,7 +780,7 @@ impl IopKernel {
             "sceSdInit" => {
                 for core in 0..2u32 {
                     let b = core * SPU_CORE;
-                    self.spu_w(b + R_ATTR, 0x8000);
+                    self.spu_w(b + R_ATTR, 0xC000); // Core on, voice output enabled.
                     self.spu_w(b + R_KOFF, 0xFFFF);
                     self.spu_w(b + R_KOFF + 2, 0xFF);
                     self.spu_w(b + R_MMIX, SD_INIT_MMIX);

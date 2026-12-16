@@ -1372,7 +1372,7 @@ fn cdvdfsv_reads_into_ee_memory_through_the_drive() {
     let sd = bind(&mut r, crate::iop_hle::SID_CD_NCMD);
     assert!((KSD_BASE..KBUF_BASE).contains(&sd), "built-in server");
     // N command 1: lbn 40, 2 sectors, EE 0x100040, mode 0, no remainder.
-    call(&mut r, sd, 1, &[40, 2, 0x0010_0040, 0, 0], 4);
+    call(&mut r, sd, 1, &[40, 2, 0x0010_0040, 0, 0, 0x0011_0000], 4);
     r.run(RPC_LATENCY);
     assert!(
         r.blocks().iter().all(|b| b.0 != EE_BUF),
@@ -1386,6 +1386,7 @@ fn cdvdfsv_reads_into_ee_memory_through_the_drive() {
         .flat_map(|b| b.2.iter().flat_map(|w| w.to_le_bytes()))
         .collect();
     assert_eq!(data.len(), 4096);
+    assert_eq!(r.ee_words(0x0011_0000).unwrap()[0], 4096);
     assert!(data[..2048].iter().all(|&v| v == 40) && data[2048..].iter().all(|&v| v == 41));
     let end = bl.iter().rposition(|b| b.0 == EE_BUF).expect("answer");
     assert!(

@@ -7,6 +7,12 @@
 //!   used when present.
 //! - `PS2_GAME=<disc image>`: a disc in the drive (default: none, the
 //!   BIOS boots to its menu).
+//! - `FIELD_TIMES=1`: log nanoseconds per field including picture refresh.
+//! - `PROF=1`: print timing by unit. `TOTAL_ONLY=1` skips per-slice counters.
+//! - `PREPARE_GPU=1`: time GPU initialization separately, like AES.
+//! - `GPU=1`, `SCALE=1..4`, `LAZY=1`: enable GPU drawing, scaling and
+//!   asynchronous presentation. `FROM=n` starts periodic snapshots at n.
+//! - `DISPLAY_TRACE=1`: print display and field offsets on every field.
 //! - `FRAMES=<n>`: fields to run (default 300).
 //! - `OUT=<prefix>`: `<prefix>_<frame>.png` every `EVERY` fields (default
 //!   60) and `<prefix>_last.png`.
@@ -96,7 +102,7 @@ fn env_u64(name: &str, default: u64) -> u64 {
     }
 }
 
-fn main() {
+fn firmware() -> Ps2 {
     let Some(bios) = std::env::var_os("PS2_BIOS").map(PathBuf::from) else {
         eprintln!("set PS2_BIOS=<bios .bin>");
         std::process::exit(2);
@@ -124,11 +130,43 @@ fn main() {
     files.saves = std::env::var_os("SAVES").map(PathBuf::from);
     files.rtc_seconds = env_u64("CLOCK", 0);
     let game = std::env::var_os("PS2_GAME").map(PathBuf::from);
-    let mut p = Ps2::load_with_bios(game.as_deref(), files).unwrap_or_else(|e| panic!("{e}"));
+    Ps2::load_with_bios(game.as_deref(), files).unwrap_or_else(|e| panic!("{e}"))
+}
+
+// DIRECT=1 runs the same measurement path with built-in startup.
+fn main() {
+    for pass in 0..env_u64("JIT_RUNS",1) {
+        println!("JIT pass {}",pass+1);
+        run_pass(pass);
+    }
+}
+fn run_pass(pass:u64) {
+    let mut p = if std::env::var_os("DIRECT").is_some() {
+        let path = PathBuf::from(std::env::var_os("PS2_GAME").expect("set PS2_GAME"));
+        Ps2::load(&path).unwrap_or_else(|e| panic!("{e}"))
+    } else {
+        firmware()
+    };
+    if let Ok(locale) = std::env::var("LOCALE") {
+        let initialized = aruanps2::bios::Preferences::from_locale(&locale,60).initialize(&mut p.bus.cdvd);
+        println!("Initialized preferences: {initialized}");
+    }
+    if std::env::var_os("GPU").is_some() {
+        if std::env::var_os("PREPARE_GPU").is_some() {
+            let start=std::time::Instant::now();
+            let device=Ps2::warm_up_gpu().join().unwrap().unwrap();
+            println!("GPU preparation {:?} {device}", start.elapsed());
+        }
+        p.set_scale(env_u64("SCALE", 1).clamp(1, 4) as u32);
+        p.set_renderer_gpu(true);
+        p.set_lazy_present(std::env::var_os("LAZY").is_some());
+    }
     let trace = std::env::var_os("TRACE").is_some();
-    p.bus.trace = Some(Box::default());
-    if let Some(r) = p.iop.as_real() {
-        r.hw.trace = Some(Box::default());
+    if trace {
+        p.bus.trace = Some(Box::default());
+        if let Some(r) = p.iop.as_real() {
+            r.hw.trace = Some(Box::default());
+        }
     }
     let exc = env_u64("EXC", 0) as u32;
     if exc > 0 {
@@ -136,7 +174,7 @@ fn main() {
     }
     let frames = env_u64("FRAMES", 300);
     let every = env_u64("EVERY", 60);
-    let out = std::env::var("OUT").ok();
+    let out = std::env::var("OUT").ok().map(|p|if pass==0 {p} else {format!("{p}_pass{}",pass+1)});
     let pads: Vec<(u64, u16)> = std::env::var("PADS")
         .ok()
         .map(|v| {
@@ -148,18 +186,85 @@ fn main() {
                 .collect()
         })
         .unwrap_or_default();
+    let display_trace = std::env::var_os("DISPLAY_TRACE").is_some();
+    let field_times = std::env::var_os("FIELD_TIMES").is_some();
+    let profile = std::env::var_os("PROF").is_some();
+    p.set_detailed_profile(profile && std::env::var_os("TOTAL_ONLY").is_none());
+    let mut peak = 0;
+    let mut audible = 0;
+    if let Some(path) = std::env::var_os("RESUME") {
+        p.load_state(&std::fs::read(path).unwrap()).unwrap();
+    }
+    // Reproduce the frontend's Auto transition so repeated launches
+    // exercise both code caches, including the game machine's teardown.
+    let auto = std::env::var_os("AUTO_HANDOFF").is_some();
+    let checkpoint = env_u64("CHECKPOINT", 0);
+    let drive = std::env::var_os("DRIVE_LOG").is_some();
+    if drive && let Some(r) = p.iop.as_real() {
+        r.hw.trace = Some(Box::default());
+    }
+    let start = std::time::Instant::now();
     for f in 1..=frames {
         if let Some(&(_, b)) = pads.iter().rev().find(|(at, _)| *at <= f) {
             p.set_pad(0, b, 0x80, 0x80, 0x80, 0x80);
         }
+        let tick = field_times.then(std::time::Instant::now);
         p.run_frame();
+        p.refresh_picture();
+        if let Some(t) = tick {
+            println!("field_ns {f} {}", t.elapsed().as_nanos());
+        }
+        if drive && let Some(r) = p.iop.as_real()
+            && let Some(t) = r.hw.trace.as_mut() {
+            for event in t.lines.drain(..) {
+                if event.starts_with("CDVD N") { println!("drive {f} {event}"); }
+            }
+        }
+        if checkpoint != 0 && f % checkpoint == 0 {
+            if let Some(o) = &out {
+                std::fs::write(format!("{o}_{f}.state"), p.save_state()).unwrap();
+            }
+        }
+        if f == 5 && std::env::var_os("GPU").is_some() {
+            assert!(p.gpu_active(), "{}", p.gpu_note());
+        }
+        if display_trace {
+            let g = &p.bus.gs;
+            println!("xy {:x} {:x}",g.regs[0x18],g.regs[0x19]);
+            println!("field {f} csr {:x} display {:x} {:x} fb {:x} {:x}",g.csr,g.display1,g.display2,g.dispfb1,g.dispfb2);
+        }
+        if profile && f % 60 == 0 {
+            let g = &p.bus.gs;
+            println!("display {:x} {:x} smode2 {:x} fb {:x} {:x}", g.display1,g.display2,g.smode2,g.dispfb1,g.dispfb2);
+        }
+        let samples = p.take_audio();
+        if let Ok(path) = std::env::var("AUDIO_PCM") {
+            let path=if pass==0 {path} else {format!("{path}.pass{}",pass+1)};
+            use std::io::Write;
+            let mut out = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+            let bytes: Vec<_> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
+            out.write_all(&bytes).unwrap();
+        }
+        let level = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        peak = peak.max(level);
+        audible += u64::from(level > 32);
+        if f % 60 == 0 || f == frames {
+            if profile { println!("{}", p.take_profile().line()); }
+            println!("field {f}, audio peak {peak}, audible fields {audible}, elapsed {:?}", start.elapsed());
+        }
         if let Some(r) = p.iop.as_real() {
             if let Some(t) = r.hw.trace.as_mut() {
                 t.line(format!("=== field {f}"));
             }
         }
+        if auto && p.needs_disc_loader() {
+            let path=PathBuf::from(std::env::var_os("PS2_GAME").expect("set PS2_GAME"));
+            let next=Ps2::load(&path).unwrap_or_else(|e|panic!("{e}"));
+            p.replace_machine(next);
+            println!("Auto handoff at field {f}");
+        }
         if let Some(o) = &out {
-            if every > 0 && f % every == 0 {
+            if every > 0 && f % every == 0 && f >= env_u64("FROM", 0) {
                 let (px, w, h) = p.framebuffer();
                 write_png(Path::new(&format!("{o}_{f}.png")), px, w, h);
             }

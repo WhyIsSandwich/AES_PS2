@@ -723,6 +723,7 @@ pub struct CdJob {
     pub rem: u32,
     /// Thread woken at the end with `v0` (blocking ioman / stream reads).
     pub thread: u32,
+    /// Blocking result, stream epoch or EE progress pointer for N reads.
     pub v0: u32,
     /// A fill of the cdvdfsv stream ring (`v0` = the stream's epoch).
     pub stream: bool,
@@ -1811,6 +1812,10 @@ impl IopKernel {
             self.k.calls,
             self.k.cd.reads
         );
+        if let Some(job) = self.k.cd.jobs.front() {
+            s += &format!("IOP disc request at {} sectors {}/{} sent {} bytes, active {:?}\n",
+                job.lbn, job.done, job.sectors, job.sent, self.k.cd.read);
+        }
         if !self.missing.is_empty() {
             s += "IOP unimplemented calls: ";
             for ((l, f), n) in &self.missing {
@@ -1842,6 +1847,11 @@ impl IopSide for IopKernel {
             } else if self.trap(ctx) {
                 // serviced
             } else {
+                #[cfg(target_arch = "x86_64")]
+                if self.iop.block(until.min(self.next_event_due()), ctx) {
+                    if self.iop.cpu.cycles >= self.next_event_due() { self.run_events(ctx); }
+                    continue;
+                }
                 self.iop.hw.now = self.iop.cpu.cycles;
                 self.iop.cpu.step(&mut IopView {
                     hw: &mut self.iop.hw,

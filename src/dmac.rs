@@ -168,6 +168,8 @@ impl Channel {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dmac {
+    // Derived from CHCR. Only started channels can request bus slots.
+    started: u16,
     pub ch: [Channel; 10],
     pub ctrl: u32,
     pub stat: u32,
@@ -192,10 +194,12 @@ pub fn to_memory(c: usize, chcr: u32) -> bool {
 
 impl Dmac {
     pub fn new() -> Self {
-        Self::default()
+        // D_ENABLER reset value sampled during RDRAM initialization.
+        Self { enable: 0x1201, ..Self::default() }
     }
 
     /// INT1 to the EE core.
+    #[inline]
     pub fn int1(&self) -> bool {
         let s = self.stat;
         (s & STAT_CIS) & ((s & STAT_CIM) >> 16) != 0
@@ -251,6 +255,7 @@ impl Dmac {
     fn finish(&mut self, c: usize) {
         let ch = &mut self.ch[c];
         ch.chcr &= !CHCR_STR;
+        self.started &= !(1 << c);
         ch.phase = Phase::Off;
         self.stat |= 1 << c;
     }
@@ -362,6 +367,7 @@ impl Dmac {
             CHCR => {
                 let was = ch.running();
                 ch.chcr = v;
+                if ch.running() { self.started |= 1 << c; } else { self.started &= !(1 << c); }
                 if !was && ch.running() {
                     self.start(c);
                     return true;
@@ -441,6 +447,8 @@ impl Dmac {
         self.stadr = r.u32()?;
         self.enable = r.u32()?;
         self.frac = r.u64()?;
+        self.started = self.ch.iter().enumerate().fold(0, |mask, (c, ch)|
+            mask | ((ch.running() as u16) << c));
         Ok(())
     }
 }
@@ -489,8 +497,7 @@ impl Bus {
             CH_VIF1 => self.vif1.can_accept(),
             CH_GIF => self.gif.p3_can_accept(),
             CH_SIF1 => self.sif.fifo1_room(4),
-            // toIPU (no IPU yet: data is dropped, open item), SIF2
-            // (stub), toSPR.
+            CH_IPU_TO => self.ipu.room(),
             _ => true,
         }
     }
@@ -502,6 +509,7 @@ impl Bus {
             CH_VIF1 if tag => self.vif1.push_tag(q),
             CH_VIF1 => self.vif1.push(q),
             CH_GIF => self.gif.p3.push_back(q),
+            CH_IPU_TO => self.ipu_push(q.iter().rev().fold(0u128, |v, &x| v << 32 | x as u128)),
             CH_SIF1 => self.sif.fifo1.extend(q),
             CH_SPR_TO => {
                 let ch = &mut self.dmac.ch[CH_SPR_TO];
@@ -527,7 +535,10 @@ impl Bus {
                 ch.sadr = (ch.sadr + 16) & 0x3FF0;
                 Some(q)
             }
-            // fromIPU (no IPU yet, open item), SIF2 (stub).
+            CH_IPU_FROM => {
+                let v = self.ipu_pop()?;
+                Some(std::array::from_fn(|i| (v >> (32 * i)) as u32))
+            }
             _ => None,
         }
     }
@@ -544,11 +555,26 @@ impl Bus {
     }
 
     /// Runs the DMAC for `slots` quadword slots; returns the slots used.
+    #[inline]
+    pub(crate) fn dma_requests(&self) -> u16 {
+        let mut active = self.dmac.started;
+        // A destination chain sleeps until the IOP supplies a quadword.
+        // Zero-length data phases must still retire without any FIFO data.
+        if active & (1 << CH_SIF0) != 0 && self.sif.fifo0.len() < 4 {
+            let ch = &self.dmac.ch[CH_SIF0];
+            if ch.phase == Phase::Tag || ch.qwc != 0 { active &= !(1 << CH_SIF0); }
+        }
+        active
+    }
+
     pub fn dma_run(&mut self, spr: &mut [u8], slots: u64) -> u64 {
         let mut left = slots;
         while left > 0 {
             let mut any = false;
-            for c in 0..10 {
+            let mut active = self.dma_requests();
+            while active != 0 {
+                let c = active.trailing_zeros() as usize;
+                active &= active - 1;
                 if !self.dmac.runnable(c) {
                     continue;
                 }

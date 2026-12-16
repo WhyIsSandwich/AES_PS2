@@ -77,7 +77,7 @@ impl IopKernel {
                     let t = self.cd_disc_type(ctx) as u32;
                     self.answer(sid, &h, &[t], Vec::new());
                 }
-                4 => self.answer(sid, &h, &[0], Vec::new()),
+                4 => self.answer(sid, &h, &[self.k.cd.error], Vec::new()),
                 5 => self.answer(sid, &h, &[1, 0], Vec::new()),
                 0x0C => {
                     let st = if self.k.cd.read.is_some() {
@@ -152,6 +152,8 @@ impl IopKernel {
                     h: h.to_vec(),
                     result: vec![1],
                     rem,
+                    // Optional EE transfer counter in the six-word read RPC.
+                    v0: w(5),
                     ..Default::default()
                 };
                 self.cd_queue(job, ctx);

@@ -65,6 +65,7 @@ impl Intc {
     }
 
     /// The INT0 level seen by the EE core.
+    #[inline]
     pub fn int0(&self) -> bool {
         self.pending() != 0
     }

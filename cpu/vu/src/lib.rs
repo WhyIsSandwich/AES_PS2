@@ -26,6 +26,26 @@ pub mod float;
 mod tests;
 
 pub use decode::{Lower, Upper, decode_lower, decode_upper};
+
+/// Macro instructions that cannot start microcode or touch VU1 memory.
+pub enum Macro {
+    Upper(Upper),
+    Lower(Lower),
+}
+
+pub fn decode_macro(raw: u32) -> Option<Macro> {
+    if raw >> 25 != 0x25 { return None; }
+    let low = raw & 0x01ff_ffff;
+    let code = if raw & 63 >= 60 {
+        64 + ((raw >> 6) & 31) * 4 + (raw & 3)
+    } else { raw & 63 };
+    match code {
+        0..=47 | 64..=111 => Some(Macro::Upper(decode_upper(low))),
+        48..=50 | 52..=53 | 112..=113 | 120..=125 | 128..=131 =>
+            Some(Macro::Lower(decode::decode_lower_reg(low))),
+        _ => None,
+    }
+}
 pub use disasm::{disasm_lower, disasm_pair, disasm_upper};
 
 use aruan_snap::{Reader, Writer};
@@ -156,6 +176,8 @@ impl UpOut {
 pub struct Vu {
     /// 0 = VU0, 1 = VU1.
     pub unit: u8,
+    #[cfg(target_arch = "x86_64")]
+    packed_math: bool,
     /// VF registers as float bit patterns, fields x y z w.
     pub vf: [[u32; 4]; 32],
     pub vi: [u16; 16],
@@ -176,6 +198,8 @@ pub struct Vu {
     /// CMSAR0 (control register 27): VCALLMSR start, in pairs.
     pub cmsar0: u16,
     pub micro: Vec<u8>,
+    // Validate both words on every hit, including after MPG and state loads.
+    decoded: Vec<Option<MicroPair>>,
     pub data: Vec<u8>,
     /// VIF TOP / ITOP, written by the VIF side (XTOP / XITOP read them).
     pub top: u16,
@@ -193,7 +217,7 @@ pub struct Vu {
     vf_ready: [[u64; 4]; 32],
     q_pend: Option<QPend>,
     p_pend: Vec<(u64, u32)>,
-    flag_q: Vec<FlagEv>,
+    flag_q: std::collections::VecDeque<FlagEv>,
 }
 
 #[inline]
@@ -220,16 +244,82 @@ fn mac_bits(f: usize, r: &FRes) -> u16 {
         | (r.o as u16) << (12 + b)
 }
 
+// Embedded rounding keeps the host FP environment untouched. Restrict
+// nonzero inputs to biased exponents 80..175. Even cancellation after
+// multiplication stays normal, and the two operations round separately.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn packed_fmac(op: Fmac, a: [u32;4], b: [u32;4], acc: [u32;4], mask: u8)
+    -> Option<([u32;4],u16)> {
+    use std::arch::x86_64::*;
+    unsafe {
+        let x: __m128i = std::mem::transmute(a);
+        let y: __m128i = std::mem::transmute(b);
+        let z: __m128i = std::mem::transmute(acc);
+        let invalid = |v| {
+            let mag = _mm_and_si128(v, _mm_set1_epi32(i32::MAX));
+            let small = _mm_cmpgt_epi32(_mm_set1_epi32(80<<23), mag);
+            let large = _mm_cmpgt_epi32(mag, _mm_set1_epi32((176<<23)-1));
+            _mm_andnot_si128(_mm_cmpeq_epi32(mag,_mm_setzero_si128()),_mm_or_si128(small,large))
+        };
+        let mut bad = _mm_or_si128(invalid(x), invalid(y));
+        if matches!(op,Fmac::Madd|Fmac::Msub) { bad = _mm_or_si128(bad,invalid(z)); }
+        if (_mm_movemask_ps(_mm_castsi128_ps(bad)) as u8) & (mask.reverse_bits() >> 4) != 0 { return None; }
+        let wide = |v| _mm512_castps128_ps512(_mm_castsi128_ps(v));
+        const R: i32 = _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC;
+        let v = match op {
+            Fmac::Add => _mm512_add_round_ps::<R>(wide(x),wide(y)),
+            Fmac::Sub => _mm512_sub_round_ps::<R>(wide(x),wide(y)),
+            Fmac::Mul => _mm512_mul_round_ps::<R>(wide(x),wide(y)),
+            Fmac::Madd => _mm512_add_round_ps::<R>(wide(z),_mm512_mul_round_ps::<R>(wide(x),wide(y))),
+            Fmac::Msub => _mm512_sub_round_ps::<R>(wide(z),_mm512_mul_round_ps::<R>(wide(x),wide(y))),
+            _ => return None,
+        };
+        let low = _mm512_castps512_ps128(v);
+        let sign = _mm_movemask_ps(low) as u8;
+        let zero = _mm_movemask_ps(_mm_cmpeq_ps(low,_mm_setzero_ps())) as u8;
+        let bits = ((zero << 4) | sign).reverse_bits() & (mask | mask << 4);
+        Some((std::mem::transmute::<__m128,[u32;4]>(low),bits as u16))
+    }
+}
+
+// Signed integer keys preserve raw VU ordering, including negative zero
+// and exponent 255. Host floating-point min/max cannot do this.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn packed_extrema(a: [u32;4], b: [u32;4], max: bool) -> [u32;4] {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is baseline on x86-64. All casts are 128-bit values.
+    unsafe {
+        let x: __m128i = std::mem::transmute(a);
+        let y: __m128i = std::mem::transmute(b);
+        let key = |v| _mm_xor_si128(v, _mm_srli_epi32::<1>(_mm_srai_epi32::<31>(v)));
+        let greater = _mm_cmpgt_epi32(key(x),key(y));
+        let (yes,no) = if max { (x,y) } else { (y,x) };
+        std::mem::transmute::<__m128i,[u32;4]>(_mm_or_si128(
+            _mm_and_si128(greater,yes),_mm_andnot_si128(greater,no)))
+    }
+}
+
+#[cfg(all(test,target_arch="x86_64"))]
+#[test]
+fn packed_extrema_preserve_raw_order() {
+    let a = [0x80000000,0xffffffff,0x7f800001,0x80000001];
+    let b = [0,0xff800000,0x7fffffff,0x80000002];
+    assert_eq!(packed_extrema(a,b,true),std::array::from_fn(|i| float::max(a[i],b[i])));
+    assert_eq!(packed_extrema(a,b,false),std::array::from_fn(|i| float::min(a[i],b[i])));
+}
+
+#[inline]
 fn apply_ev(mac: &mut u16, status: &mut u16, clip: &mut u32, ev: FlagEv) {
     if ev.kind == EV_MAC {
         let m = ev.val as u16;
         *mac = m;
-        let mut zsuo = 0u16;
-        for k in 0..4 {
-            if (m >> (4 * k)) & 0xF != 0 {
-                zsuo |= 1 << k;
-            }
-        }
+        // Collapse the four per-lane flag nibbles into Z/S/U/O.
+        let merged = m | (m >> 2);
+        let bits = (merged | (merged >> 1)) & 0x1111;
+        let zsuo = bits.wrapping_mul(0x1248) >> 12;
         *status = (*status & !0xF) | zsuo | zsuo << 6;
     } else {
         *clip = ((*clip << 6) | ev.val) & 0xFF_FFFF;
@@ -241,6 +331,105 @@ fn apply_q(q: &mut u32, status: &mut u16, p: QPend) {
     *status = (*status & !0x30) | p.sflags | p.sflags << 6;
 }
 
+// Decode lane dependencies once per microcode pair. Index zero is a
+// sentinel because VF00 is constant and never has a pending write.
+#[derive(Clone, Copy)]
+struct LaneReads([u8; 16]);
+
+impl LaneReads {
+    fn new(sources: [(u8, u8); 4]) -> Self {
+        let mut lanes = [0;16];
+        let mut n = 0;
+        for (reg, mask) in sources {
+            if reg == 0 { continue; }
+            for f in 0..4 {
+                if mask & fbit(f) != 0 {
+                    lanes[n] = reg * 4 + f;
+                    n += 1;
+                }
+            }
+        }
+        Self(lanes)
+    }
+
+    #[inline]
+    fn ready(self, times: &[[u64;4];32], mut until: u64) -> u64 {
+        for lane in self.0 {
+            if lane == 0 { break; }
+            until = until.max(times.as_flattened()[lane as usize]);
+        }
+        until
+    }
+}
+
+/// Immutable instruction pair with precomputed pipeline dependencies.
+#[derive(Clone, Copy)]
+pub struct MicroPair {
+    uw: u32,
+    lw: u32,
+    upper: Upper,
+    lower: Lower,
+    sources: LaneReads,
+}
+
+impl MicroPair {
+    pub fn decode(uw: u32, lw: u32) -> Self {
+        let upper = decode_upper(uw);
+        let lower = if uw & I_BIT != 0 { Lower::Nop } else { decode_lower(lw) };
+        let [a,b] = upper_srcs(&upper);
+        let [c,d] = lower_srcs(&lower);
+        Self { uw, lw, upper, lower, sources: LaneReads::new([a,b,c,d]) }
+    }
+
+    /// Decoder view used by native emitters. No guest state is embedded.
+    pub fn pipes(&self) -> (Upper, Lower, u32, u32) {
+        (self.upper,self.lower,self.uw,self.lw)
+    }
+
+    /// After splitting, an immediate or empty lower pipe needs no
+    /// device access, divide wait or branch dispatch.
+    pub fn empty_lower(&self) -> bool { matches!(self.lower,Lower::Nop) }
+
+    /// Static lane indices for native scoreboard reads.
+    pub fn read_lanes(&self) -> impl Iterator<Item=u8> {
+        self.sources.0.into_iter().take_while(|&n| n != 0)
+    }
+
+    /// Capture the lower pipeline store before the upper pipeline writes
+    /// VF. Preserve the original source lanes for scoreboard timing.
+    pub fn split_store(&mut self) -> Option<(u8,u8,u8,i16,i16)> {
+        let store = match self.lower {
+            Lower::Sq { dest,fs,it,imm } => (dest,fs,it,imm,0),
+            Lower::Sqi { dest,fs,it } => (dest,fs,it,0,1),
+            Lower::Sqd { dest,fs,it } => (dest,fs,it,if it==0 {0} else {-1},-1),
+            _ => return None,
+        };
+        self.lower = Lower::Nop;
+        Some(store)
+    }
+
+    /// Separate a VI register operation from the vector pipeline. Its
+    /// operands are unchanged by upper writes and by flag retirement.
+    pub fn split_binary(&mut self) -> Option<(IOp,u8,u8,u8)> {
+        let Lower::Ialu { op,id,is,it } = self.lower else { return None };
+        self.lower = Lower::Nop;
+        Some((op,id,is,it))
+    }
+
+    /// The lower integer pipe is independent of the upper VF/ACC write.
+    /// A native block can issue these updates after the upper pipe.
+    pub fn split_integer(&mut self) -> Option<(u8,u8,u16)> {
+        let update = match self.lower {
+            Lower::Iaddiu { it, is, imm } => (it,is,imm),
+            Lower::Isubiu { it, is, imm } => (it,is,imm.wrapping_neg()),
+            Lower::Iaddi { it, is, imm } => (it,is,imm as u16),
+            _ => return None,
+        };
+        self.lower = Lower::Nop;
+        Some(update)
+    }
+}
+
 impl Vu {
     /// A unit after power-on: VU0 has 4 KiB micro + 4 KiB data memory,
     /// VU1 16 + 16 KiB.
@@ -248,6 +437,8 @@ impl Vu {
         let size = if unit == 0 { 4096 } else { 16384 };
         let mut vu = Vu {
             unit: (unit != 0) as u8,
+            #[cfg(target_arch = "x86_64")]
+            packed_math: std::is_x86_feature_detected!("avx512f"),
             vf: [[0; 4]; 32],
             vi: [0; 16],
             acc: [0; 4],
@@ -261,6 +452,7 @@ impl Vu {
             tpc: 0,
             cmsar0: 0,
             micro: vec![0; size],
+            decoded: vec![None; size / 8],
             data: vec![0; size],
             top: 0,
             itop: 0,
@@ -274,7 +466,7 @@ impl Vu {
             vf_ready: [[0; 4]; 32],
             q_pend: None,
             p_pend: Vec::new(),
-            flag_q: Vec::new(),
+            flag_q: std::collections::VecDeque::with_capacity(8),
         };
         vu.reset();
         vu
@@ -377,21 +569,136 @@ impl Vu {
         let mask = self.pair_mask();
         let pc = self.tpc & mask;
         let (uw, lw) = self.fetch(pc);
-        let up = decode_upper(uw);
+        let slot = &mut self.decoded[pc as usize];
+        let pair = match *slot {
+            Some(pair) if pair.uw == uw && pair.lw == lw => pair,
+            _ => {
+                let pair = MicroPair::decode(uw,lw);
+                *slot = Some(pair);
+                pair
+            }
+        };
+        self.issue_pair(&pair, host)
+    }
+
+    /// Execute one validated micro-pair, including branch and end delays.
+    #[inline]
+    pub fn issue_pair(&mut self, pair: &MicroPair, host: &mut impl VuHost) -> Option<VuStop> {
+        let ready = pair.sources.ready(&self.vf_ready,self.cycle);
+        self.issue_ready(pair,host,ready)
+    }
+
+    /// The native compiler uses the same repr(Rust) layout as this crate.
+    pub const READY_OFFSET: usize = std::mem::offset_of!(Vu,vf_ready);
+
+    /// Carry branch and end delays between native blocks without assuming
+    /// any particular layout for Option or exposing pointers in savestates.
+    pub fn native_delay(&self) -> u32 {
+        self.branch.map_or(0, |pc| 0x1000 | pc) | ((self.ending as u32) << 13)
+    }
+
+    pub fn native_exit(&mut self, state: u32) -> Option<VuStop> {
+        self.branch = (state & 0x1000 != 0).then_some(state & 2047);
+        self.ending = state & 0x2000 != 0;
+        match state >> 16 {
+            1 => {
+                self.running=false;
+                self.ending=false;
+                self.branch=None;
+                self.drain();
+                Some(VuStop::Ended)
+            }
+            2 => { self.running=false; Some(VuStop::DBit) }
+            3 => { self.running=false; Some(VuStop::TBit) }
+            _ => None,
+        }
+    }
+
+    /// Retire pending results before issuing a pipeline observer.
+    pub fn native_sync(&mut self, ready:u64, wait:u32) -> u64 {
+        let until = match wait {
+            1 => self.q_pend.map_or(ready,|q| ready.max(q.due)),
+            2 | 3 => self.p_pend.last().map_or(ready,|&(due,_)| ready.max(due-(wait==3) as u64)),
+            _ => ready,
+        };
+        self.cycle=until;
+        self.settle();
+        until
+    }
+
+    pub fn queue_division(&mut self, d:float::Div, latency:u64) {
+        self.start_fdiv(d,self.cycle+latency);
+    }
+
+    pub fn queue_efu(&mut self, op:efu::Efu, fs:u8, field:u8) {
+        let value=efu::eval(op,self.vf[fs as usize],field as usize);
+        self.p_pend.push((self.cycle+op.latency(),value));
+    }
+
+    /// Exact result for exceptional arithmetic operands and baseline hosts.
+    pub fn native_result(&self, pair:&MicroPair, out:&mut [u32;4])->u16 {
+        let result=self.upper_compute(&pair.upper);
+        *out=result.vals;
+        result.mac.unwrap_or(0)
+    }
+
+    /// A native arithmetic run neither observes flags nor issues Q/P.
+    /// Land old events in order, preserving the four-cycle MAC latency.
+    /// Each entry holds an issue clock and the two lane masks from
+    /// movmskps (negative and zero) in host lane order.
+    pub fn finish_arithmetic(&mut self, events: &[[u64;2]]) {
+        let end = self.cycle;
+        self.cycle = end - 1;
+        self.settle();
+        // Pre-existing flag writes precede all writes from this run. Q
+        // changes disjoint status bits. Only events still in flight need
+        // queue storage, and no instruction in the run observes flags.
+        for &[issue, masks] in events {
+            let (kind,val) = if masks & (1<<16) != 0 {
+                (EV_MAC,masks as u32 & 0xffff)
+            } else if masks & 256 != 0 {
+                (EV_CLIP, masks as u32 & 63)
+            } else {
+                (EV_MAC, (masks as u8).reverse_bits() as u32)
+            };
+            let ev = FlagEv { due: issue + FLAG_LATENCY, kind, val };
+            if ev.due < end {
+                apply_ev(&mut self.mac,&mut self.status,&mut self.clip,ev);
+            } else {
+                self.flag_q.push_back(ev);
+            }
+        }
+        self.cycle = end;
+    }
+
+    /// Issue after the native code has found the latest required lane.
+    #[inline]
+    pub fn issue_ready(&mut self, pair: &MicroPair, host: &mut impl VuHost, ready: u64) -> Option<VuStop> {
+        self.issue_specialized::<false>(pair,host,ready)
+    }
+
+    #[inline(always)]
+    pub fn issue_specialized<const EMPTY: bool>(&mut self, pair: &MicroPair, host: &mut impl VuHost, ready: u64) -> Option<VuStop> {
+        debug_assert!(!EMPTY || pair.empty_lower());
+        let mask = self.pair_mask();
+        let pc = self.tpc & mask;
+        let MicroPair { uw, lw, upper: up, lower: lo, .. } = *pair;
         let ibit = uw & I_BIT != 0;
-        let lo = if ibit { Lower::Nop } else { decode_lower(lw) };
-        let stall = self.stall_for(&up, &lo);
-        self.cycle += stall;
+        if EMPTY {
+            self.cycle=self.cycle.max(ready);
+        } else {
+            self.cycle+=self.wait_stall(ready.max(self.cycle), &lo);
+        }
         self.settle();
         let issue = self.cycle;
         if ibit && IBIT_UPPER_SEES_NEW_I {
             self.i = lw;
         }
-        let out = self.upper_compute(&up);
+        let out = if matches!(up, Upper::Nop) { UpOut::NONE } else { self.upper_compute(&up) };
         let mut target = None;
         if ibit {
             self.i = lw;
-        } else {
+        } else if !EMPTY && !matches!(lo, Lower::Nop) {
             target = self.exec_lower(lo, issue, pc, &out, host);
         }
         self.commit_upper(&out, issue);
@@ -429,11 +736,17 @@ impl Vu {
 
     // ---- pipeline -------------------------------------------------------
 
+    #[inline]
     fn ready_at(&self, reg: u8, mask: u8) -> u64 {
         if reg == 0 {
             return 0;
         }
         let r = &self.vf_ready[reg as usize];
+        // XYZ and XY dominate vertex transforms and texture coordinates.
+        if mask == 14 { return r[0].max(r[1]).max(r[2]); }
+        if mask == 12 { return r[0].max(r[1]); }
+        if mask == 15 { return r[0].max(r[1]).max(r[2].max(r[3])); }
+        if mask.is_power_of_two() && mask <= 8 { return r[3 - mask.trailing_zeros() as usize]; }
         (0..4u8)
             .filter(|&f| mask & fbit(f) != 0)
             .map(|f| r[f as usize])
@@ -443,10 +756,22 @@ impl Vu {
 
     /// Stall cycles before a pair can issue at the current cycle.
     fn stall_for(&self, up: &Upper, lo: &Lower) -> u64 {
+        let [a,b] = upper_srcs(up);
+        let [c,d] = lower_srcs(lo);
+        self.source_stall([a,b,c,d], lo)
+    }
+
+    #[inline]
+    fn source_stall(&self, sources: [(u8, u8); 4], lo: &Lower) -> u64 {
         let mut until = self.cycle;
-        for (r, m) in upper_srcs(up).into_iter().chain(lower_srcs(lo)) {
+        for (r, m) in sources {
             until = until.max(self.ready_at(r, m));
         }
+        self.wait_stall(until, lo)
+    }
+
+    #[inline]
+    fn wait_stall(&self, mut until: u64, lo: &Lower) -> u64 {
         match lo {
             Lower::Div { .. } | Lower::Sqrt { .. } | Lower::Rsqrt { .. } | Lower::Waitq => {
                 if let Some(q) = self.q_pend {
@@ -471,14 +796,13 @@ impl Vu {
     }
 
     /// Lands every result due at or before the current cycle.
+    #[inline]
     fn settle(&mut self) {
         let now = self.cycle;
-        let n = self.flag_q.iter().take_while(|e| e.due <= now).count();
-        for k in 0..n {
-            let ev = self.flag_q[k];
+        while self.flag_q.front().is_some_and(|e| e.due <= now) {
+            let ev = self.flag_q.pop_front().unwrap();
             apply_ev(&mut self.mac, &mut self.status, &mut self.clip, ev);
         }
-        self.flag_q.drain(..n);
         if let Some(q) = self.q_pend
             && q.due <= now
         {
@@ -496,7 +820,7 @@ impl Vu {
 
     /// Lands everything in flight now.
     pub fn drain(&mut self) {
-        for ev in std::mem::take(&mut self.flag_q) {
+        for ev in self.flag_q.drain(..) {
             apply_ev(&mut self.mac, &mut self.status, &mut self.clip, ev);
         }
         if let Some(q) = self.q_pend.take() {
@@ -545,7 +869,32 @@ impl Vu {
 
     // ---- upper ----------------------------------------------------------
 
+    #[inline(always)]
     fn upper_compute(&self, up: &Upper) -> UpOut {
+        #[cfg(target_arch="x86_64")]
+        if self.packed_math {
+            if let Upper::Arith { op, src, acc, dest, fd, fs, ft } = *up {
+                if op.flags() && dest != 0 {
+                    let a = self.vf[fs as usize];
+                    let b = self.vf[ft as usize];
+                    let rhs = match src {
+                        Src::Ft => b,
+                        Src::Bc(c) => [b[c as usize];4],
+                        Src::Q => [self.q;4],
+                        Src::I => [self.i;4],
+                    };
+                    // SAFETY: packed_math is host-only and set by CPUID at construction.
+                    if let Some((vals,mac)) = unsafe { packed_fmac(op, a, rhs, self.acc, dest) } {
+                        return UpOut { dst: if acc { Dst::Acc } else { Dst::Vf(fd) },
+                            mask: dest, vals, mac: Some(mac), clip: None };
+                    }
+                }
+            }
+        }
+        self.upper_general(up)
+    }
+
+    fn upper_general(&self, up: &Upper) -> UpOut {
         match *up {
             Upper::Arith {
                 op,
@@ -558,6 +907,18 @@ impl Vu {
             } => {
                 let a = self.vf[fs as usize];
                 let b = self.vf[ft as usize];
+                #[cfg(target_arch = "x86_64")]
+                if dest.count_ones() >= 2 && matches!(op,Fmac::Max | Fmac::Mini) {
+                    let rhs = match src {
+                        Src::Ft => b,
+                        Src::Bc(c) => [b[c as usize];4],
+                        Src::Q => [self.q;4],
+                        Src::I => [self.i;4],
+                    };
+                    return UpOut { dst: if acc { Dst::Acc } else { Dst::Vf(fd) },
+                        mask: dest, vals: packed_extrema(a,rhs,matches!(op,Fmac::Max)),
+                        mac: None, clip: None };
+                }
                 let mut vals = [0u32; 4];
                 let mut mac = 0u16;
                 for f in 0..4 {
@@ -595,6 +956,18 @@ impl Vu {
                 let b = self.vf[ft as usize];
                 let pairs = [(a[1], b[2]), (a[2], b[0]), (a[0], b[1])];
                 let msub = matches!(up, Upper::Opmsub { .. });
+                #[cfg(target_arch="x86_64")]
+                if self.packed_math {
+                    let lhs=[a[1],a[2],a[0],0];
+                    let rhs=[b[2],b[0],b[1],0];
+                    let acc=[self.acc[0],self.acc[1],self.acc[2],0];
+                    let op=if msub { Fmac::Msub } else { Fmac::Mul };
+                    // SAFETY: packed_math is gated by the host feature check.
+                    if let Some((vals,mac))=unsafe {packed_fmac(op,lhs,rhs,acc,14)} {
+                        let dst=match *up { Upper::Opmsub{fd,..}=>Dst::Vf(fd), _=>Dst::Acc };
+                        return UpOut { dst, mask:14, vals, mac:Some(mac), clip:None };
+                    }
+                }
                 let mut vals = [0u32; 4];
                 let mut mac = 0u16;
                 for f in 0..3 {
@@ -662,8 +1035,19 @@ impl Vu {
         }
     }
 
+    #[inline(always)]
     fn commit_upper(&mut self, o: &UpOut, issue: u64) {
         match o.dst {
+            Dst::Vf(r) if r != 0 && o.mask == 15 => {
+                self.vf[r as usize] = o.vals;
+                self.vf_ready[r as usize] = [issue + FMAC_LATENCY; 4];
+            }
+            Dst::Acc if o.mask == 15 => self.acc = o.vals,
+            Dst::Vf(r) if r != 0 && o.mask == 14 => {
+                self.vf[r as usize][..3].copy_from_slice(&o.vals[..3]);
+                self.vf_ready[r as usize][..3].fill(issue + FMAC_LATENCY);
+            }
+            Dst::Acc if o.mask == 14 => self.acc[..3].copy_from_slice(&o.vals[..3]),
             Dst::Vf(r) if r != 0 => {
                 for f in 0..4 {
                     if o.mask & fbit(f as u8) != 0 {
@@ -682,14 +1066,14 @@ impl Vu {
             _ => {}
         }
         if let Some(m) = o.mac {
-            self.flag_q.push(FlagEv {
+            self.flag_q.push_back(FlagEv {
                 due: issue + FLAG_LATENCY,
                 kind: EV_MAC,
                 val: m as u32,
             });
         }
         if let Some(c) = o.clip {
-            self.flag_q.push(FlagEv {
+            self.flag_q.push_back(FlagEv {
                 due: issue + FLAG_LATENCY,
                 kind: EV_CLIP,
                 val: c,
@@ -1052,6 +1436,57 @@ impl Vu {
         (1 + stall) as u32
     }
 
+    /// Execute a contiguous run inside the VU crate. The last operation
+    /// can stall beyond the slice just as a single interpreter step can.
+    pub fn issue_run(&mut self, ops: &[Macro], budget:u32) -> (u32,u32) {
+        let start=self.cycle;
+        let mut count=0;
+        for op in ops {
+            if self.cycle-start >= budget as u64 { break; }
+            self.issue_macro(op);
+            count+=1;
+        }
+        (count,(self.cycle-start) as u32)
+    }
+
+    #[inline]
+    pub fn issue_macro(&mut self, op: &Macro) -> u32 {
+        let start = self.cycle;
+        match op {
+            Macro::Upper(up) => return self.issue_upper(up),
+            Macro::Lower(lo @ (Lower::Move { dest, ft, fs } | Lower::Mr32 { dest, ft, fs })) => {
+                let rotate = matches!(lo, Lower::Mr32 { .. });
+                let mask = if rotate { mr32_src(*dest) } else { *dest };
+                self.cycle = start.max(self.ready_at(*fs, mask));
+                self.settle();
+                let mut v = self.vf[*fs as usize];
+                if rotate { v.rotate_left(1); }
+                self.lower_vf(*ft, *dest, v, self.cycle, &UpOut::NONE);
+            }
+            Macro::Lower(lo) => {
+                self.cycle += self.stall_for(&Upper::Nop, lo);
+                self.settle();
+                self.exec_lower(*lo, self.cycle, 0, &UpOut::NONE, &mut NullHost);
+            }
+        }
+        self.cycle += 1;
+        (self.cycle - start) as u32
+    }
+
+    /// Execute an already decoded upper-pipe macro with no lower operation.
+    /// The caller checks micro mode and synchronizes the EE clock at entry.
+    #[inline]
+    pub fn issue_upper(&mut self, up: &Upper) -> u32 {
+        let [(a,m),(b,n)] = upper_srcs(up);
+        let start = self.cycle;
+        self.cycle = start.max(self.ready_at(a,m)).max(self.ready_at(b,n));
+        self.settle();
+        let out = self.upper_compute(up);
+        self.commit_upper(&out, self.cycle);
+        self.cycle += 1;
+        (self.cycle - start) as u32
+    }
+
     /// CFC2: control registers 0-15 (VI), 16 status, 17 MAC, 18 clipping,
     /// 20 R, 21 I, 22 Q, 26 TPC, 27 CMSAR0. Results in flight are seen as
     /// landed (assumption: the EE interlocks on COP2 control reads). 28
@@ -1253,7 +1688,7 @@ impl Vu {
         }
         self.flag_q.clear();
         for _ in 0..n {
-            self.flag_q.push(FlagEv {
+            self.flag_q.push_back(FlagEv {
                 due: r.u64()?,
                 kind: r.u8()?,
                 val: r.u32()?,

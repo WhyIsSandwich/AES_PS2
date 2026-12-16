@@ -492,6 +492,7 @@ impl IopHw {
                     return;
                 }
                 if let Some((c, r)) = IopDma::ch_of(a) {
+                    self.dma_busy = true;
                     let ch = &mut self.dma.ch[c];
                     match r {
                         0x0 => ch.madr = v & 0xFF_FFFF,
@@ -567,8 +568,23 @@ impl IopHw {
                 continue;
             };
             let total = t.frac + cycles * mul;
-            t.frac = total % div;
-            if t.tick(n, total / div) {
+            let ticks = if div.is_power_of_two() {
+                t.frac = total & (div-1);
+                total >> div.trailing_zeros()
+            } else {
+                t.frac = total % div;
+                total / div
+            };
+            // Only dispatch the event loop on a target or overflow edge.
+            let count = t.count as u64;
+            let target = t.target as u64;
+            let mask = IopTimer::width_mask(n);
+            if count <= mask && ticks <= mask - count
+                && (target <= count || count + ticks < (target & mask)) {
+                t.count += ticks as u32;
+                continue;
+            }
+            if t.tick(n, ticks) {
                 self.intc.raise(TIMER_LINES[n]);
             }
         }
@@ -584,8 +600,13 @@ impl IopHw {
     }
 
     /// Runs the DMA channels as far as the SIF FIFOs allow.
+    #[inline]
     pub fn dma_run(&mut self, ctx: &mut IopCtx) {
-        if !self.dma_busy {
+        // A stalled SIF1 receiver has already drained its FIFO. Only the EE
+        // can refill it. Resume when a new word arrives, without rescanning
+        // all DMA channels after every IOP instruction in the meantime.
+        if !self.dma_busy && (ctx.sif.fifo1.is_empty()
+            || self.dma.ch[IOP_CH_SIF1].chcr & IOP_CHCR_START == 0) {
             return;
         }
         let mut busy = false;
@@ -614,7 +635,7 @@ impl IopHw {
                 if self.dma.complete(c) {
                     self.intc.raise(IOP_INT_DMA);
                 }
-            } else {
+            } else if c != IOP_CH_SIF1 || !ctx.sif.fifo1.is_empty() {
                 busy = true;
             }
         }
@@ -812,6 +833,8 @@ impl IopHw {
                 true
             }
             SPU2_BASE..=SPU2_END => {
+                // A control write can enable or terminate auto-DMA.
+                self.dma_busy = true;
                 let off = a - SPU2_BASE;
                 if size == 4 {
                     self.spu2.0.write16(off & !1, v as u16);
@@ -1156,13 +1179,41 @@ impl IopView<'_, '_> {
 /// The real IOP: the R3000A interpreter over [`IopHw`].
 #[derive(Clone, Default)]
 pub struct RealIop {
+    #[cfg(target_arch = "x86_64")]
+    jit: crate::jit::Cache,
     pub cpu: Iop,
     pub hw: IopHw,
 }
 
 impl RealIop {
+    pub(crate) fn for_boot(_firmware: bool) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if _firmware {
+            return Self { jit: crate::jit::Cache::firmware_iop(),
+                cpu: Iop::default(), hw: IopHw::default() };
+        }
+        Self::new()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn block(&mut self, until: u64, ctx: &IopCtx) -> bool {
+        if self.hw.dma_busy || self.hw.intc.pending() { return false; }
+        if self.jit.iop_run(&mut self.cpu, &mut self.hw.ram, ctx.rom, until) {
+            self.hw.now = self.cpu.cycles - 1;
+            return true;
+        }
+        false
+    }
+
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Turns the IOP's native blocks on or off.
+    pub fn set_recompiler(&mut self, _on: bool) {
+        #[cfg(target_arch = "x86_64")]
+        self.jit.set_enabled(_on);
     }
 }
 
@@ -1172,15 +1223,25 @@ impl IopSide for RealIop {
             self.hw.intc.raise(IOP_INT_SBUS);
         }
         self.hw.dma_run(ctx);
+        // dma_run drains every ready channel. A pending transfer can
+        // progress again only on FIFO/device activity or register writes.
+        // The EE and device clocks stand still inside this CPU slice.
+        let mut stalled = std::mem::take(&mut self.hw.dma_busy);
         let start = self.cpu.cycles;
         while self.cpu.cycles < until {
+            #[cfg(target_arch = "x86_64")]
+            if self.block(until, ctx) { continue; }
             self.hw.now = self.cpu.cycles;
             self.cpu.step(&mut IopView {
                 hw: &mut self.hw,
                 ctx,
             });
-            self.hw.dma_run(ctx);
+            if self.hw.dma_busy {
+                self.hw.dma_run(ctx);
+                stalled = std::mem::take(&mut self.hw.dma_busy);
+            }
         }
+        self.hw.dma_busy = stalled;
         // Assumption: IOP timers and devices advance once per run (one EE
         // slice, at most QUANTUM / 8 IOP cycles), so their interrupts
         // reach the CPU up to one slice late.
@@ -1319,6 +1380,22 @@ mod device_tests {
         fn advance(&mut self, now: u64, cycles: u64) {
             self.with(|v| v.hw.devices_advance(now, cycles, v.ctx));
         }
+    }
+
+    #[test]
+    fn stalled_sif1_resumes_for_tag_and_payload_separately() {
+        let mut r = Rig::new();
+        r.with(|v| v.write32(0x1f80_1538, IOP_CHCR_START));
+        r.run_dma();
+        assert!(!r.hw.dma_busy);
+        r.sif.fifo1.extend([0x8000 | SIF_TAG_END, 4, 0, 0]);
+        r.run_dma();
+        assert!(!r.hw.dma_busy);
+        assert_eq!(r.hw.dma.ch[IOP_CH_SIF1].words_left, 4);
+        r.sif.fifo1.extend([1, 2, 3, 4]);
+        r.run_dma();
+        assert_eq!(r.hw.ram_word(0x800c), 4);
+        assert_eq!(r.hw.dma.ch[IOP_CH_SIF1].chcr & IOP_CHCR_START, 0);
     }
 
     #[test]

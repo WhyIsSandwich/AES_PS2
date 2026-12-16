@@ -60,7 +60,14 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
     }
 }
 
+const NATIVE_DRAW_SRC: &str = concat!(
+    include_str!("swizzle.wgsl"),
+    include_str!("native_math.wgsl"),
+    include_str!("f64.wgsl"),
+    include_str!("draw.wgsl")
+);
 const DRAW_SRC: &str = concat!(
+    include_str!("integer_math.wgsl"),
     include_str!("swizzle.wgsl"),
     include_str!("f64.wgsl"),
     include_str!("draw.wgsl")
@@ -193,6 +200,10 @@ impl Core {
         }
         let cache_dir = CACHE_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let mut feats = wgpu::Features::SHADER_INT64;
+        let native_math = info.backend == wgpu::Backend::Vulkan
+            && adapter.features().contains(wgpu::Features::SHADER_F64)
+            && std::env::var_os("ARUANPS2_INTEGER_GS").is_none();
+        if native_math { feats |= wgpu::Features::SHADER_F64; }
         if cache_dir.is_some() && adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
             feats |= wgpu::Features::PIPELINE_CACHE;
         }
@@ -271,7 +282,7 @@ impl Core {
                 storage(2, true),
                 storage(3, true),
                 storage(4, false),
-                storage(5, true),
+                storage(5, false),
                 uniform(6, PP_BYTES),
             ],
         });
@@ -287,7 +298,7 @@ impl Core {
         });
         let draw_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gs draw"),
-            source: wgpu::ShaderSource::Wgsl(DRAW_SRC.into()),
+            source: wgpu::ShaderSource::Wgsl((if native_math { NATIVE_DRAW_SRC } else { DRAW_SRC }).into()),
         });
         let present_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gs present"),
@@ -410,6 +421,19 @@ pub struct Picture {
     pub k: u32,
 }
 
+// Keep at most one spare scanout allocation. A frame still referenced
+// by the frontend is never reclaimed. Only the pixel Vec is recycled,
+// preserving unique Arc identities for frame-change detection.
+static SCANOUT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+pub(crate) fn recycle_scanout(pixels: Arc<Vec<u32>>) {
+    if let Ok(v)=Arc::try_unwrap(pixels)
+        && v.capacity() <= 16*1024*1024
+        && let Ok(mut spare)=SCANOUT.try_lock()
+        && v.capacity() >= spare.capacity() {
+        *spare=v;
+    }
+}
+
 struct Pending {
     buf: wgpu::Buffer,
     w: usize,
@@ -436,6 +460,7 @@ pub struct GsGpu {
     pics: [Option<Slot>; 2],
     prev: Option<Slot>,
     prev_dims: (usize, usize),
+    field_history: Option<(usize, usize, bool)>,
     pparams: Option<Slot>,
     pbind: Option<[wgpu::BindGroup; 2]>,
     pending: VecDeque<Pending>,
@@ -493,6 +518,7 @@ impl GsGpu {
             pics: [None, None],
             prev: None,
             prev_dims: (0, 0),
+            field_history: None,
             pparams: None,
             pbind: None,
             pending: VecDeque::new(),
@@ -557,6 +583,8 @@ impl GsGpu {
         q.write_buffer(&self.nat, 0, &gs.mem);
         let cl: Vec<u32> = gs.clut.iter().map(|&v| v as u32).collect();
         q.write_buffer(buf(&self.cluts), 0, bytes(&cl));
+        self.field_history = None;
+        self.prev_dims = (0, 0);
         self.rec.reset_from(gs);
         self.expand();
         if self.k == 1 {
@@ -629,7 +657,7 @@ impl GsGpu {
             .write_buffer(buf(&self.params), 0, &self.op_words);
         let mut enc =
             dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs") });
-        self.encode(&mut enc, ops);
+        self.encode(&mut enc, ops.iter().map(|&(k,_,n)| (k,n)));
         self.core.queue.submit([enc.finish()]);
     }
 
@@ -643,23 +671,23 @@ impl GsGpu {
         }
     }
 
-    fn encode(&self, enc: &mut wgpu::CommandEncoder, ops: &[(Kernel, [u32; 16], u32)]) {
+    fn encode(&self, enc: &mut wgpu::CommandEncoder, ops: impl Iterator<Item=(Kernel,u32)>) {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("gs"),
             timestamp_writes: None,
         });
         let bind = self.bind.as_ref().expect("gs bind group");
         let mut last: Option<Kernel> = None;
-        for (i, (kern, _, groups)) in ops.iter().enumerate() {
-            if *groups == 0 {
+        for (i, (kern, groups)) in ops.enumerate() {
+            if groups == 0 {
                 continue;
             }
-            if last != Some(*kern) {
-                pass.set_pipeline(self.pipeline(*kern));
-                last = Some(*kern);
+            if last != Some(kern) {
+                pass.set_pipeline(self.pipeline(kern));
+                last = Some(kern);
             }
             pass.set_bind_group(0, bind, &[(i as u64 * OP_STRIDE) as u32]);
-            let gx = (*groups).min(32768);
+            let gx = groups.min(32768);
             pass.dispatch_workgroups(gx, groups.div_ceil(gx), 1);
         }
     }
@@ -674,22 +702,9 @@ impl GsGpu {
         }
         self.rec.end();
         let kk = if k > 1 { k * k } else { 0 };
-        let ops: Vec<(Kernel, [u32; 16], u32)> = self
-            .rec
-            .ops
-            .iter()
-            .map(|o| {
-                let mut p = o.p;
-                if matches!(o.kernel, Kernel::Upload | Kernel::Copy) {
-                    p[15] = kk;
-                }
-                (o.kernel, p, o.groups)
-            })
-            .collect();
-        self.stats = (self.rec.stat_batches, self.rec.stat_prims, ops.len() as u32);
-        if ops.is_empty() {
-            return;
-        }
+        let op_count = self.rec.ops.len();
+        self.stats = (self.rec.stat_batches, self.rec.stat_prims, op_count as u32);
+        if op_count == 0 { return; }
         let dev = self.core.device.clone();
         let mut changed = false;
         changed |= ensure(
@@ -735,7 +750,7 @@ impl GsGpu {
         if ensure(
             &dev,
             &mut self.params,
-            ops.len() as u64 * OP_STRIDE,
+            op_count as u64 * OP_STRIDE,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             "gs op params",
         ) {
@@ -744,16 +759,17 @@ impl GsGpu {
         if self.bind.is_none() {
             self.rebind();
         }
-        self.op_words.clear();
-        for (_, p, _) in &ops {
-            let mut slot = [0u8; OP_STRIDE as usize];
-            slot[..64].copy_from_slice(bytes(p));
-            self.op_words.extend_from_slice(&slot);
+        // Reuse aligned staging slots. Only the first 64 bytes are
+        // consumed by the shader, so the padding need not be rewritten.
+        self.op_words.resize(op_count * OP_STRIDE as usize, 0);
+        for (slot,op) in self.op_words.chunks_exact_mut(OP_STRIDE as usize).zip(&self.rec.ops) {
+            slot[..64].copy_from_slice(bytes(&op.p));
+            if matches!(op.kernel, Kernel::Upload | Kernel::Copy) {
+                slot[60..64].copy_from_slice(&kk.to_ne_bytes());
+            }
         }
-        self.core
-            .queue
-            .write_buffer(buf(&self.params), 0, &self.op_words);
-        self.encode(&mut enc, &ops);
+        self.core.queue.write_buffer(buf(&self.params), 0, &self.op_words);
+        self.encode(&mut enc, self.rec.ops.iter().map(|op| (op.kernel,op.groups)));
         if self.rec.clut_slot > 0 {
             // The last palette becomes slot 0 for the next submit.
             enc.copy_buffer_to_buffer(
@@ -865,6 +881,10 @@ impl GsGpu {
     /// Starts the PCRTC picture of this vertical blank (and the filters):
     /// returns at once; false when no circuit is on.
     pub fn present(&mut self, c: &Crtc, o: &PresentOpts) -> bool {
+        self.present_field(c, o, false, false)
+    }
+
+    pub(crate) fn present_field(&mut self, c: &Crtc, o: &PresentOpts, shift: bool, stabilize: bool) -> bool {
         let l = present::layout(c);
         if l.w == 0 || l.h == 0 {
             return false;
@@ -884,10 +904,11 @@ impl GsGpu {
         for (i, label) in ["gs picture a", "gs picture b"].into_iter().enumerate() {
             changed |= ensure(&dev, &mut self.pics[i], most, STORAGE, label);
         }
+        let stabilize = stabilize && !deint && w * h <= 16 * 1024 * 1024;
         changed |= ensure(
             &dev,
             &mut self.prev,
-            (w * h) as u64 * 4,
+            (w * h) as u64 * if stabilize { 8 } else { 4 },
             STORAGE,
             "gs previous picture",
         );
@@ -910,6 +931,13 @@ impl GsGpu {
         };
         let pm = super::regs::Pmode::from(c.pmode);
         let mut pc = [0u32; 48];
+        if stabilize {
+            pc[14] = if !changed && self.field_history == Some((w, h, !c.odd)) { 2 } else { 1 };
+            self.field_history = Some((w, h, c.odd));
+        } else {
+            self.field_history = None;
+        }
+        pc[13] = if shift { k } else { 0 }; // offset in half output rows
         pc[..13].copy_from_slice(&[
             l.w,
             l.h,
@@ -990,9 +1018,11 @@ impl GsGpu {
             }
             pass(&mut enc, &self.core.k_deint, &binds[1], 1, g8(w), g8(dh));
             cur = 1;
+            enc.copy_buffer_to_buffer(buf(&self.pics[0]), 0, buf(&self.prev), 0, raw);
+            self.prev_dims = (w, h);
+        } else {
+            self.prev_dims = (0, 0);
         }
-        enc.copy_buffer_to_buffer(buf(&self.pics[0]), 0, buf(&self.prev), 0, raw);
-        self.prev_dims = (w, h);
         if resize {
             pass(
                 &mut enc,
@@ -1066,13 +1096,25 @@ impl GsGpu {
             let _ = self.core.device.poll(wgpu::PollType::wait_indefinitely());
         }
         let n = p.w * p.h;
-        let mut px = vec![0u32; n];
+        let mut px = SCANOUT.try_lock().map(|mut v|std::mem::take(&mut *v)).unwrap_or_default();
+        px.clear();
         {
             let slice = p.buf.slice(..(n * 4) as u64);
             if let Ok(v) = slice.get_mapped_range() {
-                for (d, s) in px.iter_mut().zip(v.chunks_exact(4)) {
-                    *d = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                #[cfg(target_endian="little")]
+                {
+                    px.reserve(n);
+                    // SAFETY: the map spans exactly n words. Copy the
+                    // bytes before exposing the initialized Vec elements.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(v.as_ptr(),px.as_mut_ptr().cast::<u8>(),n*4);
+                        px.set_len(n);
+                    }
                 }
+                #[cfg(target_endian="big")]
+                px.extend(v.chunks_exact(4).map(|s|u32::from_le_bytes(s.try_into().unwrap())));
+            } else {
+                px.resize(n,0);
             }
         }
         p.buf.unmap();
@@ -1091,10 +1133,19 @@ impl GsGpu {
     /// The newest finished picture without waiting (older finished ones
     /// are dropped); None while the GPU is still on it.
     pub fn take_picture(&mut self) -> Option<Picture> {
-        let mut out = None;
-        while self.ready() {
-            out = self.finish();
+        if self.pending.is_empty() || !self.ready() {
+            return None;
         }
-        out
+        // Poll once. Return superseded buffers without copying their
+        // full pixel arrays into host memory.
+        while self.pending.get(1).is_some_and(|p| p.mapped.load(Ordering::Acquire)) {
+            let stale = self.pending.pop_front().unwrap();
+            stale.buf.unmap();
+            if self.spare.len() < 4 {
+                let cap = stale.buf.size();
+                self.spare.push((stale.buf, cap));
+            }
+        }
+        self.finish()
     }
 }

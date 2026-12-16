@@ -926,31 +926,38 @@ fn setup(hi: bool, k: u32) {
     g_kk = k * k;
 }
 
-// One workgroup per 8 x 8 tile of a batch; each thread owns k*k pixels
-// of the tile and walks the tile's primitives in submission order.
+// One workgroup per scaled 8x8 subtile. Each lane owns one output
+// pixel and walks the native tile list in submission order.
 @compute @workgroup_size(64)
 fn draw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
     @builtin(local_invocation_index) li: u32) {
-    let t = wg.x + wg.y * nw.x;
+    let group = wg.x + wg.y * nw.x;
+    let k = opw(1u);
+    let t = group / (k * k);
     if t >= opw(3u) {
         return;
     }
-    let k = opw(1u);
     setup(opw(2u) != 0u, k);
-    let tb = opw(0u) + t * 3u;
-    let txy = bins[tb];
-    let ls = bins[tb + 1u];
-    let ln = bins[tb + 2u];
+    var ls = opw(0u);
+    let width = opw(4u);
+    var txy = opw(5u);
+    var ln = opw(6u);
+    if width != 0u {
+        txy += (t % width) + ((t / width) << 16u);
+    } else {
+        let tb = ls + t * 3u;
+        txy = bins[tb];
+        ls = bins[tb + 1u];
+        ln = bins[tb + 2u];
+    }
     let side = 8u * k;
     let ox = (txy & 0xFFFFu) * side;
     let oy = (txy >> 16u) * side;
-    let per = k * k;
+    let sub = group % (k * k);
+    let x = ox + (sub % k) * 8u + li % 8u;
+    let y = oy + (sub / k) * 8u + li / 8u;
     for (var i = 0u; i < ln; i++) {
-        let pi = bins[ls + i];
-        for (var j = 0u; j < per; j++) {
-            let p = li + 64u * j;
-            raster(pi, ox + p % side, oy + p / side);
-        }
+        raster(bins[ls + i], x, y);
     }
 }
 

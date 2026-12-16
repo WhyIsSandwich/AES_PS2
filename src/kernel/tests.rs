@@ -403,6 +403,29 @@ fn counting_handler(at: u32) -> Asm {
 }
 
 #[test]
+fn temporary_vblank_callback_returns_delivery_to_existing_client() {
+    let mut m = Asm::new();
+    for _ in 0..2 {
+        m.li(A0, 2);
+        m.li(A1, BASE + 0x1000);
+        m.li(A2, 0);
+        m.sys(0x10);
+        m.mov(S0, V0);
+        m.sys(0x14);
+    }
+    m.sys(0x15);
+    m.mov(A1, S0);
+    m.sys(0x11);
+    m.log(V0);
+    m.sys(0x14);
+    m.log(V0);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m)], 0)).unwrap();
+    p.run_cycles(10_000);
+    assert_eq!(log_of(&p), vec![0, 0], "remaining callback already enabled");
+}
+
+#[test]
 fn intc_handlers_run_on_the_ee_for_every_vblank() {
     const CNT: u32 = 0x0023_0000;
     let h = counting_handler(CNT);

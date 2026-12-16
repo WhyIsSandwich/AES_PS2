@@ -26,8 +26,8 @@
 //! | 0x17 | S status (6 = no result, 7 busy) | S parameter FIFO       |
 //! | 0x18 | S result FIFO                | -                          |
 //!
-//! Other offsets are plain storage (the decryption controls at 0x38..
-//! included: reads are passed through unchanged, see Assumptions).
+//! ReadKey populates the identity registers. The control at 0x3a
+//! applies the selected byte transformation during sector transfer.
 
 use std::collections::VecDeque;
 
@@ -153,6 +153,32 @@ pub struct CdvdSetup {
     pub rtc_seconds: u64,
 }
 
+// Region-free startup can pair two different logo pitches. Detect the
+// source by correlation between neighbouring scanlines. Copy encoded
+// samples without modifying the image, drive key or DVD sector headers.
+fn adapt_logo_sector(d: &mut Disc, pal: bool, sector: usize, out: &mut [u8]) {
+    let mut image = [0u8; 12 * 2048];
+    for (n, chunk) in image.chunks_exact_mut(2048).enumerate() {
+        if d.read_sector(n as u32, chunk.try_into().unwrap()).is_err() { return; }
+    }
+    fit_logo(&image, pal, sector, out);
+}
+
+fn fit_logo(image: &[u8; 24576], pal: bool, sector: usize, out: &mut [u8]) {
+    let differences = |pitch: usize| image[..24000].iter().zip(&image[pitch..])
+        .filter(|(a,b)| a != b).count();
+    let (src, dst) = if pal { (384,344) } else { (344,384) };
+    // Leave ambiguous or blank system areas alone.
+    if differences(src) * 5 >= differences(dst) * 4 { return; }
+    let (sh, dh) = (image.len() / src, image.len() / dst);
+    for (i, sample) in out.iter_mut().enumerate() {
+        let n = 2048 * sector + i;
+        let x = (2 * (n % dst) + 1) * src / (2 * dst);
+        let y = (2 * (n / dst) + 1) * sh / (2 * dh);
+        *sample = if n / dst < dh { image[y * src + x] } else { image[0] };
+    }
+}
+
 impl Default for CdvdSetup {
     fn default() -> Self {
         CdvdSetup {
@@ -213,6 +239,9 @@ pub struct Cdvd {
     last_now: u64,
     /// The disc's type was determined for the disc in the drive.
     media_known: bool,
+    /// 0 idle, 1 identifying, 2 logo read, 3 loader requested.
+    pub(crate) boot_phase: u8,
+    pub(crate) pal_firmware: bool,
     /// Configuration area access (S 0x40-0x43): open block and position.
     config_open: Option<(u8, u8)>,
     /// An interrupt event not yet delivered to the IOP INTC.
@@ -292,6 +321,36 @@ fn from_bcd(v: u8) -> u32 {
     (v >> 4) as u32 * 10 + (v & 0xF) as u32
 }
 
+// Model the packed disc product number, not a network authentication ID.
+fn disc_id(boot: &str, kind: u32) -> Option<[u8;16]> {
+    let path = boot.split(';').next()?.rsplit(['\\','/',':']).next()?.as_bytes();
+    if path.len()!=11 || path[4]!=b'_' || path[8]!=b'.' || !path[..4].iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let letters = path[..4].iter().fold(0u32,|v,c| v<<7 | c.to_ascii_uppercase() as u32);
+    let mut number = 0u32;
+    for c in path[5..8].iter().chain(&path[9..]) {
+        if !c.is_ascii_digit() { return None; }
+        number = number*10 + (c-b'0') as u32;
+    }
+    let mut key = [0;16];
+    key[..4].copy_from_slice(&((letters<<7) | (number>>10)).to_le_bytes());
+    key[4] = ((number<<3) | (letters>>25)) as u8;
+    key[15] = 1;
+    if kind == 75 {
+        key[14] = ((number>>2) as u8 & 0xf8) | 4;
+        key[15] |= 4;
+    }
+    Some(key)
+}
+
+#[test]
+fn product_fields_from_disc_path() {
+    let k = disc_id(r"cdrom0:\SLUS_201.51;1",75).unwrap();
+    assert_eq!((k[4], k[15]),(0xbd,5));
+    assert!(disc_id("BOOT.ELF",75).is_none());
+}
+
 impl Cdvd {
     pub fn new(setup: CdvdSetup) -> Self {
         let mut nvram = setup.nvram;
@@ -321,6 +380,8 @@ impl Cdvd {
             rtc_frac: 0,
             last_now: 0,
             media_known: false,
+            boot_phase: 0,
+            pal_firmware: false,
             config_open: None,
             irq_pending: false,
             rtc_written: false,
@@ -434,6 +495,22 @@ impl Cdvd {
         self.nstat = NSTAT_INIT | NSTAT_BUSY;
         let have_disc = disc.is_some();
         match cmd {
+            0x0c => {
+                self.job = Job::Plain;
+                self.due = now + QUICK_CYCLES;
+                let kind = Self::le32(&p, 3);
+                let mut key = [0u8; 16];
+                if let Some(cnf) = disc.and_then(|d| d.system_cnf().ok())
+                    && let Some(id) = disc_id(&cnf.boot2, kind) {
+                    key = id;
+                }
+                if kind == 75 {
+                    self.boot_phase = if self.boot_phase == 0 && key[15] != 0 { 1 } else { 3 };
+                }
+                for (i,v) in key.into_iter().enumerate() {
+                    self.regs[0x20+i/5*8+i%5] = v;
+                }
+            }
             N_NOP | N_NOPSYNC | N_GET_TOC => {
                 self.job = Job::Plain;
                 self.due = now + QUICK_CYCLES;
@@ -461,6 +538,13 @@ impl Cdvd {
             N_READ_CD | N_READ_CDDA | N_READ_DVD => {
                 let lba = Self::le32(&p, 0);
                 let count = Self::le32(&p, 4);
+                if have_disc && count > 0 {
+                    if self.boot_phase == 1 && lba == 0 && count == 12 {
+                        self.boot_phase = 2;
+                    } else if self.boot_phase == 2 && lba >= 12 {
+                        self.boot_phase = 3;
+                    }
+                }
                 let dvd = cmd == N_READ_DVD;
                 let size = match (cmd, p.get(10).copied().unwrap_or(0)) {
                     (N_READ_DVD, _) => 2064,
@@ -539,10 +623,36 @@ impl Cdvd {
             .collect()
     }
 
+    /// A newly mounted image replaces all outstanding sector transfers.
+    /// Keep the console's identity, configuration and clock across media.
+    pub(crate) fn mount(&mut self, disc: &mut Disc) {
+        self.job = Job::Idle;
+        self.fifo.clear();
+        self.nparams.clear();
+        self.boot_phase = 0;
+        self.regs[0x20..=0x3a].fill(0);
+        self.pos = 0;
+        self.error = 0;
+        self.nstat = NSTAT_READY | NSTAT_INIT;
+        self.istat &= !(IRQ_DATA_READY | IRQ_CMD_DONE);
+        self.irq_pending = self.istat != 0;
+        self.disc_type = disc_type_of(disc);
+        self.media_known = true;
+        self.status = ST_SPINNING | ST_PAUSED;
+        self.sticky = self.status;
+    }
+
     /// Runs the drive up to `now` (IOP cycles): finishes jobs, delivers
     /// sectors, ticks the RTC, notices the disc.
-    pub fn advance(&mut self, now: u64, mut disc: Option<&mut Disc>) {
+    #[inline]
+    pub fn advance(&mut self, now: u64, disc: Option<&mut Disc>) {
         self.tick_rtc(now);
+        // Keep RTC state exact even when the drive has no pending event.
+        if self.media_known && (self.job == Job::Idle || now < self.due) { return; }
+        self.service_due(now,disc);
+    }
+
+    fn service_due(&mut self, now: u64, mut disc: Option<&mut Disc>) {
         if !self.media_known {
             self.media_known = true;
             self.disc_type = match disc.as_deref_mut() {
@@ -594,6 +704,19 @@ impl Cdvd {
                             dvd_block(d, lba, &mut buf);
                         } else if d.read_raw(lba, size.min(2352) as usize, &mut buf).is_err() {
                             self.error = READ_ERROR_RANGE;
+                        }
+                    }
+                    if self.boot_phase == 2 && lba < 12 && (dvd || size == 2048)
+                        && let Some(d) = disc.as_deref_mut()
+                    {
+                        let start = if dvd { 12 } else { 0 };
+                        adapt_logo_sector(d, self.pal_firmware, lba as usize, &mut buf[start..start+2048]);
+                    }
+                    let control = self.regs[0x3a];
+                    if control != 0 {
+                        for x in &mut buf {
+                            if control & 1 != 0 { *x ^= self.regs[0x24]; }
+                            if control & 2 != 0 { *x = x.rotate_right((control >> 4 & 7) as u32); }
                         }
                     }
                     self.fifo.extend(buf.chunks(4).map(|c| {
@@ -648,8 +771,10 @@ impl Cdvd {
         let dt = now.saturating_sub(self.last_now);
         self.last_now = now;
         self.rtc_frac += dt;
-        self.rtc_seconds += self.rtc_frac / IOP_HZ;
-        self.rtc_frac %= IOP_HZ;
+        if self.rtc_frac >= IOP_HZ {
+            self.rtc_seconds += self.rtc_frac / IOP_HZ;
+            self.rtc_frac %= IOP_HZ;
+        }
     }
 
     // ---- S commands ---------------------------------------------------
@@ -723,7 +848,9 @@ impl Cdvd {
             }
             S_FORBID_DVD => vec![0],
             S_BOOT_CERTIFY => {
-                // Assumption: certification succeeds (1 = ok).
+                // Region-free policy. The ROM descriptor belongs to the
+                // console. Never compare its region against the disc serial
+                // or video mode, or change the identity returned to software.
                 vec![1]
             }
             S_OPEN_CONFIG => {
@@ -830,7 +957,8 @@ impl Cdvd {
         w.u64(self.rtc_seconds);
         w.u64(self.rtc_frac);
         w.u64(self.last_now);
-        w.bool(self.media_known);
+        // Preserve the byte layout of states predating firmware boot tracking.
+        w.u8(self.media_known as u8 | self.boot_phase << 1);
         match self.config_open {
             Some((b, a)) => {
                 w.bool(true);
@@ -885,7 +1013,9 @@ impl Cdvd {
         self.rtc_seconds = r.u64()?;
         self.rtc_frac = r.u64()?;
         self.last_now = r.u64()?;
-        self.media_known = r.bool()?;
+        let media = r.u8()?;
+        self.media_known = media & 1 != 0;
+        self.boot_phase = (media >> 1) & 3;
         self.config_open = if r.bool()? {
             Some((r.u8()?, r.u8()?))
         } else {
@@ -1146,6 +1276,30 @@ mod tests {
     }
 
     #[test]
+    fn ps2_boot_certification_is_independent_of_disc_and_console_region() {
+        let mut drive = cdvd();
+        let mut now = 0;
+        drive.advance(now, None);
+        for (serial, mode) in [
+            ("SLUS_200.62", "NTSC"), ("SLES_500.01", "PAL"),
+            ("SLPS_200.01", "NTSC"), ("SCKA_200.01", "NTSC"),
+            ("SCAJ_200.01", "NTSC"), ("SCCS_400.01", "PAL"),
+        ] {
+            let cnf = format!("BOOT2 = cdrom0:\\{serial};1\r\nVMODE = {mode}\r\n");
+            let image = temp_iso("cdvd-import", &[("SYSTEM.CNF", cnf.into_bytes())]);
+            let mut disc = Disc::open(&image.path).unwrap();
+            drive.fifo.push_back(1);
+            drive.mount(&mut disc);
+            assert!(drive.fifo.is_empty());
+            assert_eq!(drive.read8(R_TYPE, now), DISC_PS2_CD);
+            for &region in b"JAEHC" {
+                assert_eq!(s(&mut drive, S_BOOT_CERTIFY, &[1, 60, region, b'C'], &mut now), [1]);
+            }
+            assert_eq!(disc.system_cnf().unwrap().vmode, mode);
+        }
+    }
+
+    #[test]
     fn disc_types_follow_system_cnf() {
         let ps2 = temp_iso(
             "cdvd-ps2",
@@ -1171,6 +1325,25 @@ mod tests {
         let mut cd = cdvd();
         cd.advance(0, None);
         assert_eq!((cd.disc_type, cd.status), (DISC_NONE, 0));
+    }
+
+    #[test]
+    fn boot_logo_only_converts_mismatched_pitch() {
+        for (src, dst) in [(344,384),(384,344)] {
+            let image = std::array::from_fn(|i| (i % src) as u8);
+            let mut out = image;
+            for (i, chunk) in out.chunks_exact_mut(2048).enumerate() {
+                fit_logo(&image, src == 344, i, chunk);
+            }
+            assert_eq!(out.as_slice(), image.as_slice());
+            for (i, chunk) in out.chunks_exact_mut(2048).enumerate() {
+                fit_logo(&image, dst == 344, i, chunk);
+            }
+            assert_ne!(out[..dst], image[..dst]);
+            for row in out.chunks_exact(dst) {
+                assert_eq!(row, &out[..dst]);
+            }
+        }
     }
 
     #[test]

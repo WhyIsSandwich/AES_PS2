@@ -666,7 +666,7 @@ fn adma_cycles_the_input_halves_and_plays_them() {
     ticks(&mut s, 2);
     assert!(s.irq());
     let a = s.take_audio();
-    // 1000 through AVOL, MVOL (0x7FFE), BVOL, MVOL: a little under 1000.
+    // 1000 through BVOL, MVOL (0x7FFE), AVOL, MVOL: a little under 1000.
     let l = a[2] as i32;
     let r = a[3] as i32;
     assert!((990..=1000).contains(&l), "{l}");
@@ -680,6 +680,7 @@ fn adma_cycles_the_input_halves_and_plays_them() {
 
 /// A voice playing a constant 0x4000 through the selected paths.
 fn tone(s: &mut Spu2, core: usize, v: usize) {
+    s.write16(reg(core, ATTR), ATTR_UNMUTE);
     let nib = [4u8; 28]; // 4 << 12 >> 0... shift 0 -> 16384
     poke(
         s,
@@ -707,8 +708,8 @@ fn mixer_routes_voices_and_core0_into_core1() {
         let b = 0x760 + c * 0x28;
         s.write16(b, 0x3FFF);
         s.write16(b + 2, 0x3FFF);
-        s.write16(b + 2 * BVOLL as u32, 0x7FFF);
-        s.write16(b + 2 * BVOLL as u32 + 2, 0x7FFF);
+        s.write16(b + 2 * AVOLL as u32, 0x7FFF);
+        s.write16(b + 2 * AVOLL as u32 + 2, 0x7FFF);
     }
     ticks(&mut s, 50);
     let a = s.take_audio();
@@ -721,7 +722,7 @@ fn mixer_routes_voices_and_core0_into_core1() {
     assert!(s.take_audio().iter().all(|&x| x == 0));
     // Mute on core 0 silences its voices.
     s.write16(reg(1, MMIX), MMIX_MINL | MMIX_MINR);
-    s.write16(reg(0, ATTR), ATTR_MUTE);
+    s.write16(reg(0, ATTR), 0);
     ticks(&mut s, 2);
     assert!(s.take_audio().iter().all(|&x| x == 0));
 }
@@ -821,7 +822,7 @@ fn reverb_through_registers_adds_wet_signal() {
         s.write16(reg(1, VMIXEL), 1 << 4);
         s.write16(reg(1, VMIXER), 1 << 4);
         s.write16(reg(1, MMIX), 0xF00);
-        s.write16(reg(1, ATTR), if fx { ATTR_FX } else { 0 });
+        s.write16(reg(1, ATTR), ATTR_UNMUTE | if fx { ATTR_FX } else { 0 });
         let regs = hall_regs(0x80000);
         set_addr(s, 1, ESA, regs.esa);
         s.write16(reg(1, EEA), (regs.eea >> 16) as u16);
@@ -875,8 +876,8 @@ fn busy_scene(s: &mut Spu2) {
         let b = 0x760 + c as u32 * 0x28;
         s.write16(b, 0x8000 | 20 << 2); // MVOL sweep up
         s.write16(b + 2, 0x3000);
-        s.write16(b + 2 * BVOLL as u32, 0x7FFF);
-        s.write16(b + 2 * BVOLL as u32 + 2, 0x7FFF);
+        s.write16(b + 2 * AVOLL as u32, 0x7FFF);
+        s.write16(b + 2 * AVOLL as u32 + 2, 0x7FFF);
         s.write16(b + 2 * EVOLL as u32, 0x3000);
         s.write16(b + 2 * EVOLL as u32 + 2, 0x3000);
         set_addr(s, c, ESA, 0xE0000 + c as u32 * 0x10000);

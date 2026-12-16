@@ -46,12 +46,16 @@ impl Ps2 {
     /// Opens a disc image and boots its SYSTEM.CNF BOOT2 executable
     /// without a BIOS.
     pub fn load(path: &Path) -> Result<Ps2, String> {
+        Self::load_configured(path, None)
+    }
+
+    pub fn load_configured(path: &Path, prefs: Option<bios::Preferences>) -> Result<Ps2, String> {
         let mut disc = Disc::open(path)?;
         let cnf = disc.system_cnf()?;
         let bytes = disc.read_file(&iop_hle::disc_path(&cnf.boot2))?;
         let mut p = Ps2::new();
         p.insert_disc(disc);
-        p.boot_hle(&bytes, &cnf.boot2)?;
+        p.boot_configured(&bytes, &cnf.boot2, prefs)?;
         Ok(p)
     }
 
@@ -71,10 +75,7 @@ impl Ps2 {
     /// clock. With a disc the BIOS boots it; without one it shows its
     /// menu.
     pub fn load_with_bios(disc_path: Option<&Path>, bios: BiosFiles) -> Result<Ps2, String> {
-        let mut p = Ps2::new();
-        if let Some(d) = disc_path {
-            p.insert_disc(Disc::open(d)?);
-        }
+        let mut p = Ps2::power_on(true);
         p.set_bios(bios.rom.clone());
         p.bus.rom1 = bios.rom1_image();
         p.bus.rom2 = bios.rom2.clone().unwrap_or_default();
@@ -84,6 +85,10 @@ impl Ps2 {
             rtc_seconds: bios.rtc_seconds,
         };
         p.bus.cdvd = Cdvd::new(setup);
+        p.bus.cdvd.pal_firmware = bios.info.region.video() == "PAL";
+        if let Some(d) = disc_path {
+            p.insert_disc(Disc::open(d)?);
+        }
         p.bios_stem = Some(bios.stem());
         p.set_title(&format!("BIOS {}", bios.info.romver));
         Ok(p)
@@ -137,6 +142,20 @@ impl Ps2 {
         self.bios_stem.is_some()
     }
 
+    /// The firmware warps a native-resolution texture across the screen.
+    /// Subpixel sampling can pick up unrelated data beyond its usable edge.
+    pub fn firmware_logo_active(&self) -> bool {
+        self.real_bios() && self.bus.cdvd.boot_phase == 2
+    }
+
+    /// Auto lets the firmware present the disc logo and sound. Transfer
+    /// control when the loader starts reading files again or retries ID.
+    pub fn needs_disc_loader(&self) -> bool {
+        use crate::cdvd::{DISC_PS2_CD, DISC_PS2_CDDA, DISC_PS2_DVD};
+        self.real_bios() && self.disc.is_some() && self.bus.cdvd.boot_phase == 3
+            && matches!(self.bus.cdvd.disc_type, DISC_PS2_CD | DISC_PS2_CDDA | DISC_PS2_DVD)
+    }
+
     /// Writes what the BIOS changed into the saves folder: its NVRAM copy
     /// (`<stem>.nvm`, when written since the last call) and, when the
     /// BIOS set its clock, the offset from `local`. Never touches the
@@ -169,6 +188,10 @@ impl Ps2 {
     /// ([`crate::iopk::IopMode::from_env_or`], default: the games' own
     /// modules) with the main thread at its entry point.
     pub fn boot_hle(&mut self, bytes: &[u8], argv0: &str) -> Result<(), String> {
+        self.boot_configured(bytes, argv0, None)
+    }
+
+    fn boot_configured(&mut self, bytes: &[u8], argv0: &str, prefs: Option<bios::Preferences>) -> Result<(), String> {
         let exe = elf::parse(bytes)?;
         for s in &exe.segments {
             let Some(pa) = kernel::phys(s.vaddr) else {
@@ -184,6 +207,7 @@ impl Ps2 {
         }
         kernel::setup_tlb(&mut self.ee);
         let mut k = Kernel::new();
+        if let Some(p) = prefs { k.osd = p.kernel_word(); }
         k.install(&mut self.bus);
         k.start_main(
             &mut self.ee.r,

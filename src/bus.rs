@@ -4,7 +4,7 @@
 //! |---------------------------|------------------------------------------|
 //! | 0x0000_0000-0x0FFF_FFFF   | 32 MiB main memory (RDRAM), mirrored      |
 //! | 0x1000_0000-0x1000_1FFF   | timers T0-T3                             |
-//! | 0x1000_2000-0x1000_2FFF   | IPU registers (stub, open item)          |
+//! | 0x1000_2000-0x1000_2FFF   | IPU registers                           |
 //! | 0x1000_3000-0x1000_37FF   | GIF registers                            |
 //! | 0x1000_3800 / 0x1000_3C00 | VIF0 / VIF1 registers                    |
 //! | 0x1000_4000 / 5000 / 6000 / 7000 | VIF0 / VIF1 / GIF / IPU FIFOs     |
@@ -210,8 +210,8 @@ pub struct Bus {
     pub vpu_stop: [u8; 2],
     pub cmsar1: u32,
     pub sif: Sif,
-    /// IPU registers CMD / CTRL / BP / TOP (stub).
-    pub ipu: [u64; 4],
+    /// IPU registers CMD / CTRL / BP / TOP.
+    pub ipu: crate::ipu::Ipu,
     /// EE cycle count as of the instruction being executed.
     pub now: u64,
     /// Something that needs servicing happened (DMA start, FIFO write,
@@ -292,7 +292,7 @@ impl Bus {
             vpu_stop: [0; 2],
             cmsar1: 0,
             sif: Sif::new(),
-            ipu: [0; 4],
+            ipu: crate::ipu::Ipu::new(),
             now: 0,
             kick: false,
             micro_gen: [0; 2],
@@ -328,7 +328,7 @@ impl Bus {
         match a {
             0x1000_0000..=0x1000_1FFF => self.timers.read(a),
             0x1000_2000..=0x1000_203F => {
-                let r = self.ipu[((a >> 4) & 3) as usize];
+                let r = self.ipu.read((a >> 4) & 3);
                 if a & 4 != 0 {
                     (r >> 32) as u32
                 } else {
@@ -370,15 +370,10 @@ impl Bus {
         match a {
             0x1000_0000..=0x1000_1FFF => self.timers.write(a, v),
             0x1000_2000..=0x1000_203F => {
-                let r = &mut self.ipu[((a >> 4) & 3) as usize];
-                *r = if a & 4 != 0 {
-                    (*r & 0xFFFF_FFFF) | (v as u64) << 32
-                } else {
-                    (*r & !0xFFFF_FFFF) | v as u64
-                };
-                // Assumption (stub): the IPU never reports busy.
-                self.ipu[0] &= !(1 << 63);
-                self.ipu[1] &= !(1 << 31);
+                if a & 4 == 0 && self.ipu.write((a >> 4) & 3, v) {
+                    self.intc.raise(intc::INT_IPU);
+                }
+                self.kick = true;
             }
             0x1000_3000..=0x1000_37FF => {
                 self.gif.write(a, v);
@@ -431,8 +426,7 @@ impl Bus {
             vif::VIF0_FIFO => self.vif0.push(q),
             vif::VIF1_FIFO => self.vif1.push(q),
             gif::GIF_FIFO => self.gif.p3.push_back(q),
-            // IPU input FIFO: no IPU yet (open item).
-            IPU_IN_FIFO => {}
+            IPU_IN_FIFO => self.ipu_push(v),
             a => {
                 for (i, w) in q.iter().enumerate() {
                     self.hw_write32(a + 4 * i as u32, *w);
@@ -443,6 +437,20 @@ impl Bus {
         self.kick = true;
     }
 
+    pub(crate) fn ipu_push(&mut self, q: u128) {
+        if self.ipu.feed(q) {
+            self.intc.raise(intc::INT_IPU);
+        }
+    }
+
+    pub(crate) fn ipu_pop(&mut self) -> Option<u128> {
+        let (q, irq) = self.ipu.pop();
+        if irq {
+            self.intc.raise(intc::INT_IPU);
+        }
+        q
+    }
+
     fn hw_read128(&mut self, addr: u32) -> u128 {
         match addr & !0xF {
             vif::VIF1_FIFO => {
@@ -451,7 +459,8 @@ impl Bus {
                 let hi = self.gs.read_transfer().unwrap_or(0);
                 lo as u128 | (hi as u128) << 64
             }
-            vif::VIF0_FIFO | gif::GIF_FIFO | IPU_OUT_FIFO => 0,
+            IPU_OUT_FIFO => self.ipu_pop().unwrap_or_default(),
+            vif::VIF0_FIFO | gif::GIF_FIFO => 0,
             a => (0..4).fold(0u128, |acc, i| {
                 acc | (self.hw_read32(a + 4 * i) as u128) << (32 * i)
             }),
@@ -501,6 +510,13 @@ impl Bus {
             return self.read_slow::<N>(a);
         }
         match addr {
+            // Video setup polls bit 2 after programming the external interface.
+            // Report completion immediately until bus timing is modeled.
+            0x1A00_0006 => {
+                let mut status = [0; N];
+                status[0] = 4;
+                status
+            }
             HW_BASE..=0x1000_FFFF => {
                 if N == 16 {
                     let v = self.hw_read128(addr);
@@ -720,9 +736,7 @@ impl Bus {
         w.u8(self.vpu_stop[1]);
         w.u32(self.cmsar1);
         self.sif.save(w);
-        for v in self.ipu {
-            w.u64(v);
-        }
+        self.ipu.save(w);
         w.u64(self.now);
         w.u64(self.micro_gen[0]);
         w.u64(self.micro_gen[1]);
@@ -747,9 +761,7 @@ impl Bus {
         self.vpu_stop = [r.u8()?, r.u8()?];
         self.cmsar1 = r.u32()?;
         self.sif.load(r)?;
-        for v in self.ipu.iter_mut() {
-            *v = r.u64()?;
-        }
+        self.ipu.load(r)?;
         self.now = r.u64()?;
         self.micro_gen = [r.u64()?, r.u64()?];
         self.mch.load(r)?;
@@ -906,6 +918,7 @@ impl EeBus for Bus {
         bc2_condition(&self.vu0)
     }
 
+    #[inline]
     fn hle(&mut self, cpu: &mut EeRegs) -> bool {
         self.now = cpu.cycles;
         let Some(mut h) = self.hle.take() else {

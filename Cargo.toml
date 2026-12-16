@@ -21,6 +21,9 @@ wgpu = { version = "30.0.1", optional = true }
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "30.0.1", optional = true, features = ["static-dxc"] }
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+dynasmrt = "5"
+
 [features]
 default = ["host-gpu"]
 host-gpu = ["dep:wgpu"]

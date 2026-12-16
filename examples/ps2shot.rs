@@ -5,6 +5,8 @@
 //! - `STATE=<file or folder>` (required): a `core.state`, a dump folder
 //!   (its `core.state` is used) or a front end's `.stateN` file (the
 //!   `AESSTATE` wrapper is stripped).
+//! - `PS2_GAME=<disc image>`: mount the same game for built-in or BIOS states.
+//! - `PS2_BIOS=<file>`: use a temporary copy of the same firmware for BIOS states.
 //! - `FRAMES=<n>`: fields to run after the load (default 1; 0 writes the
 //!   picture the state carries).
 //! - `SCALE=<1-4>`: internal resolution of the GPU renderer.
@@ -76,7 +78,16 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT").unwrap_or_else(|_| "ps2shot.png".into()));
     let stem = out.with_extension("");
 
-    let mut p = Ps2::new();
+    let game = std::env::var_os("PS2_GAME").map(PathBuf::from);
+    let mut p = if let Some(bios) = std::env::var_os("PS2_BIOS") {
+        let files = aruanps2::bios::BiosFiles::load(Path::new(&bios))
+            .unwrap_or_else(|e| panic!("BIOS: {e}"));
+        Ps2::load_with_bios(game.as_deref(), files).unwrap_or_else(|e| panic!("{e}"))
+    } else if let Some(game) = game {
+        Ps2::load(&game).unwrap_or_else(|e| panic!("{}: {e}", game.display()))
+    } else {
+        Ps2::new()
+    };
     p.set_scale(scale);
     if gpu {
         p.set_renderer_gpu(true);

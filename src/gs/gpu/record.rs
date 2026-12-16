@@ -609,6 +609,23 @@ impl Recorder {
         };
         // Triangle setup as the software renderer does it.
         let mut v = p.v;
+        // A flat field clear or letterbox bar may end half a pixel
+        // before the scissor edge due to the GS field offset. If it
+        // covers the last native sample, cover its subpixels as well.
+        // Leave interior edges and textured coordinates untouched.
+        if p.kind == PRIM_SPRITE && !p.ctx.attr.tme {
+            let sc = &p.ctx.scissor;
+            let right = (sc.x1 as i32 + 1) * 16;
+            let bottom = (sc.y1 as i32 + 1) * 16;
+            let ix = usize::from(v[1].x > v[0].x);
+            let iy = usize::from(v[1].y > v[0].y);
+            if v[1-ix].x <= sc.x0 as i32 * 16 && (bottom-15..bottom).contains(&v[iy].y) {
+                v[iy].y = bottom;
+            }
+            if v[1-iy].y <= sc.y0 as i32 * 16 && (right-15..right).contains(&v[ix].x) {
+                v[ix].x = right;
+            }
+        }
         let mut area = 0i64;
         let mut tl = 0u32;
         let prov = rgba_word(&p.v[2]);
@@ -877,25 +894,20 @@ impl Recorder {
 
     /// Emits the batch's pre-ops and its draw.
     fn flush_batch(&mut self) {
-        let pre = std::mem::take(&mut self.pre);
-        let mut loads: Vec<u32> = Vec::new();
-        let flush_loads = |s: &mut Self, loads: &mut Vec<u32>| {
-            if loads.is_empty() {
-                return;
-            }
-            let base = s.stream.len() as u32;
-            let n = (loads.len() / 8) as u32;
-            s.stream.append(loads);
-            s.ops.push(Op {
-                kernel: Kernel::Clut,
-                p: [base, n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                groups: 1,
-            });
+        // CLUT records can go straight into the stream. Emit each
+        // consecutive range before the next non-CLUT operation.
+        let mut base = self.stream.len();
+        let flush = |ops: &mut Vec<Op>, start: usize, end: usize| {
+            if end == start { return; }
+            let mut p = [0;16];
+            p[0] = start as u32;
+            p[1] = ((end-start)/8) as u32;
+            ops.push(Op { kernel: Kernel::Clut, p, groups: 1 });
         };
-        for op in pre {
+        for op in self.pre.drain(..) {
             match op {
                 PreOp::Clut { load: l, src, dst } => {
-                    loads.extend_from_slice(&[
+                    self.stream.extend_from_slice(&[
                         src,
                         dst,
                         l.psm,
@@ -907,12 +919,13 @@ impl Recorder {
                     ]);
                 }
                 PreOp::Other(o) => {
-                    flush_loads(self, &mut loads);
+                    flush(&mut self.ops,base,self.stream.len());
+                    base = self.stream.len();
                     self.ops.push(o);
                 }
             }
         }
-        flush_loads(self, &mut loads);
+        flush(&mut self.ops,base,self.stream.len());
         if !self.batch.is_empty() {
             self.bin();
         }
@@ -935,6 +948,18 @@ impl Recorder {
         self.stat_batches += 1;
         let ts = TILES_SIDE;
         let tile_rect = |b: &[i32; 4]| (b[0] / TILE, b[1] / TILE, b[2] / TILE, b[3] / TILE);
+        // A shared tile rectangle needs only one ordered list. The GPU
+        // derives (x,y) from the workgroup index for both resolutions.
+        let rect = tile_rect(&self.batch[0].1);
+        if self.batch.iter().all(|(_, b)| tile_rect(b)==rect) {
+            let (x,y,right,bottom)=rect;
+            let width=(right-x+1) as u32;
+            let ntiles=width*(bottom-y+1) as u32;
+            let base=self.stream.len() as u32;
+            self.stream.extend(self.batch.iter().map(|(idx,_)| *idx));
+            self.draw_tiles(base,ntiles,width,x as u32 | ((y as u32)<<16),self.batch.len() as u32);
+            return;
+        }
         for (_, b) in &self.batch {
             let (tx0, ty0, tx1, ty1) = tile_rect(b);
             for ty in ty0..=ty1 {
@@ -973,19 +998,23 @@ impl Recorder {
             self.count[t as usize] = 0;
         }
         self.touched.clear();
+        self.draw_tiles(tiles_base,ntiles,0,0,0);
+    }
+
+    fn draw_tiles(&mut self, tiles_base:u32, ntiles:u32, width:u32, origin:u32, count:u32) {
         let groups = ntiles;
         self.ops.push(Op {
             kernel: Kernel::Draw,
-            p: [tiles_base, 1, 0, ntiles, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            p: [tiles_base, 1, 0, ntiles, width, origin, count, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             groups,
         });
         if self.k > 1 {
             self.ops.push(Op {
                 kernel: Kernel::Draw,
                 p: [
-                    tiles_base, self.k, 1, ntiles, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    tiles_base, self.k, 1, ntiles, width, origin, count, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 ],
-                groups,
+                groups: groups * self.k * self.k,
             });
         }
     }

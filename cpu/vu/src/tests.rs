@@ -1495,3 +1495,87 @@ fn decoder_covers_the_whole_upper_table() {
     }
     assert_eq!(second, 0x2F, "0x00-0x2F except 0x2B");
 }
+
+#[cfg(target_arch="x86_64")]
+#[test]
+fn packed_fmac_matches_integer_model() {
+    if !std::is_x86_feature_detected!("avx512f") { return; }
+    let mut vu = Vu::new(0);
+    let mut seed = 49u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        if seed & 15 == 0 { seed & SIGN }
+        else { (seed & 0x807fffff) | (80 + (seed >> 23) % 96) << 23 }
+    };
+    for _ in 0..2000 {
+        vu.vf[1] = std::array::from_fn(|_| random());
+        vu.vf[2] = std::array::from_fn(|_| random());
+        vu.acc = std::array::from_fn(|_| random());
+        for op in [Fmac::Add,Fmac::Sub,Fmac::Mul,Fmac::Madd,Fmac::Msub] {
+            for dest in 1..=15 {
+                let up = Upper::Arith {op,src:Src::Ft,acc:false,dest,fd:3,fs:1,ft:2};
+                vu.packed_math=false;
+                let scalar=vu.upper_compute(&up);
+                // Inactive lanes can contain values outside the SIMD range.
+                let mut a = vu.vf[1];
+                for k in 0..4 {
+                    if dest & fbit(k) == 0 { a[k as usize] = 0xff800000; }
+                }
+                let (v,flags)=unsafe {packed_fmac(op,a,vu.vf[2],vu.acc,dest)}.unwrap();
+                assert_eq!(scalar.mac,Some(flags));
+                for k in 0..4 {
+                    if dest & fbit(k) != 0 { assert_eq!(v[k as usize],scalar.vals[k as usize]); }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch="x86_64")]
+#[test]
+fn cross_products_preserve_flags_and_masked_lanes() {
+    let mut vu=Vu::new(1);
+    let mut seed=19273u32;
+    let mut lane=|| {
+        seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed&0x807fffff)|((90+(seed>>24)%72)<<23)
+    };
+    for _ in 0..2048 {
+        vu.vf[1]=std::array::from_fn(|_|lane());
+        vu.vf[2]=std::array::from_fn(|_|lane());
+        vu.acc=std::array::from_fn(|_|lane());
+        vu.acc[3]=0xffff_ffff;
+        for up in [Upper::Opmula{fs:1,ft:2},Upper::Opmsub{fd:3,fs:1,ft:2}] {
+            let actual=vu.upper_compute(&up);
+            let packed=vu.packed_math;
+            vu.packed_math=false;
+            let reference=vu.upper_compute(&up);
+            vu.packed_math=packed;
+            assert_eq!(actual.mask,14);
+            assert_eq!(actual.mac,reference.mac);
+            assert_eq!(actual.vals[..3],reference.vals[..3]);
+        }
+    }
+}
+
+#[test]
+fn predecoded_macro_stream_matches_vu_pipeline() {
+    let mut a = Vu::new(0);
+    let mut b = Vu::new(0);
+    for reg in 1..32 {
+        a.vf[reg] = [reg as u32, 0x3f800000, 0x40000000, 0xbf800000];
+    }
+    b.vf = a.vf;
+    for mask in [15, 7, 8, 1] {
+        for code in 0..132u32 {
+            let bits = if code < 64 { code } else { 60 + (code & 3) + ((code - 64) / 4 << 6) };
+            let raw = 0x4a000000 | (mask << 21) | (3 << 16) | (2 << 11) | bits;
+            let Some(op) = decode_macro(raw) else { continue };
+            assert_eq!(a.issue_macro(&op), b.macro_op(raw));
+            assert_eq!(a.vf, b.vf);
+            assert_eq!(a.acc, b.acc);
+            assert_eq!(a.vf_ready, b.vf_ready);
+            assert_eq!(a.drained_view(), b.drained_view());
+        }
+    }
+}

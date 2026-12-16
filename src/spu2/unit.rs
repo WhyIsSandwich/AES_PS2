@@ -47,9 +47,9 @@ const VOL_SLOTS: usize = 20;
 // ATTR bits.
 pub(super) const ATTR_FX: u16 = 1 << 7;
 pub(super) const ATTR_IRQ: u16 = 1 << 6;
-/// Assumption (SPU2): ATTR bit 14 set mutes the core's voices (libsd's
-/// SD_MUTE name; the PS1 bit had the opposite sense).
-pub(super) const ATTR_MUTE: u16 = 1 << 14;
+/// Assumption: bit 14 enables voice output. The SCPH-39001 sets it
+/// while ramping up the startup voices on both cores.
+pub(super) const ATTR_UNMUTE: u16 = 1 << 14;
 
 // MMIX bits (libsd's SIN = sound data input = the auto-DMA stream, MIN =
 // the core's external input = core 0's output for core 1, MSND = voices;
@@ -411,7 +411,7 @@ impl Core {
             }
             prev = out;
         }
-        if self.attr() & ATTR_MUTE != 0 {
+        if self.attr() & ATTR_UNMUTE == 0 {
             dry = [0; 2];
             wet = [0; 2];
         }
@@ -428,14 +428,13 @@ impl Core {
             self.adma_fill(mem);
         }
         let vol = |slot: usize| self.vregs[slot] as i16 as i32;
-        // Assumption (SPU2): AVOL scales the streaming input (SIN) and BVOL
-        // the external input (MIN), as the PS1's AVOL / BVOL scale its first
-        // (CD) and second (external) inputs.
+        // Core 1 mixes core 0 through the first input gain pair.
+        // The firmware drives 0x790/2 at full scale with 0x794/6 zero.
         let sin = [
-            (sin_raw[0] * vol(AVOLL)) >> 15,
-            (sin_raw[1] * vol(AVOLL + 1)) >> 15,
+            (sin_raw[0] * vol(BVOLL)) >> 15,
+            (sin_raw[1] * vol(BVOLL + 1)) >> 15,
         ];
-        let min = [(ext[0] * vol(BVOLL)) >> 15, (ext[1] * vol(BVOLL + 1)) >> 15];
+        let min = [(ext[0] * vol(AVOLL)) >> 15, (ext[1] * vol(AVOLL + 1)) >> 15];
 
         let mm = self.raw(MMIX);
         let pick = |bit: u16, v: i32| if mm & bit != 0 { v } else { 0 };

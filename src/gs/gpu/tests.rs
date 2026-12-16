@@ -910,6 +910,48 @@ fn crtc_64() -> Crtc {
 }
 
 #[test]
+fn alternating_fields_settle_but_motion_is_immediate() {
+    let Some(mut p) = Pair::new(1, false) else {
+        return;
+    };
+    tri_scene(&mut p.gs);
+    p.check("field history");
+    let mut c = crtc_64();
+    c.pmode = 1 | (1 << 5) | (1 << 7); // fixed zero alpha over BGCOLOR
+    for (input, expected) in [(0, 0), (80, 80), (0, 0), (80, 40), (0, 40), (64, 64)] {
+        c.odd = !c.odd;
+        c.bgcolor = input * 0x010101;
+        assert!(p.gpu.present_field(&c, &PresentOpts::default(), false, true));
+        let pic = p.gpu.finish().unwrap();
+        assert_eq!(pic.pixels[0], expected * 0x010101);
+    }
+}
+
+#[test]
+fn field_offset_bars_cover_the_last_scaled_row() {
+    for k in [2,3,4] {
+        let Some(mut p) = Pair::new(1, false) else { return };
+        p.gpu.set_scale(k);
+        let g = &mut p.gs;
+        g.write_reg(FRAME_1, 1 << 16);
+        g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+        g.write_reg(PRIM, PRIM_SPRITE as u64);
+        g.write_reg(RGBAQ, 0x80ff0000);
+        g.write_reg(XYZ2, 0);
+        g.write_reg(XYZ2, 1024 | 1024 << 16);
+        g.write_reg(XYOFFSET_1, 8 << 32);
+        g.write_reg(RGBAQ, 0x80000000);
+        g.write_reg(XYZ2, 896 << 16);
+        g.write_reg(XYZ2, 1023 | 1023 << 16);
+        p.check("half-row clear");
+        assert!(p.gpu.present(&crtc_64(), &PresentOpts::default()));
+        let pic = p.gpu.finish().unwrap();
+        assert!(pic.pixels[..pic.w].iter().all(|x| x & 0xffffff != 0));
+        assert!(pic.pixels[(pic.h-1)*pic.w..].iter().all(|x| x & 0xffffff == 0));
+    }
+}
+
+#[test]
 fn upscaled_picture_has_real_edge_detail() {
     for k in [2u32, 3, 4] {
         let Some(mut p) = Pair::new(1, false) else {

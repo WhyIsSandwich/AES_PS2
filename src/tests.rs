@@ -370,8 +370,63 @@ fn channel_registers_read_back_masked() {
     assert_eq!(d.read(base + ASR0), 0x1230);
     assert_eq!(channel_of(0x1000_C400), Some(CH_SIF1));
     assert_eq!(channel_of(0x1000_E000), None);
+    assert_eq!(d.read(D_ENABLER), 0x1201);
     d.write(D_ENABLEW, ENABLE_CPND);
     assert_eq!(d.read(D_ENABLER), ENABLE_CPND);
+}
+
+#[test]
+fn video_setup_reports_completion_after_command() {
+    let mut b = dma_bus();
+    b.write16(0x1A00_0006, 3);
+    assert_eq!(b.read16(0x1A00_0006) & 4, 4);
+}
+
+#[test]
+fn ipu_csc_runs_both_dma_channels_and_raises_irq() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    b.ram[0x1000..0x1100].fill(235);
+    b.ram[0x1100..0x1180].fill(128);
+    b.write32(IPU_CMD, 0x7000_0001);
+    assert_ne!(b.read32(IPU_CMD + 16) >> 31, 0);
+    for (c, a, n) in [(CH_IPU_TO, 0x1000, 24), (CH_IPU_FROM, 0x2000, 64)] {
+        b.dmac.write(CH_BASE[c] + MADR, a);
+        b.dmac.write(CH_BASE[c] + QWC, n);
+        start(&mut b, c, 0);
+    }
+    assert_eq!(run_dma(&mut b, &mut s), 88);
+    assert!(b.ram[0x2000..0x2400].chunks_exact(4).all(|p| p == [255, 255, 255, 128]));
+    assert_ne!(b.intc.stat & (1 << INT_IPU), 0);
+    assert_eq!(b.read32(IPU_CMD + 16) >> 31, 0);
+}
+
+#[test]
+fn ipu_intra_macroblock_survives_mid_decode_snapshot() {
+    let mut p = Ps2::new();
+    p.bus.write32(IPU_CMD, 0x2c01_0000);
+    let state = p.save_state();
+    p.bus.write32(IPU_CMD + 16, 1 << 30);
+    p.load_state(&state).unwrap();
+    // Four Y blocks (DC size zero + EOB) then two chroma blocks.
+    let bits = 0b10010_10010_10010_10010_0010_0010u32;
+    p.bus.write128(IPU_IN_FIFO, (bits << 4).swap_bytes() as u128);
+    for _ in 0..48 {
+        assert_eq!(p.bus.read128(IPU_OUT_FIFO), 0x0080_0080_0080_0080_0080_0080_0080_0080);
+    }
+    assert_eq!(p.bus.read32(IPU_CMD + 16) & 0x8000_ff00, 0xbf00);
+}
+
+#[test]
+fn ipu_fdec_crosses_a_quadword_and_waits_for_data() {
+    let mut b = dma_bus();
+    b.write32(IPU_CMD, 120);
+    b.write128(IPU_IN_FIFO, 0x12 << 120);
+    b.write32(IPU_CMD, 0x4000_0000);
+    assert_eq!(b.read32(IPU_CMD + 4), 1 << 31);
+    b.write128(IPU_IN_FIFO, 0x78_56_34);
+    assert_eq!(b.read32(IPU_CMD), 0x1234_5678);
+    assert_eq!(b.read32(IPU_CMD + 32) & 127, 120);
 }
 
 // ---- DMAC transfers --------------------------------------------------------
@@ -1613,6 +1668,22 @@ fn vu_debug_break_raises_its_intc_line() {
 }
 
 #[test]
+fn vif1_samples_short_packets_before_the_ee_reuses_the_buffer() {
+    let mut p = Ps2::new();
+    put_qw(&mut p.bus.ram, 0x2000, [vcode(CMD_MARK, 0, 0x1234), 0, 0, 0]);
+    p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+    p.bus.dmac.write(CH_BASE[CH_VIF1] + MADR, 0x2000);
+    p.bus.dmac.write(CH_BASE[CH_VIF1] + QWC, 1);
+    start(&mut p.bus, CH_VIF1, CHCR_DIR);
+    p.ee.jump(0x8000_0000 | PROG);
+    p.ee.gpr[1] = 0x80002000;
+    p.bus.write32(PROG + 64 * 4, 0xac200000); // sw zero,0(r1)
+    p.run_cycles(128);
+    assert_eq!(p.bus.read32(0x2000), 0);
+    assert_eq!(p.bus.vif1.mark, 0x1234);
+}
+
+#[test]
 fn vif1_dma_loads_and_runs_a_vu1_program() {
     let mut p = Ps2::new();
     let words = [
@@ -1693,7 +1764,7 @@ fn memory_map_routes_every_window() {
     b.write128(GIF_FIFO, 1);
     assert_eq!(b.gif.p3.len(), 1);
     b.write32(0x1000_2010, 0xFFFF_FFFF);
-    assert_eq!(b.read32(0x1000_2010) >> 31, 0, "IPU never busy (stub)");
+    assert_eq!(b.read32(0x1000_2010) >> 31, 0, "IPU reset clears busy");
     b.intc.raise(INT_GS);
     b.write8(0x1000_F000, 1);
     assert_eq!(b.intc.stat, 0, "byte store to I_STAT");

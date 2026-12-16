@@ -40,6 +40,8 @@ pub trait EeHle: Send {
     /// module docs). Keep the common path cheap: compare `cpu.pc` with
     /// the few addresses you hook and return `false` otherwise.
     fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool;
+    /// Cycles guaranteed free of hooks within the current code page.
+    fn block_budget(&self, _cpu: &EeRegs) -> u64 { 0 }
     /// Start of each vertical blank (after the machine raised VBON).
     fn vblank(&mut self, _bus: &mut Bus) {}
     fn save(&self, _w: &mut Writer) {}

@@ -1169,7 +1169,15 @@ impl Kernel {
                 };
                 let before = list.len();
                 list.retain(|h| !(h.cause == a[0] && h.id == a[1]));
-                if list.len() < before { 0 } else { -1 }
+                // A temporary VBlank client masks the line while unlinking.
+                // Resume delivery to the kernel's remaining frame callbacks.
+                let removed = list.len() < before;
+                if removed && n == 0x11 && a[0] == 2 && list.iter().any(|h| h.cause == 2 && h.enabled)
+                    && bus.intc.mask & 4 == 0
+                {
+                    bus.hw_write32(intc::I_MASK, 4);
+                }
+                if removed { 0 } else { -1 }
             }
             0x14 | 0x1A | 0x15 | 0x1B => {
                 let on = n == 0x14 || n == 0x1A;
@@ -1900,6 +1908,14 @@ pub fn set_gs_crt(bus: &mut Bus, interlace: u32, mode: u32, ffmd: u32) {
 }
 
 impl EeHle for Kernel {
+    fn block_budget(&self, cpu: &EeRegs) -> u64 {
+        if cpu.pc & 0xFFFF_E000 == 0x8000_0000 {
+            0
+        } else {
+            self.next_poll.saturating_sub(cpu.cycles)
+        }
+    }
+
     fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
         let pc = cpu.pc;
         if pc & 0xFFFF_E000 != 0x8000_0000 {

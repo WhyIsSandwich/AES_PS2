@@ -10,7 +10,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read> tabs: array<u32>;
 @group(0) @binding(3) var<storage, read> src: array<u32>;
 @group(0) @binding(4) var<storage, read_write> dst: array<u32>;
-@group(0) @binding(5) var<storage, read> prev: array<u32>;
+@group(0) @binding(5) var<storage, read_write> prev: array<u32>;
 @group(0) @binding(6) var<uniform> par: Params;
 
 fn pr(i: u32) -> u32 {
@@ -58,10 +58,33 @@ fn pcrtc(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= w || id.y >= h {
         return;
     }
-    let col = id.x / k;
-    let sx = id.x % k;
-    let r = id.y / k;
-    let sy = id.y % k;
+    let row = min(id.y + (pr(13u) >> 1u), h - 1u);
+    var pixel = scan(id.x, row, k);
+    if (pr(13u) & 1u) != 0u {
+        pixel = avg2(pixel, scan(id.x, min(row + 1u, h - 1u), k));
+    }
+    // Detect a repeating A-B-A-B sequence at the same display pixel.
+    // Moving pixels keep the current sample. Only stable alternating
+    // values are averaged. The high byte holds the match marker.
+    let index = id.y * w + id.x;
+    if pr(14u) != 0u {
+        let old = prev[2u * index];
+        let last = prev[2u * index + 1u];
+        let matched = pr(14u) == 2u && old == pixel;
+        prev[2u * index] = select(0xffffffffu, last & 0xffffffu, pr(14u) == 2u);
+        prev[2u * index + 1u] = pixel | select(0u, 0x1000000u, matched);
+        if matched && (last >> 24u) != 0u {
+            pixel = avg2(pixel, last);
+        }
+    }
+    dst[index] = pixel;
+}
+
+fn scan(x: u32, y: u32, k: u32) -> u32 {
+    let col = x / k;
+    let sx = x % k;
+    let r = y / k;
+    let sy = y % k;
     let line = pr(4u) + r * pr(6u);
     let vck = pr(3u) + col * pr(5u);
     var back = pr(12u) & 0xFFFFFFu;
@@ -80,7 +103,7 @@ fn pcrtc(@builtin(global_invocation_id) id: vec3<u32>) {
             px |= merge_channel((p >> s) & 0xFFu, (back >> s) & 0xFFu, a) << s;
         }
     }
-    dst[id.y * w + id.x] = ((px & 0xFFu) << 16u) | (px & 0xFF00u) | ((px >> 16u) & 0xFFu);
+    return ((px & 0xFFu) << 16u) | (px & 0xFF00u) | ((px >> 16u) & 0xFFu);
 }
 
 fn avg2(a: u32, b: u32) -> u32 {

@@ -162,8 +162,10 @@ impl Timers {
                 continue;
             }
             let total = t.frac + ee_cycles;
-            t.frac = total % div;
-            if t.tick(total / div) {
+            // All EE clock dividers are powers of two.
+            t.frac = total & (div - 1);
+            let ticks = total >> div.trailing_zeros();
+            if ticks != 0 && t.tick(ticks) {
                 irq |= 1 << i;
             }
         }

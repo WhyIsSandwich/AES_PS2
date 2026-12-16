@@ -93,9 +93,12 @@ pub fn pack(s: u32, e: i32, mant: u64) -> FRes {
 /// says "rounding: toward zero"; this is the one place to change if
 /// measurements show the adder drops the shifted-out bits instead.
 #[inline]
-fn align_smaller(m: u64, d: u32) -> u128 {
-    let lo = (m as u128) << 40;
-    if d >= 100 {
+fn align_smaller(m: u64, d: u32) -> u64 {
+    // 24 mantissa bits plus 39 guard bits leave the top bit for carry.
+    // Close cancellation (d <= 1) is exact. For wider gaps at most
+    // one normalization shift is needed, so a sticky bit is sufficient.
+    let lo = m << 39;
+    if d >= 63 {
         1
     } else {
         let v = lo >> d;
@@ -121,16 +124,16 @@ pub fn add(a: u32, b: u32) -> FRes {
     } else {
         (sb, eb, mb, ea, ma)
     };
-    let big = (m_hi as u128) << 40;
+    let big = m_hi << 39;
     let small = align_smaller(m_lo, (e_hi - e_lo) as u32);
     let m = if sa == sb { big + small } else { big - small };
     if m == 0 {
         // Exact cancellation gives +0 in round-toward-zero.
         return FRes::plain(0);
     }
-    let p = 127 - m.leading_zeros() as i32;
-    let mant = (m >> (p - 23)) as u64;
-    pack(s, e_hi + (p - 63), mant)
+    let p = 63 - m.leading_zeros() as i32;
+    let mant = m >> (p - 23);
+    pack(s, e_hi + (p - 62), mant)
 }
 
 pub fn sub(a: u32, b: u32) -> FRes {
@@ -283,24 +286,30 @@ pub fn div(a: u32, b: u32) -> Div {
     }
 }
 
-/// Integer square root, floor.
+/// The scaled SQRT and RSQRT radicands fit in 53 bits. Use the host
+/// square root for a candidate and certify the floor with integer math.
+/// The fallback also covers callers with arbitrary 128-bit arguments.
+#[inline]
 pub fn isqrt(n: u128) -> u128 {
-    if n == 0 {
-        return 0;
+    if n <= 1 << 53 {
+        let v=n as u64;
+        let r=(v as f64).sqrt() as u64;
+        if r*r<=v && (r+1)*(r+1)>v { return r as u128; }
     }
-    let mut x: u128 = 0;
-    let mut bit: u128 = 1 << ((127 - n.leading_zeros()) & !1);
-    let mut n = n;
-    while bit != 0 {
-        if n >= x + bit {
-            n -= x + bit;
-            x = (x >> 1) + bit;
-        } else {
-            x >>= 1;
-        }
-        bit >>= 2;
+    n.isqrt()
+}
+
+#[test]
+fn scaled_square_roots_at_rounding_boundaries() {
+    for r in [1u128, 2, 4095, 1<<23, (1<<24)-1, 1<<26, 94906265, 1<<32, u64::MAX as u128] {
+        for v in [r*r-1,r*r,r*r+1] { assert_eq!(isqrt(v), v.isqrt()); }
     }
-    x
+    let mut x=1u64;
+    for _ in 0..32768 {
+        x=x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let v=(x>>11) as u128;
+        assert_eq!(isqrt(v),v.isqrt());
+    }
 }
 
 /// SQRT: `sqrt(|b|)`, truncated; a negative operand raises I.

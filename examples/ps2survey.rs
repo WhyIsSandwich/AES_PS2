@@ -10,7 +10,8 @@
 //! 1200), `PS2_ONLY` (substring filter on the file name), `PS2_OUT`
 //! (screenshot folder, default the scratch folder below), `PS2_SHOTS`
 //! (screenshots per game, default 4), `PS2_REPORT=1` (print the full
-//! machine report at the end of each game), `PS2_IOP=hle` (the RPC-level
+//! machine report at the end of each game), `PS2_DUMP=1` (save an F9 dump
+//! under PS2_OUT for each selected game), `PS2_IOP=hle` (the RPC-level
 //! IOP instead of the games' own IOP modules on the built-in IOP kernel,
 //! the default).
 //!
@@ -135,6 +136,12 @@ fn main() {
             }
         }
         let ms = t.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        if std::env::var("PS2_DUMP").as_deref() == Ok("1") {
+            match ps2.write_dump(&out.join(&stem)) {
+                Ok(path) => println!("  dump {}", path.display()),
+                Err(e) => eprintln!("  dump failed: {e}"),
+            }
+        }
         let rep = ps2.debug_report();
         let pc = ps2.ee.pc;
         println!(

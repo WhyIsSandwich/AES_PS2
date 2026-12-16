@@ -360,6 +360,16 @@ impl Vif {
         }
     }
 
+    #[inline]
+    pub(crate) fn waiting_on_vector(&self) -> bool {
+        matches!(self.state, State::Wait(Wait::VuIdle | Wait::Flush | Wait::FlushA | Wait::PathsThenStart))
+    }
+
+    #[inline]
+    pub(crate) fn no_work(&self) -> bool {
+        self.idle() && !self.stop_req
+    }
+
     /// Decodes as much of the FIFO as the machine's state allows; true
     /// when anything happened.
     pub fn run(&mut self, env: &mut VifEnv) -> bool {

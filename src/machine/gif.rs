@@ -171,14 +171,23 @@ impl GifUnit {
                 FLG_REGLIST => (nloop * nreg).div_ceil(2),
                 _ => nloop,
             };
-            for _ in 0..size {
-                if total >= nq {
-                    return;
-                }
-                self.p1.push_back(rd(a));
-                total += 1;
-                a += 1;
+            let count=size.min(nq-total);
+            self.p1.reserve(count as usize);
+            let mut left=count;
+            while left!=0 {
+                let offset=a%nq;
+                let span=left.min(nq-offset);
+                let bytes=&data[offset as usize*16..(offset+span) as usize*16];
+                self.p1.extend(bytes.chunks_exact(16).map(|q| {
+                    let bytes:[u8;16]=q.try_into().unwrap();
+                    // SAFETY: identical sizes and every u32 bit pattern is valid.
+                    let words=unsafe {std::mem::transmute::<[u8;16],[u32;4]>(bytes)};
+                    words.map(u32::from_le)
+                }));
+                left-=span;
+                a+=span;
             }
+            total+=count;
             if eop || total >= nq {
                 return;
             }

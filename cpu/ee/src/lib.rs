@@ -236,6 +236,10 @@ pub struct Ee {
     pub scratchpad: Box<[u8; SCRATCHPAD_SIZE]>,
     /// 4 KiB page table, see `tlb.rs`.
     pages: Box<[u32]>,
+    // Interpreter escapes from a native block tend to revisit the same
+    // few operations. Key by the freshly fetched word so remaps and code
+    // writes never require a separate decode invalidation pass.
+    decoded: Box<[Inst]>,
     /// Pages of kuseg / kseg2 / kseg3 currently filled in `pages`.
     mapped: Vec<u32>,
     map_asid: u32,
@@ -334,6 +338,7 @@ impl Ee {
             tlb: [TlbEntry::default(); TLB_ENTRIES],
             scratchpad,
             pages: vec![0u32; 1 << 20].into_boxed_slice(),
+            decoded: vec![decode(0);1024].into_boxed_slice(),
             mapped: Vec::new(),
             map_asid: 0,
             map_erl: false,
@@ -394,6 +399,12 @@ impl Ee {
     /// Runs one instruction (or takes one exception / interrupt, or one
     /// HLE slot, or one COP2 interlock stall) and returns its cycles.
     pub fn step<B: EeBus>(&mut self, bus: &mut B) -> u32 {
+        self.step_until(bus, 0)
+    }
+
+    /// The machine advances VU0 only at scheduler boundaries. A blocked
+    /// interlock can therefore wait until the next boundary or timer IRQ.
+    pub fn step_until<B: EeBus>(&mut self, bus: &mut B, deadline: u64) -> u32 {
         let (i0, i1) = bus.interrupts();
         let mut c = self.r.cop0[reg::CAUSE] & !(cause::IP2 | cause::IP3);
         if i0 {
@@ -426,14 +437,123 @@ impl Ee {
                 return self.tick(EXCEPTION_CYCLES, None);
             }
         };
-        let inst = decode(raw);
-        self.execute(bus, &inst)
+        let slot = &mut self.decoded[((cur >> 2) & 1023) as usize];
+        if slot.raw != raw { *slot = decode(raw); }
+        let inst = *slot;
+        self.execute_until(bus, &inst, deadline)
+    }
+
+    /// An independent operation can issue while the divider is busy.
+    /// The caller passes the registers checked by the interpreter and
+    /// the cycles already issued in this unretired chain.
+    #[inline]
+    pub fn block_fpu_available(&self, dependencies: u32, issued: u32) -> bool {
+        self.cop0[reg::STATUS] & status::CU1 != 0
+            && (self.cycles + issued as u64 >= self.fdiv_ready
+                || self.fdiv_reg >= 32 || dependencies & (1 << self.fdiv_reg) == 0)
+    }
+
+    /// Only issue unit-cost native FPU transfers when no divider result is pending.
+    #[inline]
+    pub fn block_fpu_ready(&self) -> bool {
+        self.cop0[reg::STATUS] & status::CU1 != 0 && self.cycles >= self.fdiv_ready
+    }
+
+    /// Single page-table lookup for native accesses. Return bus addresses
+    /// unchanged for the MMIO slow path. No architectural fault state is
+    /// updated here: failed guards retry through the ordinary instruction.
+    #[inline(always)]
+    pub fn native_address(&self, va: u32, write: bool) -> Option<(u32,bool)> {
+        // Direct cached and uncached kernel aliases never consult a TLB.
+        if (va >> 30) == 2 && self.seg_ok == 0xff {
+            return Some((va & 0x1fff_ffff,false));
+        }
+        let pte = self.pages[(va >> 12) as usize];
+        let need = tlb::P_R | (write as u32 * tlb::P_W);
+        if pte & need != need || self.seg_ok & (1 << (va >> 29)) == 0 { return None; }
+        let pa = (pte & !4095) | (va & 4095);
+        let spr = pte & tlb::P_S != 0;
+        Some((if spr { pa & (SCRATCHPAD_SIZE as u32 - 1) } else { pa },spr))
+    }
+
+    /// Forward a CP0 read into a validated straight-line block. COUNT
+    /// advances within the chain. RANDOM requires individual retirement.
+    pub fn native_cp0(&self, rd:usize, word:u32, elapsed:u32)->Option<u32> {
+        if !self.cop0_usable() || rd==reg::RANDOM { return None; }
+        let value=self.mfc0(rd,word);
+        Some(if rd==reg::COUNT {value.wrapping_add(elapsed)} else {value})
+    }
+
+    /// The caller has checked every guard including the code allocation.
+    /// On a dependency stall let single-step execution charge the wait.
+    pub fn reserve_hilo(&mut self, pipe:usize, elapsed:u32, multiply:bool)->bool {
+        let issue=self.r.cycles+elapsed as u64;
+        if self.pipe_ready[pipe]>issue {return false;}
+        if multiply {self.pipe_ready[pipe]=issue+MULT_LATENCY;}
+        true
+    }
+
+    /// Translate without side effects before entering a native block.
+    #[inline]
+    pub fn block_data_address(&self, va: u32, write: bool) -> Option<(u32, bool)> {
+        match self.xlate(va, write).ok()? {
+            Loc::Bus(a) => Some((a, false)),
+            Loc::Spr(o) => Some((o as u32, true)),
+        }
+    }
+
+    pub fn block_ram_address(&self, va: u32, write: bool) -> Option<u32> {
+        match self.xlate(va, write).ok()? {
+            Loc::Bus(a) => Some(a),
+            Loc::Spr(_) => None,
+        }
+    }
+
+    /// Bound a straight-line block by the next timer event. Its instructions
+    /// must each take one cycle and leave the interrupt inputs unchanged.
+    #[inline]
+    pub fn block_budget(&mut self, int0: bool, int1: bool, limit: u64) -> u32 {
+        if self.perf_irq || self.perf[0] & pccr::CTE != 0 || self.in_delay
+            || self.next_pc != self.pc.wrapping_add(4) || self.pc & 3 != 0 {
+            return 0;
+        }
+        let c = &mut self.r.cop0;
+        c[reg::CAUSE] = (c[reg::CAUSE] & !(cause::IP2 | cause::IP3))
+            | if int0 { cause::IP2 } else { 0 }
+            | if int1 { cause::IP3 } else { 0 };
+        if self.irq_pending() { return 0; }
+        let until = self.cop0[reg::COMPARE].wrapping_sub(self.cop0[reg::COUNT]);
+        limit.min(if until == 0 { u64::MAX } else { until as u64 }).min(65535) as u32
+    }
+
+    /// Retire the unit-cost instructions of a block, including Random wrap.
+    #[inline]
+    pub fn retire_block(&mut self, count: u32, target: u32) {
+        self.retire_timed_block(count, count, target);
+    }
+
+    /// Pipeline waits advance Count but do not retire extra instructions.
+    #[inline]
+    pub fn retire_timed_block(&mut self, count: u32, cycles: u32, target: u32) {
+        let c = &mut self.r.cop0;
+        let wired = c[reg::WIRED] & 63;
+        let top = TLB_ENTRIES as u32 - 1;
+        let rnd = c[reg::RANDOM];
+        let first = if rnd > top || rnd <= wired { 1 } else { rnd - wired + 1 };
+        c[reg::RANDOM] = if count < first { rnd - count }
+            else { top - (count - first) % (top.saturating_sub(wired) + 1) };
+        self.tick(cycles, None);
+        self.r.jump(target);
     }
 
     /// Executes an already fetched and decoded instruction located at
     /// `pc` (the entry point a block cache uses; interrupts and the HLE
     /// hook are [`Ee::step`]'s job). Returns its cycles.
     pub fn execute<B: EeBus>(&mut self, bus: &mut B, inst: &Inst) -> u32 {
+        self.execute_until(bus, inst, 0)
+    }
+
+    fn execute_until<B: EeBus>(&mut self, bus: &mut B, inst: &Inst, deadline: u64) -> u32 {
         let cur = self.r.pc;
         let delay = self.r.in_delay;
         let saved_next = self.r.next_pc;
@@ -446,7 +566,11 @@ impl Ee {
                 self.r.pc = cur;
                 self.r.next_pc = saved_next;
                 self.r.in_delay = delay;
-                self.tick(STALL_CYCLES, None)
+                let mut wait = deadline.saturating_sub(self.cycles).min(65535) as u32;
+                let compare = self.cop0[reg::COMPARE].wrapping_sub(self.cop0[reg::COUNT]);
+                if compare != 0 { wait = wait.min(compare); }
+                if self.perf[0] & pccr::CTE != 0 { wait = 0; }
+                self.tick(wait.max(STALL_CYCLES), None)
             }
             Err(e) => {
                 self.raise(e, cur, delay);
@@ -522,6 +646,7 @@ impl Ee {
     /// Translates a virtual address the way a data load in the current
     /// mode would, without side effects: `Some((address, is_scratchpad))`
     /// (a scratchpad offset when `is_scratchpad`).
+    #[inline]
     pub fn translate(&self, va: u32) -> Option<(u32, bool)> {
         match self.xlate(va, false) {
             Ok(Loc::Bus(a)) => Some((a, false)),

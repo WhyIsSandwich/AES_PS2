@@ -43,6 +43,82 @@ pub enum BootMode {
     RealBios,
 }
 
+/// Fresh console preferences. Keep the UTC offset in minutes, including
+/// the host's current daylight adjustment, so fractional zones work too.
+#[derive(Clone, Copy, Debug)]
+pub struct Preferences {
+    language: u8,
+    minutes: i16,
+}
+
+impl Preferences {
+    pub fn from_locale(locale: &str, minutes: i32) -> Self {
+        let language = match locale.split(['-', '_', '.']).next().unwrap_or("").to_ascii_lowercase().as_str() {
+            "fr" => 2, "es" => 3, "de" => 4, "it" => 5, "nl" => 6, "pt" => 7,
+            _ => 1,
+        };
+        Self { language, minutes: minutes.clamp(-720, 840) as i16 }
+    }
+
+    pub fn language(self) -> u8 { self.language }
+
+    pub fn with_language(mut self, selection: u8) -> Self {
+        if (1..=7).contains(&selection) { self.language = selection; }
+        self
+    }
+
+    /// Apply a launch preference without changing the saved time zone,
+    /// display mode or other settings on an initialized console.
+    pub fn apply(self, drive: &mut cdvd::Cdvd) {
+        if self.initialize(drive) { return; }
+        let base = cdvd::NVM_CONFIG + 0x50;
+        let record = &mut drive.nvram[base..base+16];
+        record[0] = (record[0] & !16) | if self.language == 1 { 16 } else { 0 };
+        record[1] = (record[1] & !31) | self.language;
+        record[15] = record[..15].iter().copied().fold(0u8, u8::wrapping_add);
+    }
+
+    pub(crate) fn kernel_word(self) -> u32 {
+        (1 << 4) | (1 << 13) | ((self.language as u32) << 16) | ((self.minutes as u32) << 21)
+    }
+
+    /// The console's config block 1, record 1. Observed through the
+    /// SCPH-39001 setup UI. The last byte sums the 15 data bytes.
+    pub fn initialize(self, drive: &mut cdvd::Cdvd) -> bool {
+        let base = cdvd::NVM_CONFIG + 0x50;
+        let record = &mut drive.nvram[base..base+16];
+        let sum = |r: &[u8]| r[..15].iter().copied().fold(0u8, u8::wrapping_add);
+        if record[2] & 0x80 != 0 && record[15] == sum(record) { return false; }
+        record.fill(0);
+        record[0] = if self.language == 1 { 0x30 } else { 0x20 };
+        record[1] = 0x20 | self.language;
+        record[2] = 0x80 | ((self.minutes >> 8) as u8 & 7);
+        record[3] = self.minutes as u8;
+        record[15] = sum(record);
+        drive.nvram_dirty = true;
+        true
+    }
+}
+
+#[test]
+fn fresh_preferences_preserve_setup_and_default_to_english() {
+    let mut drive = cdvd::Cdvd::new(Default::default());
+    let pref = Preferences::from_locale("de-AT",60);
+    assert!(pref.initialize(&mut drive));
+    let before = drive.nvram.clone();
+    assert!(!Preferences::from_locale("fr",120).initialize(&mut drive));
+    assert_eq!(before,drive.nvram);
+    assert_eq!(before[0x361],0x24);
+    let fallback = Preferences::from_locale("xx-YY", -210);
+    assert_eq!(fallback.language,1);
+    fallback.with_language(3).apply(&mut drive);
+    assert_eq!(drive.nvram[0x361],0x23);
+    assert_eq!(drive.nvram[0x363],60);
+    assert!(!fallback.initialize(&mut drive));
+    assert_eq!(pref.with_language(0).language(),4);
+    assert_eq!((fallback.kernel_word() as i32) >> 21,-210);
+}
+
 /// Region letter of ROMVER (character 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Region {

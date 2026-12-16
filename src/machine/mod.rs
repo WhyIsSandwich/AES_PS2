@@ -98,7 +98,7 @@ pub const GPU_FLUSH_EVENTS: usize = 1 << 16;
 
 const STATE_MAGIC: &[u8; 8] = b"APS2ST01";
 /// 2: the RDRAM controller, CDVD, SIO2 and SPU2 joined the state.
-const STATE_VERSION: u32 = 3;
+const STATE_VERSION: u32 = 4;
 
 /// Host time per block, for the front end's Auto resolution logic.
 /// Every field is nanoseconds except `frames`.
@@ -181,6 +181,11 @@ pub trait Renderer: Send {
     fn sync_to(&mut self, _gs: &mut Gs) {}
     /// Internal resolution 1..=4.
     fn set_scale(&mut self, _k: u32) {}
+    /// Optional asynchronous submission. On success the renderer has
+    /// taken the complete event list and the display register snapshot.
+    fn queue_field(&mut self, _gs: &mut Gs, _opts: &PresentOpts) -> bool {
+        false
+    }
     /// Starts the picture of this V-BLANK from `gs`'s PCRTC registers;
     /// false when there is none (both circuits off).
     fn present(&mut self, _gs: &Gs, _opts: &PresentOpts) -> bool {
@@ -304,12 +309,19 @@ pub struct Ps2 {
     present_opts: PresentOpts,
     title: Option<String>,
     prof: Profile,
+    detailed_profile: bool,
     /// Why the machine runs the way it does (a chosen BIOS that was
     /// missing / invalid, ...); empty when nothing to say.
     pub(crate) boot_note: String,
     /// The real BIOS's file stem when booted through one (names the
     /// NVRAM copy in the saves folder).
     pub(crate) bios_stem: Option<String>,
+    #[cfg(target_arch = "x86_64")]
+    jit: crate::jit::Cache,
+    #[cfg(target_arch = "x86_64")]
+    vu_jit: crate::vujit::Cache,
+    #[cfg(target_arch = "x86_64")]
+    vu_worker: Option<crate::vujit::Worker>,
     /// Debug only (`PS2_JUMPS=n`, not state): the last n changes of the
     /// EE's control flow (from, to, repeats), for `debug_report`.
     jumps: Option<JumpRing>,
@@ -356,11 +368,15 @@ impl Default for Ps2 {
 impl Ps2 {
     /// Power-on: no disc, empty boot ROM, the real IOP CPU, no HLE hook.
     pub fn new() -> Self {
+        Self::power_on(false)
+    }
+
+    pub(crate) fn power_on(_firmware: bool) -> Self {
         let (bw, bh) = BLANK_PICTURE;
         let mut p = Ps2 {
             ee: Ee::new(),
             bus: Bus::new(),
-            iop: Box::new(RealIop::new()),
+            iop: Box::new(RealIop::for_boot(_firmware)),
             disc: None,
             pads: [Pad::new(), Pad::new()],
             video: Video::default(),
@@ -382,8 +398,15 @@ impl Ps2 {
             present_opts: PresentOpts::default(),
             title: None,
             prof: Profile::default(),
+            detailed_profile: true,
             boot_note: String::new(),
             bios_stem: None,
+            #[cfg(target_arch = "x86_64")]
+            jit: crate::jit::Cache::ee(_firmware),
+            #[cfg(target_arch = "x86_64")]
+            vu_jit: crate::vujit::Cache::new(),
+            #[cfg(target_arch = "x86_64")]
+            vu_worker: crate::vujit::Worker::configured(),
             jumps: JumpRing::from_env(),
         };
         p.start_field();
@@ -391,7 +414,8 @@ impl Ps2 {
         p
     }
 
-    pub fn insert_disc(&mut self, disc: Disc) {
+    pub fn insert_disc(&mut self, mut disc: Disc) {
+        self.bus.cdvd.mount(&mut disc);
         self.disc = Some(disc);
     }
 
@@ -426,6 +450,22 @@ impl Ps2 {
             self.renderer = None;
             self.want_gpu = false;
         }
+    }
+
+    /// Switch machines at a boot boundary without rebuilding GPU pipelines.
+    /// Drain the previous field before uploading the new machine's VRAM.
+    pub fn replace_machine(&mut self, mut next: Ps2) {
+        self.detach();
+        next.scale = self.scale;
+        next.want_gpu = self.want_gpu;
+        next.lazy = self.lazy;
+        next.present_opts = self.present_opts;
+        next.detailed_profile = self.detailed_profile;
+        next.renderer = self.renderer.take();
+        if next.want_gpu && next.renderer.is_some() {
+            next.attach();
+        }
+        *self = next;
     }
 
     /// Name for dump folders (the game's title or serial); not machine
@@ -566,7 +606,11 @@ impl Ps2 {
             return;
         }
         if let Some(p) = self.renderer.as_mut().and_then(|r| r.take_picture()) {
-            self.hires = Some(p);
+            let _old=self.hires.replace(p);
+            #[cfg(feature="host-gpu")]
+            if let Some(old)=_old {
+                crate::gs::gpu::recycle_scanout(old.pixels);
+            }
         }
         self.gpu_check();
     }
@@ -613,7 +657,7 @@ impl Ps2 {
                     return;
                 }
                 match gpu::GpuRenderer::open() {
-                    Ok(r) => self.renderer = Some(Box::new(r)),
+                    Ok(r) => self.renderer = Some(gpu::with_worker(r)),
                     Err(e) => {
                         self.gpu_note = e;
                         return;
@@ -755,6 +799,13 @@ impl Ps2 {
 
     /// The V-BLANK picture through the renderer; `wait` collects it now.
     fn gpu_present(&mut self, wait: bool) {
+        if !wait && self.attached && let Some(r) = self.renderer.as_mut()
+            && r.queue_field(&mut self.bus.gs, &self.present_opts)
+        {
+            self.scanned = 0;
+            self.refresh_picture();
+            return;
+        }
         self.gpu_flush();
         let Some(r) = self.renderer.as_mut().filter(|_| self.attached) else {
             return;
@@ -805,6 +856,27 @@ impl Ps2 {
         p.set_state(!buttons, lx, ly, rx, ry, pressure);
     }
 
+    /// Disable per-slice timestamps during normal play. Frame totals
+    /// remain available independently of component timings.
+    pub fn set_detailed_profile(&mut self, enabled: bool) {
+        self.detailed_profile = enabled;
+    }
+
+    /// Recompilers on (the default) or off: off runs the EE, the IOP and
+    /// the VUs on their interpreters only. Both give the same results;
+    /// the `ARUANPS2_INTERPRETER` environment variable sets the start-up
+    /// choice.
+    pub fn set_recompilers(&mut self, on: bool) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.jit.set_enabled(on);
+            self.vu_jit.set_enabled(on);
+        }
+        if let Some(r) = self.iop.as_real() {
+            r.set_recompiler(on);
+        }
+    }
+
     pub fn take_profile(&mut self) -> Profile {
         std::mem::take(&mut self.prof)
     }
@@ -839,8 +911,25 @@ impl Ps2 {
             if now >= end {
                 return;
             }
-            let slice_end = end.min(self.video.next).min(now + QUANTUM);
-            let t = Instant::now();
+            // Service the VIF1 stream at most one 16-QW FIFO ahead of
+            // the EE. Otherwise a producer reusing a small DMA buffer can
+            // overwrite its contents before the first transfer sees them.
+            let quantum = if self.bus.dmac.ch[dmac::CH_VIF1].running() {
+                let b=&self.bus;
+                // When the FIFO is full and the head command waits for
+                // VU1, DMA cannot sample another buffer until VU1 stops.
+                // Keep the normal scheduler ceiling and all video deadlines.
+                if b.vu1.running() && b.vif1.waiting_on_vector() && !b.vif1.can_accept()
+                    && b.dma_requests()==1<<dmac::CH_VIF1 && b.hle.is_some() {
+                    QUANTUM
+                } else {
+                    crate::vif::VIF1_FIFO_QW as u64 * crate::timer::EE_PER_BUSCLK
+                }
+            } else {
+                QUANTUM
+            };
+            let slice_end = end.min(self.video.next).min(now + quantum);
+            let t = self.detailed_profile.then(Instant::now);
             self.bus.kick = false;
             self.lend_iop_ram();
             if let Some(j) = self.jumps.as_mut() {
@@ -854,11 +943,20 @@ impl Ps2 {
                 }
             } else {
                 while self.ee.cycles < slice_end && !self.bus.kick {
-                    self.ee.step(&mut self.bus);
+                    #[cfg(target_arch = "x86_64")]
+                    if self.jit.run_slice(&mut self.ee, &mut self.bus, slice_end) {
+                        continue;
+                    }
+                    let deadline = if self.bus.vu0.running() {
+                        self.bus.hle.as_ref().map_or(slice_end, |h| {
+                            slice_end.min(self.ee.cycles.saturating_add(h.block_budget(&self.ee.r)))
+                        })
+                    } else { 0 };
+                    self.ee.step_until(&mut self.bus, deadline);
                 }
             }
             self.lend_iop_ram();
-            self.prof.ee += t.elapsed().as_nanos() as u64;
+            if let Some(t) = t { self.prof.ee += t.elapsed().as_nanos() as u64; }
             self.sync();
         }
     }
@@ -881,6 +979,28 @@ impl Ps2 {
         let tirq = b.timers.advance(dt);
         raise_timers(b, tirq);
 
+        if !self.detailed_profile {
+            self.run_vu(0, now);
+            #[cfg(target_arch = "x86_64")]
+            if self.vu_worker.is_some() && self.vu_jit.enabled() && self.bus.vu1.running()
+                && self.bus.vu1.cycle.saturating_add(128) <= now
+                && !self.bus.dmac.ch.iter().any(|ch| ch.running()) {
+                let b = &mut self.bus;
+                self.vu_worker.as_mut().unwrap().begin(&mut b.vu1,&mut b.gif,now);
+                self.run_iop(now);
+                let b = &mut self.bus;
+                let stop = self.vu_worker.as_mut().unwrap().finish(&mut b.vu1,&mut b.gif);
+                self.finish_vu(1,now,Some(stop));
+                self.pump_elapsed(dt);
+                self.lines();
+                return;
+            }
+            self.run_vu(1, now);
+            self.pump_elapsed(dt);
+            self.run_iop(now);
+            self.lines();
+            return;
+        }
         let t = Instant::now();
         self.run_vu(0, now);
         let t1 = Instant::now();
@@ -889,11 +1009,7 @@ impl Ps2 {
         let t2 = Instant::now();
         self.prof.vu1 += (t2 - t1).as_nanos() as u64;
 
-        let b = &mut self.bus;
-        b.dmac.frac += dt * dmac::QW_PER_BUSCLK;
-        let slots = b.dmac.frac / crate::timer::EE_PER_BUSCLK;
-        b.dmac.frac %= crate::timer::EE_PER_BUSCLK;
-        self.pump(slots);
+        self.pump_elapsed(dt);
         let t3 = Instant::now();
         let waited = self.take_waited();
         self.prof.gpu_wait += waited;
@@ -902,6 +1018,21 @@ impl Ps2 {
         self.run_iop(now);
         self.prof.iop += t3.elapsed().as_nanos() as u64;
         self.lines();
+    }
+
+    fn pump_elapsed(&mut self, dt: u64) {
+        let b = &mut self.bus;
+        b.dmac.frac += dt * dmac::QW_PER_BUSCLK;
+        let slots = b.dmac.frac / crate::timer::EE_PER_BUSCLK;
+        b.dmac.frac %= crate::timer::EE_PER_BUSCLK;
+        // VIF FIFO writes, active DMA, XGKICK and queued GS work wake
+        // the pump. Avoid servicing empty devices on each EE slice.
+        if b.dma_requests() != 0 || !b.vif0.no_work() || !b.vif1.no_work()
+            || b.gif.busy() || b.gif.vif_mask != b.vif1.mskpath3
+            || (self.attached && b.gs.events.as_ref().is_some_and(|ev| ev.len() != self.scanned))
+        {
+            self.pump(slots);
+        }
     }
 
     /// Interrupt lines sampled after a sync.
@@ -932,8 +1063,22 @@ impl Ps2 {
             let stop = if unit == 0 {
                 b.vu0.run(budget, &mut Vu0Host { vu1: &mut b.vu1 })
             } else {
-                b.vu1.run(budget, &mut Vu1Host { gif: &mut b.gif })
+                let mut host = Vu1Host { gif: &mut b.gif };
+                #[cfg(target_arch = "x86_64")]
+                let stop = self.vu_jit.run(&mut b.vu1, &mut host, budget);
+                #[cfg(not(target_arch = "x86_64"))]
+                let stop = b.vu1.run(budget, &mut host);
+                stop
             };
+            self.finish_vu(unit,now,Some(stop));
+        } else if !vu.running() && vu.cycle < now {
+            vu.idle(now - vu.cycle);
+        }
+    }
+
+    fn finish_vu(&mut self, unit: usize, now: u64, result: Option<VuStop>) {
+        let b = &mut self.bus;
+        if let Some(stop) = result {
             let line = if unit == 0 {
                 intc::INT_VU0
             } else {
@@ -1286,6 +1431,7 @@ impl Ps2 {
             b.intc.int0(),
             b.dmac.int1()
         );
+        s += &b.ipu.report();
         let d = &b.dmac;
         s += &format!(
             "DMAC CTRL {:08X} STAT {:08X} PCR {:08X} SQWC {:08X} RBSR {:08X} RBOR {:08X} STADR {:08X} ENABLE {:08X}\n",
@@ -1424,6 +1570,9 @@ fn raise_timers(b: &mut Bus, mask: u32) {
 
 /// One VIF run with the machine's state lent to it.
 fn vif_run(b: &mut Bus, unit: usize) -> bool {
+    if (if unit == 0 { &b.vif0 } else { &b.vif1 }).no_work() {
+        return false;
+    }
     let p12 = b.gif.p12_busy();
     let busy = b.gif.busy();
     let p3i = b.gif.p3_image();

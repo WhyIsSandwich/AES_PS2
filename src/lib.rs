@@ -13,6 +13,11 @@ pub mod dmac;
 pub mod dump;
 pub mod hle;
 pub mod intc;
+pub mod ipu;
+#[cfg(target_arch = "x86_64")]
+mod jit;
+#[cfg(target_arch = "x86_64")]
+mod vujit;
 pub mod iop_bus;
 pub mod iop_hle;
 pub mod iopk;
