@@ -67,8 +67,19 @@ pub const EE_HZ: u64 = 294_912_000;
 /// EE cycles per IOP cycle (IOP 36.864 MHz).
 pub const IOP_DIV: u64 = 8;
 /// Service interval for active devices and shared memory.
-/// Assumption (interrupt / DMA latency): 128 EE cycles = 64 BUSCLK.
-pub const QUANTUM: u64 = 128;
+/// Assumption (interrupt / DMA latency): 1024 EE cycles = 512 BUSCLK
+/// (3.5 us). Measured on the 21-disc survey (900 fields each): every
+/// game reached the same screens at the same fields as with 128, while
+/// busy 3D scenes ran 25-30% faster (each service point brings every
+/// unit up to date, and cuts the EE's native runs). A shorter interval
+/// stays in force wherever a device needs it (the VIF1 FIFO deadline).
+pub const QUANTUM: u64 = 1024;
+/// The interval for a machine running the real BIOS. With 1024 its boot
+/// stalls before the logo (measured, SCPH-39001: the EE and the IOP both
+/// end up in their idle loops and never get further); with 128 it boots
+/// exactly as before. The built-in kernel's machines keep [`QUANTUM`] -
+/// including the one AES hands a disc over to after the BIOS logo.
+pub const BIOS_QUANTUM: u64 = 128;
 /// Audio output rate (stereo).
 pub const AUDIO_HZ: u64 = 48_000;
 /// EE cycles per output sample frame (294 912 000 / 48 000).
@@ -932,6 +943,13 @@ impl Ps2 {
         self.iop.flush_scheduled();
     }
 
+    /// The device service interval of this machine ([`QUANTUM`], or
+    /// [`BIOS_QUANTUM`] while the real BIOS runs).
+    #[inline]
+    pub(crate) fn quantum(&self) -> u64 {
+        if self.real_bios() { BIOS_QUANTUM } else { QUANTUM }
+    }
+
     fn dispatch<const PROFILE: bool>(&mut self, end: u64, stop_at_vblank: bool) {
         loop {
             let now = self.ee.cycles;
@@ -953,7 +971,7 @@ impl Ps2 {
                 // Keep original IOP service times, including audio and DMA.
                 // Everything else was idle up to the last complete quantum.
                 let at = self.ee.cycles;
-                let last = now + (at - now) / QUANTUM * QUANTUM;
+                let last = now + (at - now) / self.quantum() * self.quantum();
                 let mut tick = deadline;
                 // A private EE chain cannot touch the IOP or its devices.
                 // Coalesce only whole service periods through the first
@@ -963,7 +981,7 @@ impl Ps2 {
                 if tick<last && self.can_defer_iop() {
                     let idle=self.iop.idle_cycles();
                     if idle!=0 {
-                        let span=idle.div_ceil(QUANTUM/IOP_DIV)*QUANTUM;
+                        let span=idle.div_ceil(self.quantum()/IOP_DIV)*self.quantum();
                         tick=last.min(now+span);
                     }
                 }
@@ -974,7 +992,8 @@ impl Ps2 {
                 let parallel = last.saturating_sub(tick) >= 1024
                     && self.bus.vu1.running() && self.vu_jit.enabled()
                     && self.bus.vu1.cycle < last
-                    && !self.bus.dmac.ch[dmac::CH_SIF0].running();
+                    && !self.bus.dmac.ch[dmac::CH_SIF0].running()
+                    && !self.bus.dma_reaches_vu1();
                 #[cfg(target_arch="x86_64")]
                 if parallel {
                     if self.vu_worker.is_none() { self.vu_worker = crate::vujit::Worker::open(); }
@@ -988,7 +1007,7 @@ impl Ps2 {
                     } else {
                         self.dispatch_iop::<PROFILE>(tick);
                     }
-                    tick += QUANTUM;
+                    tick += self.quantum();
                 }
                 #[cfg(target_arch="x86_64")]
                 if parallel && let Some(worker) = &mut self.vu_worker {
@@ -1000,7 +1019,7 @@ impl Ps2 {
                 // Retry a failed guard or shared access with devices current
                 // and the remainder of the original service interval.
                 let t = PROFILE.then(Instant::now);
-                self.execute_ee(limit.min(last + QUANTUM), last);
+                self.execute_ee(limit.min(last + self.quantum()), last);
                 if let Some(t) = t { self.prof.ee += t.elapsed().as_nanos() as u64; }
             }
             self.retire_devices::<PROFILE>(self.ee.cycles);
@@ -1019,12 +1038,12 @@ impl Ps2 {
             // Keep the normal scheduler ceiling and all video deadlines.
             if b.vu1.running() && b.vif1.waiting_on_vector() && !b.vif1.can_accept()
                 && b.dma_requests()==1<<dmac::CH_VIF1 && b.hle.is_some() {
-                QUANTUM
+                self.quantum()
             } else {
                 crate::vif::VIF1_FIFO_QW as u64 * crate::timer::EE_PER_BUSCLK
             }
         } else {
-            QUANTUM
+            self.quantum()
         };
         end.min(self.video.next).min(now.saturating_add(quantum))
     }
@@ -1049,7 +1068,7 @@ impl Ps2 {
         // stops at device reads before crossing this window.
         let vu_visible = b.vu1.running()
             && b.intc.mask & ((1 << intc::INT_VU1) | (1 << intc::INT_GS)) != 0;
-        if limit <= end || end.saturating_sub(now) != QUANTUM
+        if limit <= end || end.saturating_sub(now) != self.quantum()
             || b.vu0.running() || vu_visible || b.dma_requests() != 0
             || !b.vif0.no_work() || !b.vif1.no_work() || b.gif.queued()
             || b.gif.vif_mask != b.vif1.mskpath3 || b.vif0.irq || b.vif1.irq
@@ -1060,10 +1079,10 @@ impl Ps2 {
         // IOP data delivered at the first service point can first reach
         // EE RAM via a sleeping SIF0 at the *following* DMA pump.
         let wake = if b.dmac.ch[dmac::CH_SIF0].running() {
-            let idle=if limit>end+QUANTUM && self.can_defer_iop() {
+            let idle=if limit>end+self.quantum() && self.can_defer_iop() {
                 self.iop.idle_cycles()
             } else {0};
-            end.saturating_add(QUANTUM.max(idle.div_ceil(QUANTUM/IOP_DIV)*QUANTUM))
+            end.saturating_add(self.quantum().max(idle.div_ceil(self.quantum()/IOP_DIV)*self.quantum()))
         } else { limit };
         wake.min(limit).min(now.saturating_add(b.timers.interrupt_distance())).max(end)
     }

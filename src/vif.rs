@@ -453,6 +453,28 @@ impl Vif {
                         self.done();
                         continue;
                     };
+                    // Whole quadwords move in one go while none is half
+                    // assembled; the word path below handles the rest.
+                    let room = env.path2_cap.saturating_sub(p2.len());
+                    let whole = (left as usize).min(room).min(self.fifo.len() / 4);
+                    if self.dn == 0 && whole != 0 {
+                        let mut words = self.fifo.drain(..whole * 4);
+                        for _ in 0..whole {
+                            let mut q = [0u32; 4];
+                            for w in &mut q { *w = words.next().unwrap(); }
+                            p2.push_back(q);
+                        }
+                        drop(words);
+                        progress = true;
+                        let left = left - whole as u32;
+                        self.num = left;
+                        if left == 0 {
+                            self.done();
+                        } else {
+                            self.state = State::Direct { left };
+                        }
+                        continue;
+                    }
                     if self.dn == 4 {
                         if p2.len() >= env.path2_cap {
                             break;
@@ -746,13 +768,55 @@ impl Vif {
         self.num = u.n-u.k;
     }
 
+    /// Any other format in normal mode without mask or fill: the packed
+    /// vectors are read straight from the FIFO's first contiguous run
+    /// through the same bit buffer the per-word reader keeps, so a vector
+    /// split across calls continues exactly as there.
+    fn unpack_packed(&mut self, vu: &mut Vu) {
+        let u = self.up;
+        let bits = vector_bits(u.vn, u.vl);
+        let qmask = vu.qw_mask();
+        let input = self.fifo.as_slices().0;
+        let (mut buf, mut nbits, mut used) = (u.buf, u.nbits, 0usize);
+        let mut words_left = u.words_left;
+        let mut k = u.k;
+        let mut pos = k % u.wl;
+        let mut addr = u.base + k / u.wl * u.cl + pos;
+        while k < u.n {
+            while nbits < bits && words_left > 0 && used < input.len() {
+                buf |= (input[used] as u128) << nbits;
+                nbits += 32;
+                used += 1;
+                words_left -= 1;
+            }
+            if nbits < bits { break; }
+            let v = buf & low_mask(bits);
+            buf = buf.checked_shr(bits).unwrap_or(0);
+            nbits -= bits;
+            let [x, y, z, w] = expand(v, u.vn, u.vl, u.usn);
+            let q = x as u128 | (y as u128) << 32 | (z as u128) << 64 | (w as u128) << 96;
+            let at = (addr & qmask) as usize * 16;
+            vu.data[at..at + 16].copy_from_slice(&q.to_le_bytes());
+            k += 1;
+            addr += 1;
+            pos += 1;
+            if pos == u.wl { pos = 0; addr += u.cl - u.wl; }
+        }
+        self.fifo.drain(..used);
+        self.up.buf = buf;
+        self.up.nbits = nbits;
+        self.up.words_left = words_left;
+        self.up.k = k;
+        self.num = u.n - k;
+    }
+
     /// Writes as many vectors as the FIFO's data allows; returns
     /// (progress, finished).
     fn unpack_step(&mut self, vu: &mut Vu) -> (bool, bool) {
         let mut progress = false;
         let bits = vector_bits(self.up.vn, self.up.vl);
-        let plain = self.mode == 0 && !self.up.masked && self.up.cl >= self.up.wl
-            && self.up.wl != 0 && (self.up.vl == 0 || (self.up.vn == 3 && self.up.vl <= 2));
+        let normal = self.mode == 0 && !self.up.masked && self.up.cl >= self.up.wl && self.up.wl != 0;
+        let plain = normal && (self.up.vl == 0 || (self.up.vn == 3 && self.up.vl <= 2));
         while self.up.k < self.up.n {
             if plain && self.up.nbits == 0 && self.fifo.len() >= 4 {
                 let old = self.up.k;
@@ -763,6 +827,12 @@ impl Vif {
                     32 => self.unpack_words::<1>(vu),
                     _ => unreachable!(),
                 }
+                progress |= old != self.up.k;
+                if self.up.k == self.up.n { break; }
+            }
+            if normal && !self.fifo.is_empty() {
+                let old = self.up.k;
+                self.unpack_packed(vu);
                 progress |= old != self.up.k;
                 if self.up.k == self.up.n { break; }
             }

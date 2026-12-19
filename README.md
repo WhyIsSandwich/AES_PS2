@@ -187,8 +187,11 @@ file creation, seeking, reading, writing, closing, flushing and deletion.
 The same raw 8 MiB card image, including spare bytes and ECC, backs serial
 and file operations. A save state restores cursors and open handles while
 keeping the current card contents. The host should save a dirty image at
-regular intervals and on shutdown. Authentication, formatting by the
-guest and uncommon low-level commands remain outside this file service.
+regular intervals and on shutdown. The service also sets file
+information (times, attributes, renames), formats and unformats cards,
+and erases blocks and reads or writes raw pages for the ROM MCSERV
+numbering. Card authentication is not modelled. Games that load their own
+MCMAN and MCSERV use the same image through the SIO2 card model.
 
 At 4x the GPU can use hardware rasterization for large batches of
 non-overlapping triangles. The fragment stage writes the same swizzled

@@ -284,6 +284,121 @@ unsafe fn packed_fmac(op: Fmac, a: [u32;4], b: [u32;4], acc: [u32;4], mask: u8)
     }
 }
 
+/// The lanes [`packed_fmac`] refuses (zero / denormal mixes, tiny or huge
+/// exponents, exponent 255), computed exactly as [`float`] does in double
+/// precision: every VU value (exponent 1-255 is a normal number, 0 reads
+/// as zero of its sign) is exact as a double, a product of two 24-bit
+/// mantissas is exact, and a sum truncated to 53 bits then to 24 bits is
+/// the same as the exact sum truncated to 24 bits. The result is then
+/// packed like [`float::pack`]: above the largest magnitude -> it with O,
+/// below the smallest normal -> zero of its sign with U. MADD / MSUB pack
+/// the product first and report O / U of either step.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn packed_fmac_exact(op: Fmac, a: [u32;4], b: [u32;4], acc: [u32;4], mask: u8)
+    -> Option<([u32;4],u16)> {
+    use std::arch::x86_64::*;
+    const R: i32 = _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC;
+    // SAFETY: AVX-512F is checked by the caller (packed_math); all
+    // vectors are plain values.
+    unsafe {
+        // VU bits -> double (lanes 0-3 of eight; the rest are zero).
+        let widen = |v: [u32;4]| -> __m512d {
+            let q = _mm512_cvtepu32_epi64(_mm256_zextsi128_si256(std::mem::transmute::<[u32;4],__m128i>(v)));
+            let sign = _mm512_slli_epi64::<63>(_mm512_srli_epi64::<31>(q));
+            let exp = _mm512_and_epi64(_mm512_srli_epi64::<23>(q), _mm512_set1_epi64(255));
+            let frac = _mm512_slli_epi64::<29>(_mm512_and_epi64(q, _mm512_set1_epi64(0x7F_FFFF)));
+            let normal = _mm512_cmpneq_epi64_mask(exp, _mm512_setzero_si512());
+            let bits = _mm512_or_epi64(_mm512_slli_epi64::<52>(_mm512_add_epi64(exp, _mm512_set1_epi64(896))), frac);
+            _mm512_castsi512_pd(_mm512_or_epi64(sign, _mm512_maskz_mov_epi64(normal, bits)))
+        };
+        // Double -> VU bits with the O / U lane masks.
+        let pack = |d: __m512d| -> (__m512i, u8, u8) {
+            let q = _mm512_castpd_si512(d);
+            let sign = _mm512_slli_epi64::<31>(_mm512_srli_epi64::<63>(q));
+            let big = _mm512_and_epi64(_mm512_srli_epi64::<52>(q), _mm512_set1_epi64(0x7FF));
+            let zero = _mm512_cmpeq_epi64_mask(big, _mm512_setzero_si512());
+            let e = _mm512_sub_epi64(big, _mm512_set1_epi64(896));
+            let over = _mm512_cmpgt_epi64_mask(e, _mm512_set1_epi64(255));
+            let under = _mm512_cmplt_epi64_mask(e, _mm512_set1_epi64(1)) & !zero;
+            let bits = _mm512_or_epi64(_mm512_slli_epi64::<23>(e),
+                _mm512_and_epi64(_mm512_srli_epi64::<29>(q), _mm512_set1_epi64(0x7F_FFFF)));
+            let bits = _mm512_mask_mov_epi64(bits, over, _mm512_set1_epi64(float::MAX as i64));
+            let bits = _mm512_maskz_mov_epi64(!(zero | under), bits);
+            (_mm512_or_epi64(sign, bits), over, under)
+        };
+        let (x, y) = (widen(a), widen(b));
+        let (v, o, u) = match op {
+            Fmac::Add => pack(_mm512_add_round_pd::<R>(x, y)),
+            Fmac::Sub => pack(_mm512_sub_round_pd::<R>(x, y)),
+            Fmac::Mul => pack(_mm512_mul_round_pd::<R>(x, y)),
+            Fmac::Madd | Fmac::Msub => {
+                let (p, po, pu) = pack(_mm512_mul_round_pd::<R>(x, y));
+                let p = std::mem::transmute::<[u64;8],[u32;16]>(std::mem::transmute::<__m512i,[u64;8]>(p));
+                let p = widen([p[0], p[2], p[4], p[6]]);
+                let z = widen(acc);
+                let r = if op == Fmac::Madd { _mm512_add_round_pd::<R>(z, p) } else { _mm512_sub_round_pd::<R>(z, p) };
+                let (v, o, u) = pack(r);
+                (v, o | po, u | pu)
+            }
+            _ => return None,
+        };
+        let v = std::mem::transmute::<__m512i,[u64;8]>(v);
+        let vals = [v[0] as u32, v[1] as u32, v[2] as u32, v[3] as u32];
+        // Lane masks in host order (bit 0 = x) -> MAC nibbles (bit 3 = x).
+        let lanes = |m: u8| (((m & 15).reverse_bits() >> 4) & mask) as u16;
+        let sign = lanes(vals.iter().enumerate().fold(0, |s, (i, &x)| s | ((x >> 31) as u8) << i));
+        let zero = lanes(vals.iter().enumerate().fold(0, |s, (i, &x)| s | ((x & float::MAX == 0) as u8) << i));
+        Some((vals, zero | sign << 4 | lanes(u) << 8 | lanes(o) << 12))
+    }
+}
+
+#[cfg(all(test,target_arch="x86_64"))]
+#[test]
+fn exact_packed_fmac_matches_the_scalar_arithmetic_for_every_operand_class() {
+    if !std::is_x86_feature_detected!("avx512f") { return; }
+    // Values from every class: zero, denormal, tiny, ordinary, huge,
+    // exponent 255, both signs, plus the edges of each range.
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    let mut value = || {
+        let r = next();
+        let exp = match r % 9 {
+            0 => 0, 1 => 1 + (r >> 8) as u32 % 79, 2 => 80 + (r >> 8) as u32 % 96,
+            3 => 176 + (r >> 8) as u32 % 79, 4 => 255, 5 => [1, 79, 80, 127, 128, 175, 176, 254][(r >> 8) as usize % 8],
+            _ => 100 + (r >> 8) as u32 % 56,
+        };
+        let frac = match (r >> 20) % 4 { 0 => 0, 1 => 0x7F_FFFF, _ => (r >> 24) as u32 & 0x7F_FFFF };
+        (((r >> 62) as u32 & 1) << 31) | exp << 23 | frac
+    };
+    for _ in 0..200_000 {
+        let a: [u32;4] = std::array::from_fn(|_| value());
+        let b: [u32;4] = std::array::from_fn(|_| value());
+        let acc: [u32;4] = std::array::from_fn(|_| value());
+        let mask = (value() % 15 + 1) as u8;
+        for op in [Fmac::Add, Fmac::Sub, Fmac::Mul, Fmac::Madd, Fmac::Msub] {
+            let (vals, mac) = unsafe { packed_fmac_exact(op, a, b, acc, mask) }.unwrap();
+            let mut want = 0u16;
+            for lane in 0..4 {
+                let r = match op {
+                    Fmac::Add => float::add(a[lane], b[lane]),
+                    Fmac::Sub => float::sub(a[lane], b[lane]),
+                    Fmac::Mul => float::mul(a[lane], b[lane]),
+                    Fmac::Madd => float::madd(acc[lane], a[lane], b[lane]),
+                    _ => float::msub(acc[lane], a[lane], b[lane]),
+                };
+                let bit = 8 >> lane;
+                if mask & bit == 0 { continue; }
+                assert_eq!(vals[lane], r.v, "{op:?} lane {lane}: {:08X} {:08X} acc {:08X}", a[lane], b[lane], acc[lane]);
+                want |= (r.z() as u16 * bit as u16) | (r.s() as u16 * bit as u16) << 4
+                    | (r.u as u16 * bit as u16) << 8 | (r.o as u16 * bit as u16) << 12;
+            }
+            assert_eq!(mac, want, "{op:?} MAC: {a:08X?} {b:08X?} acc {acc:08X?} mask {mask:X}");
+        }
+    }
+}
+
 // Signed integer keys preserve raw VU ordering, including negative zero
 // and exponent 255. Host floating-point min/max cannot do this.
 #[cfg(target_arch = "x86_64")]
@@ -920,7 +1035,11 @@ impl Vu {
                         Src::I => [self.i;4],
                     };
                     // SAFETY: packed_math is host-only and set by CPUID at construction.
-                    if let Some((vals,mac)) = unsafe { packed_fmac(op, a, rhs, self.acc, dest) } {
+                    // The single-precision form covers ordinary operands; the
+                    // double-precision one every other value, exactly.
+                    let packed = unsafe { packed_fmac(op, a, rhs, self.acc, dest) }
+                        .or_else(|| unsafe { packed_fmac_exact(op, a, rhs, self.acc, dest) });
+                    if let Some((vals,mac)) = packed {
                         return UpOut { dst: if acc { Dst::Acc } else { Dst::Vf(fd) },
                             mask: dest, vals, mac: Some(mac), clip: None };
                     }

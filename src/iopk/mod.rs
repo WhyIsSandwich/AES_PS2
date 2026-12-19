@@ -136,13 +136,31 @@ pub const REBOOT_CYCLES: u64 = IOP_HZ / 100;
 /// Assumption: built-in RPC services answer 2000 IOP cycles (54 us) after
 /// the call arrived.
 pub const RPC_LATENCY: u64 = 2000;
+
+/// intrman's interrupt number of IOP DMA channel `ch` (ps2sdk `intrman.h`,
+/// `INUM_DMA_0` .. `INUM_DMA_12`): 0x20 + ch for channels 0-6; 0x27 is the
+/// DMA bus error, so channels 7-12 (SPU2 core 1, DEV9, SIF0, SIF1, SIO2
+/// in / out) are 0x21 + ch.
+pub const fn dma_intr_line(ch: u32) -> u32 {
+    if ch < 7 { 0x20 + ch } else { 0x21 + ch }
+}
+
+/// The IOP DMA channel of an intrman DMA interrupt number (none for the
+/// bus error line 0x27 or a number outside 0x20-0x2D).
+pub const fn intr_line_dma(line: u32) -> Option<u32> {
+    match line {
+        0x20..=0x26 => Some(line - 0x20),
+        0x28..=0x2D => Some(line - 0x21),
+        _ => None,
+    }
+}
 /// Assumption: the thread the kernel creates to run a module's start
 /// routine for an EE LoadModule request.
 pub const MODSTART_PRIORITY: u32 = 8;
 pub const MODSTART_STACK: u32 = 0x4000;
 
 pub const STATE_MAGIC: u32 = 0x4B50_4F49; // "IOPK"
-pub const STATE_VERSION: u32 = 3;
+pub const STATE_VERSION: u32 = 4;
 
 // Thread states / wait types (ps2sdk thbase.h).
 pub const THS_RUN: u32 = 0x01;
@@ -948,6 +966,9 @@ pub struct IopKernel {
     pub iop: RealIop,
     pub k: Ks,
     card_service: card_rpc::Service,
+    /// Per port: a card answered a get-info call since it was inserted
+    /// (libmc reports a newly seen card once).
+    card_known: [bool; 2],
     // Derived from k.events. Keep serialized order and same-cycle sequence
     // numbers intact, but do not walk the queue on every CPU instruction.
     next_due: u64,
@@ -968,6 +989,7 @@ impl Clone for IopKernel {
             iop: self.iop.clone(),
             k: self.k.clone(),
             card_service: self.card_service.clone(),
+            card_known: self.card_known,
             next_due: self.next_due,
             log: self.log.clone(),
             missing: self.missing.clone(),
@@ -1000,6 +1022,7 @@ impl IopKernel {
             iop: RealIop::new(),
             k: Ks::default(),
             card_service: Default::default(),
+            card_known: [false; 2],
             next_due: u64::MAX,
             log: VecDeque::new(),
             missing: Default::default(),
@@ -1013,6 +1036,7 @@ impl IopKernel {
     /// Power-on / reboot state of the kernel (the clock is kept).
     fn boot(&mut self) {
         self.card_service = Default::default();
+        self.card_known = [false; 2];
         let keep = (
             std::mem::take(&mut self.k.reboots),
             std::mem::take(&mut self.k.ioprp),
@@ -1599,7 +1623,8 @@ impl IopKernel {
         self.enter_intr(calls);
     }
 
-    /// DMA channel interrupts: flags in DICR / DICR2 to lines 0x20 + ch.
+    /// DMA channel interrupts: flags in DICR / DICR2 to the handlers of
+    /// the channels' intrman numbers ([`dma_intr_line`]).
     fn dma_lines(&mut self, calls: &mut Vec<HCall>) {
         let d = &mut self.iop.hw.dma;
         let f1 = (d.dicr >> 24) & 0x7F;
@@ -1609,7 +1634,7 @@ impl IopKernel {
         let flags = f1 | f2 << 7;
         for ch in 0..13u32 {
             if flags & (1 << ch) != 0
-                && let Some(h) = self.k.intr[0x20 + ch as usize].clone()
+                && let Some(h) = self.k.intr[dma_intr_line(ch) as usize].clone()
             {
                 calls.push(HCall {
                     func: h.func,
@@ -1973,6 +1998,7 @@ impl IopSide for IopKernel {
         self.iop.hw.save(w);
         self.k.put(w);
         self.card_service.put(w);
+        self.card_known.put(w);
     }
 
     fn load(&mut self, r: &mut Reader) -> Result<(), String> {
@@ -1980,7 +2006,7 @@ impl IopSide for IopKernel {
             return Err("savestate has no built-in IOP kernel state".into());
         }
         let version = r.u32()?;
-        if !matches!(version, 2 | STATE_VERSION) {
+        if !matches!(version, 2..=STATE_VERSION) {
             return Err("IOP kernel state of another version".into());
         }
         let mut n = IopKernel::new();
@@ -1991,6 +2017,7 @@ impl IopSide for IopKernel {
         n.iop.hw.load(r)?;
         n.k = Ks::get(r)?;
         if version >= 3 { n.card_service = card_rpc::Service::get(r)?; }
+        if version >= 4 { n.card_known = <[bool; 2]>::get(r)?; }
         n.refresh_deadline();
         n.trace = self.trace;
         n.tty = self.tty;

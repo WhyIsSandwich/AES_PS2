@@ -14,25 +14,45 @@ pub(super) struct Banks {
     pub vif:*const u32,
     pub gif:*const u32,
     pub tag:*const u32,
+    /// The bus, for device reads sampled at block entry (`sample_device`):
+    /// the caller does not touch it while the chain runs.
+    pub bus:*mut Bus,
+    /// One sample slot per memory operand of a block.
+    pub samples:*mut std::mem::MaybeUninit<[u32;18]>,
+    /// The window runs past the slice end: only `stable_past_slice`
+    /// registers may be read.
+    pub crossing:bool,
 }
 
-extern "win64" fn special(banks:&Banks, va:u32, pte:u32, mode:u32)->*mut u8 {
+/// Slow-path operand mode: store bit, span, operand size and index.
+pub(super) fn mode(m:&Access, index:usize) -> i32 {
+    (m.store as i32) | (m.span as i32) << 1 | (m.size as i32) << 14 | (index as i32) << 19
+}
+
+pub(super) extern "win64" fn special(banks:&Banks, va:u32, pte:u32, mode:u32)->*mut u8 {
     let store=mode & 1 != 0;
-    let span=mode >> 1;
+    let span=(mode >> 1) & 0x1fff;
+    let size=((mode >> 14) & 31) as u8;
+    let index=(mode >> 19) as usize;
     let off=va & 4095;
     let need=if store {3} else {1};
     if pte & need != need || off+span>4096 { return std::ptr::null_mut(); }
     if pte & 4 != 0 {
         return banks.scratch.wrapping_add(((pte & 0x3000) | off) as usize);
     }
-    if store || span>4 || banks.trace { return std::ptr::null_mut(); }
+    if store || banks.trace { return std::ptr::null_mut(); }
     let pa=(pte & !4095) | off;
     let word=match pa {
-        crate::intc::I_STAT=>banks.intc,
-        0x10009000=>banks.vif,
-        0x1000a000=>banks.gif,
-        0x1000a030=>banks.tag,
-        _=>return std::ptr::null_mut(),
+        crate::intc::I_STAT if span<=4 =>banks.intc,
+        0x10009000 if span<=4 =>banks.vif,
+        0x1000a000 if span<=4 =>banks.gif,
+        0x1000a030 if span<=4 =>banks.tag,
+        _=>{
+            if banks.crossing && !stable_past_slice(pa) { return std::ptr::null_mut(); }
+            // SAFETY: the caller lent the bus and the slots for this call.
+            let (bus,slot)=unsafe { (&mut *banks.bus, (*banks.samples.add(index)).write([0;18])) };
+            return sample_device(bus,pa,size,span as u16,slot).unwrap_or(std::ptr::null_mut());
+        }
     };
     word.cast_mut().cast()
 }
@@ -83,7 +103,7 @@ fn fetch(a:&mut Asm,pc:u32,guard:i32) {
 }
 
 pub(super) fn emit(a:&mut Asm,pc:u32,src:&[u8],access:&[Access],split:Option<(usize,u32)>,
-                   successor:Option<u32>,partial:bool,likely:bool,fpu:bool,vector:bool,
+                   successor:Option<u32>,partial:bool,likely:bool,fpu:bool,cop0:bool,vector:bool,
                    inert:bool, repeat:bool, loop_base:Option<(usize,u32)>,
                    tail:Option<dynasmrt::DynamicLabel>)->Option<usize> {
     let ok=|p:u32| p&3==0 && p&0xffff_e000!=0x8000_0000
@@ -97,6 +117,7 @@ pub(super) fn emit(a:&mut Asm,pc:u32,src:&[u8],access:&[Access],split:Option<(us
     // transfers and arithmetic may chain. Device activity, divider
     // issue and changes of privilege all leave this driver first.
     if fpu {dynasm!(a;test ebp,256;jz >miss);}
+    if cop0 {dynasm!(a;test ebp,1024;jz >miss);}
     if vector {dynasm!(a;test ebp,512;jz >miss);}
     if let Some((r,value))=loop_base {
         // The delay slot restores this base. Only collapse trips starting
@@ -111,7 +132,7 @@ pub(super) fn emit(a:&mut Asm,pc:u32,src:&[u8],access:&[Access],split:Option<(us
     for (i,m) in access.iter().enumerate() {
         let slow=a.new_dynamic_label();
         let ready=a.new_dynamic_label();
-        extended.push((slow,ready,((m.span as i32)<<1)|m.store as i32));
+        extended.push((slow,ready,mode(m,i)));
         // RCX is invariant across integer bodies. Keep the last proven
         // read/write stack mapping in R12 until the driver returns.
         // Bit zero marks the initial invalid tag. The full virtual page

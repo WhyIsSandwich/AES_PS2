@@ -75,8 +75,18 @@ impl IopKernel {
             0x7b => 12,
             0x7c => 14,
             0x80 => 17,
+            // rom0:MCSERV's raw block / page calls, given libmc.h's
+            // MC_FUNC_ERASE_BLOCK / READ_PAGE / WRITE_PAGE numbers.
+            0x7d => 0x5a,
+            0x7e => 0x5b,
+            0x7f => 0x5c,
             _ => f,
         };
+        // XMCSERV's thread priority change (0x14) has nothing to
+        // reschedule here; its check-block call (0x33) finds no bad block.
+        if matches!(cmd, 0x14 | 0x33) {
+            return Ok(0);
+        }
         let fd = word(b, 0) as usize;
         let port = match cmd {
             3..=6 | 10 => {
@@ -87,7 +97,7 @@ impl IopKernel {
                     .ok_or(MISSING)?
                     .0
             }
-            1 | 16 | 17 => word(b, 1),
+            1 | 16 | 17 | 0x5a..=0x5c => word(b, 1),
             _ => word(b, 0),
         };
         if port >= 2 {
@@ -100,6 +110,7 @@ impl IopKernel {
             }
         };
         if self.iop.hw.sio2.cards[i].is_none() {
+            self.card_known[i] = false;
             if cmd == 1 {
                 send(out, word(b, 7), vec![0; if f == 1 { 192 } else { 64 }]);
             }
@@ -121,18 +132,61 @@ impl IopKernel {
             sec: sec as u8,
         };
         let slot = self.iop.hw.sio2.cards[i].as_mut().unwrap();
-        let mut vol = Volume::mount(&mut slot.card, clock)?;
         let svc = &mut self.card_service;
-        if cmd == 1 {
-            let mut info = vec![0; if f == 1 { 192 } else { 64 }];
-            info[..4].copy_from_slice(&2u32.to_le_bytes());
-            info[4..8].copy_from_slice(&(vol.free() as u32).to_le_bytes());
-            if f == 1 {
-                info[144] = 1;
+        match cmd {
+            1 => {
+                // libmc.h: 0 = the card of the last call, -1 / -2 = a
+                // formatted / unformatted card inserted since.
+                let free = Volume::mount(&mut slot.card, clock).map(|v| v.free());
+                let mut info = vec![0; if f == 1 { 192 } else { 64 }];
+                info[..4].copy_from_slice(&2u32.to_le_bytes());
+                info[4..8].copy_from_slice(&(*free.as_ref().unwrap_or(&0) as u32).to_le_bytes());
+                if f == 1 {
+                    info[144] = free.is_ok() as u8;
+                }
+                send(out, word(b, 7), info);
+                let changed = !std::mem::replace(&mut self.card_known[i], true);
+                return Ok(match (changed, free.is_ok()) {
+                    (false, _) => 0,
+                    (true, true) => -1,
+                    (true, false) => INVALID,
+                });
             }
-            send(out, word(b, 7), info);
-            return Ok(0);
+            16 | 17 => {
+                for h in svc.handles.iter_mut() {
+                    if h.as_ref().is_some_and(|h| h.0 == port) {
+                        *h = None;
+                    }
+                }
+                svc.cwd[i].clear();
+                svc.cursor[i] = 0;
+                if cmd == 16 {
+                    slot.card.reformat(clock);
+                } else {
+                    slot.card.unformat();
+                }
+                return Ok(0);
+            }
+            0x5a..=0x5c => {
+                let n = word(b, 4);
+                return match cmd {
+                    0x5a => slot.card.erase_block(n).map(|_| 0).map_err(|_| DENIED),
+                    0x5b => {
+                        let mut raw = [0; crate::memcard::RAW_PAGE];
+                        slot.card.read_page(n, &mut raw).map_err(|_| DENIED)?;
+                        send(out, word(b, 6), raw[..crate::memcard::PAGE].to_vec());
+                        Ok(0)
+                    }
+                    _ => {
+                        let at = (word(b, 6) & 0x1fff_ffff) as usize;
+                        let page = ctx.ee_ram.get(at..at + crate::memcard::PAGE).ok_or(DENIED)?;
+                        slot.card.write_page(n, page).map(|_| 0).map_err(|_| DENIED)
+                    }
+                };
+            }
+            _ => (),
         }
+        let mut vol = Volume::mount(&mut slot.card, clock)?;
         if matches!(cmd, 3..=6 | 10) {
             let (_, path, pos, mode) = svc.handles[fd].as_mut().unwrap();
             let size = word(b, 3) as usize;
@@ -283,6 +337,24 @@ impl IopKernel {
                     vol.remove(&path)?;
                     Ok(0)
                 }
+                14 => {
+                    let at = (word(b, 4) & 0x1fff_ffff) as usize;
+                    let info: &[u8; 64] = ctx
+                        .ee_ram
+                        .get(at..at + 64)
+                        .and_then(|v| v.try_into().ok())
+                        .ok_or(DENIED)?;
+                    if svc
+                        .handles
+                        .iter()
+                        .flatten()
+                        .any(|(p, s, _, _)| *p == port && s == &path)
+                    {
+                        return Err(DENIED);
+                    }
+                    vol.set_info(&path, info, flags)?;
+                    Ok(0)
+                }
                 18 => Ok((vol.free() * 2) as i32),
                 _ => Err(DENIED),
             }
@@ -293,7 +365,7 @@ impl IopKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{memcard::Card, pad::Pad, sif::Sif};
+    use crate::{memcard::{Card, MODE_DIR, MODE_EXISTS, MODE_FILE, MODE_HIDDEN, MODE_READ}, pad::Pad, sif::Sif};
 
     fn request(words: &[u32], name: &str) -> Vec<u8> {
         let mut b = vec![0; 1044];
@@ -323,7 +395,7 @@ mod tests {
         };
         let mut out = vec![];
         let info = request(&[0, 0, 0, 1, 1, 1, 0, 0x1000], "");
-        assert_eq!(k.card_op(1, &info, &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(1, &info, &mut ctx, &mut out), Ok(-1));
         assert_eq!(word(&out[0].1, 0), 2);
         assert_eq!(out[0].1[144], 1);
         let before = word(&out[0].1, 1);
@@ -377,8 +449,110 @@ mod tests {
         assert_eq!(k.card_op(3, &zero, &mut ctx, &mut out), Ok(0));
         assert_eq!(k.card_op(15, &file, &mut ctx, &mut out), Ok(0));
         assert_eq!(k.card_op(15, &dir, &mut ctx, &mut out), Ok(0));
-        assert_eq!(k.card_op(1, &info, &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(1, &info, &mut ctx, &mut out), Ok(-1));
         // Root retains its second directory cluster for reuse.
         assert_eq!(word(&out.last().unwrap().1, 1), before - 1);
+    }
+
+    fn context<'a>(ram: &'a [u8], sif: &'a mut Sif, pads: &'a mut [Pad; 2]) -> IopCtx<'a> {
+        IopCtx { ee_ram: ram, sif, rom: &[], rom1: &[], rom2: &[], cdvd: None, disc: None, pads }
+    }
+
+    #[test]
+    fn get_info_reports_a_new_card_once_then_the_same_card() {
+        let mut k = IopKernel::new();
+        k.iop.hw.sio2.insert_card(0, Card::formatted(Timestamp::default()));
+        let (mut sif, mut pads) = (Sif::new(), [Pad::new(), Pad::new()]);
+        let mut ctx = context(&[0; 2048], &mut sif, &mut pads);
+        let mut out = vec![];
+        let info = request(&[0, 0, 0, 1, 1, 1, 0, 0x1000], "");
+        assert_eq!(k.card_op(1, &info, &mut ctx, &mut out), Ok(-1));
+        assert_eq!(k.card_op(1, &info, &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(0x78, &info, &mut ctx, &mut out), Ok(0));
+        // The state carries what the service has seen.
+        let mut snap = Writer::new();
+        k.save(&mut snap);
+        k.load(&mut Reader::new(&snap.buf)).unwrap();
+        assert_eq!(k.card_op(1, &info, &mut ctx, &mut out), Ok(0));
+        // Unformatted: type PS2, no free space, not formatted, -2 once.
+        assert_eq!(k.card_op(0x80, &request(&[0, 0], ""), &mut ctx, &mut out), Ok(0));
+        k.iop.hw.sio2.cards[0] = None;
+        assert_eq!(k.card_op(1, &info, &mut ctx, &mut out), Err(MC_NO_CARD));
+        let mut card = Card::formatted(Timestamp::default());
+        card.unformat();
+        k.iop.hw.sio2.insert_card(0, card);
+        assert_eq!(k.card_op(1, &info, &mut ctx, &mut out), Ok(INVALID));
+        let reply = &out.last().unwrap().1;
+        assert_eq!((word(reply, 0), word(reply, 1), reply[144]), (2, 0, 0));
+        assert_eq!(k.card_op(1, &info, &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(2, &request(&[0, 0, 0x203], "/x"), &mut ctx, &mut out), Err(INVALID));
+        // Format gives an empty, writable file system again.
+        assert_eq!(k.card_op(16, &request(&[0, 0], ""), &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(1, &info, &mut ctx, &mut out), Ok(0));
+        assert_eq!(out.last().unwrap().1[144], 1);
+        assert_eq!(k.card_op(2, &request(&[0, 0, 0x203], "/x"), &mut ctx, &mut out), Ok(0));
+        // Format closes the port's open files.
+        assert_eq!(k.card_op(0x77, &request(&[0, 0], ""), &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(3, &request(&[0], ""), &mut ctx, &mut out), Err(MISSING));
+        assert_eq!(k.card_op(0x14, &request(&[40], ""), &mut ctx, &mut out), Ok(0));
+    }
+
+    #[test]
+    fn set_file_info_changes_times_attributes_and_names() {
+        let mut k = IopKernel::new();
+        k.iop.hw.sio2.insert_card(0, Card::formatted(Timestamp::default()));
+        // sceMcTblGetDir at EE 0x100: created, modified, size, attributes,
+        // name (libmc-common.h).
+        let mut ram = vec![0u8; 2048];
+        ram[0x100..0x108].copy_from_slice(&[0, 1, 2, 3, 4, 5, 0xD2, 0x07]);
+        ram[0x108..0x110].copy_from_slice(&[0, 6, 7, 8, 9, 10, 0xD3, 0x07]);
+        let attr = MODE_READ | MODE_HIDDEN | MODE_DIR;
+        ram[0x114..0x116].copy_from_slice(&attr.to_le_bytes());
+        ram[0x120..0x124].copy_from_slice(b"NEW\0");
+        let (mut sif, mut pads) = (Sif::new(), [Pad::new(), Pad::new()]);
+        let mut ctx = context(&ram, &mut sif, &mut pads);
+        let mut out = vec![];
+        assert_eq!(k.card_op(2, &request(&[0, 0, 0x40], "/DIR"), &mut ctx, &mut out), Ok(0));
+        let fd = k.card_op(2, &request(&[0, 0, 0x203], "/DIR/old"), &mut ctx, &mut out).unwrap();
+        assert_eq!(k.card_op(0x0e, &request(&[0, 0, 7, 0, 0x100], "/DIR/old"), &mut ctx, &mut out), Err(DENIED));
+        assert_eq!(k.card_op(3, &request(&[fd as u32], ""), &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(0x7c, &request(&[0, 0, 7, 0, 0x100], "/DIR/old"), &mut ctx, &mut out), Ok(0));
+        let card = &mut k.iop.hw.sio2.cards[0].as_mut().unwrap().card;
+        let e = Volume::mount(card, Timestamp::default()).unwrap().find("/DIR/old").unwrap().1;
+        assert_eq!((e.created.sec, e.created.year), (1, 2002));
+        assert_eq!((e.modified.month, e.modified.year), (10, 2003));
+        // Attributes change, the entry stays a file that exists.
+        assert_eq!(e.mode, MODE_READ | MODE_HIDDEN | MODE_FILE | MODE_EXISTS | 0x0400 | 0x0080);
+        assert_eq!(k.card_op(0x0e, &request(&[0, 0, 0x10, 0, 0x100], "/DIR/old"), &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(2, &request(&[0, 0, 1], "/DIR/old"), &mut ctx, &mut out), Err(MISSING));
+        assert_eq!(k.card_op(2, &request(&[0, 0, 0x203], "/DIR/other"), &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(3, &request(&[0], ""), &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(0x0e, &request(&[0, 0, 0x10, 0, 0x100], "/DIR/other"), &mut ctx, &mut out), Err(RENAME_TAKEN));
+        let query = request(&[0, 0, 0, 10, 0x400], "/DIR/*");
+        assert_eq!(k.card_op(13, &query, &mut ctx, &mut out), Ok(4));
+    }
+
+    #[test]
+    fn raw_pages_and_blocks_round_trip_through_mcserv() {
+        let mut k = IopKernel::new();
+        k.iop.hw.sio2.insert_card(0, Card::formatted(Timestamp::default()));
+        let mut ram = vec![0u8; 4096];
+        for (i, b) in ram[0x200..0x400].iter_mut().enumerate() {
+            *b = i as u8 ^ 0x5a;
+        }
+        let (mut sif, mut pads) = (Sif::new(), [Pad::new(), Pad::new()]);
+        let mut ctx = context(&ram, &mut sif, &mut pads);
+        let mut out = vec![];
+        // mcDescParam_t: fd, port, slot, size, offset (block / page),
+        // origin (mode), buffer.
+        let page = 16 * 900 + 3;
+        assert_eq!(k.card_op(0x7d, &request(&[0, 0, 0, 0, 900, 0, 0], ""), &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(0x7f, &request(&[0, 0, 0, 0, page, 0, 0x200], ""), &mut ctx, &mut out), Ok(0));
+        assert_eq!(k.card_op(0x7e, &request(&[0, 0, 0, 0, page, 0, 0x800], ""), &mut ctx, &mut out), Ok(0));
+        let (at, data) = out.last().unwrap();
+        assert_eq!((*at, &data[..]), (0x800, &ram[0x200..0x400]));
+        let card = &k.iop.hw.sio2.cards[0].as_ref().unwrap().card;
+        assert!(card.ecc_ok(page));
+        assert_eq!(k.card_op(0x7d, &request(&[0, 0, 0, 0, 1 << 20, 0, 0], ""), &mut ctx, &mut out), Err(DENIED));
     }
 }

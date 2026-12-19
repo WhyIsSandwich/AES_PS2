@@ -1113,9 +1113,16 @@ impl IopKernel {
                         self.w32(a1, if was != 0 { line } else { 0 });
                     }
                     self.ret(0);
-                } else if (0x20..0x2D).contains(&line) {
-                    // DMA channel interrupt: DICR / DICR2 enable bit.
-                    let ch = line - 0x20;
+                } else if (0x20..=0x2D).contains(&line) {
+                    // DMA channel interrupt: DICR / DICR2 enable bit. The
+                    // bus error line (0x27) has no channel enable here.
+                    let Some(ch) = intr_line_dma(line) else {
+                        if !on && a1 != 0 {
+                            self.w32(a1, 0);
+                        }
+                        self.ret(0);
+                        return true;
+                    };
                     let d = &mut hw.dma;
                     let (reg, bit) = if ch < 7 {
                         (&mut d.dicr, 16 + ch)

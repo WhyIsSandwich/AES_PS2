@@ -490,14 +490,25 @@ impl IopHw {
             IOP_I_MASK => self.intc.mask = v,
             IOP_I_CTRL => self.intc.ctrl = v & 1,
             IOP_DPCR => self.dma.dpcr = v,
+            // IRQ3 follows every rise of the master flag (DICR bit 31),
+            // whatever raised it: a write that sets the master enable (or a
+            // channel enable) while a flag is pending interrupts too.
             IOP_DICR => {
+                let before = self.dma.master();
                 let flags = (self.dma.dicr & 0x7F00_0000) & !(v & 0x7F00_0000);
                 self.dma.dicr = (v & 0x00FF_FFFF) | flags;
+                if !before && self.dma.master() {
+                    self.intc.raise(IOP_INT_DMA);
+                }
             }
             IOP_DPCR2 => self.dma.dpcr2 = v,
             IOP_DICR2 => {
+                let before = self.dma.master();
                 let flags = (self.dma.dicr2 & 0x3F00_0000) & !(v & 0x3F00_0000);
                 self.dma.dicr2 = (v & 0x00FF_FFFF) | flags;
+                if !before && self.dma.master() {
+                    self.intc.raise(IOP_INT_DMA);
+                }
             }
             0x1F80_1578 | 0x1F80_157C => self.dma.extra[((a >> 2) & 1) as usize] = v,
             0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF => self.timer_write(a, v),
@@ -690,6 +701,13 @@ impl IopHw {
                 // CH12 remains started, but an empty reply FIFO cannot
                 // progress with time. Only a SIO2 control write produces
                 // reply bytes, and device_write wakes DMA on that write.
+                continue;
+            } else if c == IOP_CH_SPU0 || c == IOP_CH_SPU1 {
+                // An auto-DMA write waiting for room in the SPU2's input
+                // buffer: only played samples (spu2_advance) or an SPU2
+                // register write make room, and both wake the DMA. Polling
+                // it after every IOP instruction also kept the IOP off its
+                // native blocks while a movie streamed its sound.
                 continue;
             } else if c != IOP_CH_SIF1 || !ctx.sif.fifo1.is_empty() {
                 busy = true;
@@ -944,7 +962,7 @@ impl IopHw {
                 }
             }
         }
-        self.spu2.0.advance(cycles);
+        self.spu2_advance(cycles);
         let l = self.spu2.0.irq();
         if l && !self.spu2_line {
             self.intc.raise(IOP_INT_SPU2);
@@ -952,6 +970,16 @@ impl IopHw {
         self.spu2_line = l;
         if std::mem::take(&mut self.sio2.irq) {
             self.intc.raise(IOP_INT_SIO2);
+        }
+    }
+
+    /// Advances the SPU2. Played samples free room in its input buffer,
+    /// so a started SPU2 channel (an auto-DMA write waiting for room) gets
+    /// another DMA pass.
+    pub(crate) fn spu2_advance(&mut self, cycles: u64) {
+        self.spu2.0.advance(cycles);
+        if [IOP_CH_SPU0, IOP_CH_SPU1].iter().any(|&c| self.dma.ch[c].chcr & IOP_CHCR_START != 0) {
+            self.dma_busy = true;
         }
     }
 
@@ -1214,15 +1242,18 @@ impl IopBus for IopView<'_, '_> {
 
 impl IopView<'_, '_> {
     /// Assumption: byte / halfword stores outside RAM merge into the
-    /// containing word for the scratchpad and the stub registers, and are
-    /// zero-extended register writes elsewhere.
+    /// containing word for the scratchpad, the DMA channel registers and the
+    /// stub registers, and are zero-extended register writes elsewhere.
+    /// DMA channel registers: measured, Contra's disc LIBSD writes BCR as
+    /// two halfwords (block size, then block count) and its transfers move
+    /// size x count words, so each half keeps the other.
     fn narrow_write(&mut self, addr: u32, v: u32, n: u32) {
         let a = addr & !3;
         let sh = 8 * (addr & 3);
         let m = if n == 1 { 0xFF } else { 0xFFFF } << sh;
         let merge = (0x1F80_0000..=0x1F80_03FF).contains(&a)
-            || (IopDma::ch_of(a).is_none()
-                && !matches!(a, 0x1D00_0000..=0x1D00_007F | 0x1F80_1070..=0x1F80_1078 | 0x1F80_10F0..=0x1F80_10F4 | 0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF | 0x1F80_1570..=0x1F80_157C));
+            || IopDma::ch_of(a).is_some()
+            || !matches!(a, 0x1D00_0000..=0x1D00_007F | 0x1F80_1070..=0x1F80_1078 | 0x1F80_10F0..=0x1F80_10F4 | 0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF | 0x1F80_1570..=0x1F80_157C);
         let old = if merge {
             self.hw.read32(a, self.ctx)
         } else {
@@ -1277,7 +1308,7 @@ impl RealIop {
             self.wake=0;
             let elapsed=self.cpu.cycles-self.hw.now;
             self.hw.timers_advance(elapsed);
-            self.hw.spu2.0.advance(elapsed);
+            self.hw.spu2_advance(elapsed);
             self.hw.now=self.cpu.cycles;
         }
     }
@@ -1658,6 +1689,86 @@ mod device_tests {
         assert_ne!(r.hw.dma.dicr & 1 << (24 + IOP_CH_SPU0), 0);
     }
 
+    /// Regression: the real BIOS's DMA interrupt handler clears the DICR
+    /// master enable (bit 23) and sets it again to re-arm. A channel that
+    /// completed in between (SIF1 receive, carrying an RPC bind) left its
+    /// flag pending with no interrupt: the write that raised the master
+    /// flag did not raise IRQ3, the command was never serviced and the
+    /// boot hung (real BIOS + memory card, once full-size SPU2 transfers
+    /// shifted the timing).
+    #[test]
+    fn re_enabling_dicr_with_a_pending_flag_raises_the_dma_interrupt() {
+        let mut r = Rig::new();
+        r.with(|v| {
+            v.write32(IOP_DICR, 1 << 23 | 1 << (16 + IOP_CH_SPU0));
+            v.write32(IOP_DICR2, 1 << (16 + IOP_CH_SPU1 - 7));
+            // The handler's re-arm: master enable off ...
+            v.write32(IOP_DICR, 1 << (16 + IOP_CH_SPU0));
+            // ... while channels 4 and 7 complete.
+            v.write32(0x1F80_10C0, 0x5000);
+            v.write32(0x1F80_10C4, 0x0001_0010);
+            v.write32(0x1F80_10C8, IOP_CHCR_START | 0x201);
+            v.write32(0x1F80_1500, 0x5000);
+            v.write32(0x1F80_1504, 0x0001_0010);
+            v.write32(0x1F80_1508, IOP_CHCR_START | 0x201);
+        });
+        r.run_dma();
+        assert_ne!(r.hw.dma.dicr & 1 << (24 + IOP_CH_SPU0), 0);
+        assert_ne!(r.hw.dma.dicr2 & 1 << (24 + IOP_CH_SPU1 - 7), 0);
+        assert_eq!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0, "masked: no interrupt yet");
+        // ... then on again: the master flag rises, IRQ3 follows.
+        r.with(|v| v.write32(IOP_DICR, 1 << 23 | 1 << (16 + IOP_CH_SPU0)));
+        assert_ne!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+        // Acknowledging channel 4 with channel 7 still pending keeps the
+        // master flag up: no new edge.
+        r.hw.intc.stat = 0;
+        r.with(|v| v.write32(IOP_DICR, 1 << 23 | 1 << (16 + IOP_CH_SPU0) | 1 << (24 + IOP_CH_SPU0)));
+        assert_eq!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+        // Channel 7's flag acknowledged, then a channel enable written
+        // with nothing pending: no interrupt.
+        r.with(|v| {
+            v.write32(IOP_DICR2, 1 << (16 + IOP_CH_SPU1 - 7) | 1 << (24 + IOP_CH_SPU1 - 7));
+            v.write32(IOP_DICR, 1 << 23 | 1 << (16 + IOP_CH_SPU0));
+        });
+        assert_eq!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+    }
+
+    /// Regression: Contra's disc LIBSD writes a channel's BCR as two
+    /// halfword stores (block size 0x10 to +4, block count to +6). The
+    /// second store was a zero-extended word write that cleared the block
+    /// size, so its sound-bank transfers moved one word per block (1/16 of
+    /// the data) and the menu music played silent sound memory.
+    #[test]
+    fn halfword_bcr_writes_keep_both_fields_of_an_spu2_transfer() {
+        let mut r = Rig::new();
+        for i in 0..64u32 {
+            put(&mut r.hw.ram, 0x5000 + 4 * i, 0x8001_0001u32.wrapping_mul(i + 1));
+        }
+        r.with(|v| {
+            // Core 1 transfer address 0x1000.
+            v.write16(SPU2_BASE + 0x400 + 0x1A8, 0);
+            v.write16(SPU2_BASE + 0x400 + 0x1AA, 0x1000);
+            v.write32(0x1F80_1500, 0x5000);
+            v.write16(0x1F80_1504, 0x10);
+            v.write16(0x1F80_1506, 4);
+        });
+        assert_eq!(r.with(|v| v.read32(0x1F80_1504)), 0x0004_0010);
+        r.with(|v| {
+            v.write16(0x1F80_1508, 0x201);
+            v.write16(0x1F80_150A, (IOP_CHCR_START >> 16) as u16);
+        });
+        assert_eq!(r.hw.dma.ch[IOP_CH_SPU1].chcr, IOP_CHCR_START | 0x201);
+        r.run_dma();
+        assert_eq!(r.hw.dma.ch[IOP_CH_SPU1].chcr & IOP_CHCR_START, 0);
+        assert_eq!(r.hw.dma.ch[IOP_CH_SPU1].madr, 0x5000 + 4 * 64);
+        let ram = r.hw.spu2.0.ram();
+        for i in 0..64u32 {
+            let w = 0x8001_0001u32.wrapping_mul(i + 1);
+            let a = 0x1000 + 2 * i as usize;
+            assert_eq!((ram[a], ram[a + 1]), (w as u16, (w >> 16) as u16), "word {i}");
+        }
+    }
+
     /// Regression: with the core's auto-DMA on, channel 4 moved a whole
     /// streaming buffer at once and completed in the same slice; a disc
     /// LIBSD restarting the transfer from its completion interrupt (Dororo)
@@ -1678,6 +1789,9 @@ mod device_tests {
         assert_ne!(r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0, "not all taken at once");
         assert!(r.hw.dma.ch[IOP_CH_SPU0].madr < 0x5000 + 4 * 1024);
         assert_eq!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+        // Waiting for room is not DMA work: it must not keep the IOP on
+        // per-instruction DMA polling (and off its native blocks).
+        assert!(!r.hw.dma_busy, "a waiting auto-DMA is not busy");
         #[cfg(target_arch="x86_64")]
         {
             assert!(r.hw.waiting_for_sample());
@@ -1687,7 +1801,9 @@ mod device_tests {
         }
         // 256 samples per input half: four blocks after ~4 x 256 samples.
         for _ in 0..8 {
-            r.hw.spu2.0.advance(256 * 768);
+            let started = r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START != 0;
+            r.hw.spu2_advance(256 * 768);
+            assert_eq!(r.hw.dma_busy, started, "played samples wake a started channel");
             r.run_dma();
         }
         assert_eq!(r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0);

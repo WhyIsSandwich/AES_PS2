@@ -401,6 +401,41 @@ fn ipu_csc_runs_both_dma_channels_and_raises_irq() {
     assert_eq!(b.read32(IPU_CMD + 16) >> 31, 0);
 }
 
+/// The IPU's output moves to RAM in bulk while the decoder has nothing to
+/// do with it (more than 8 quadwords waiting). Moving one quadword per DMA
+/// call must leave the same memory, channel registers, interrupts and
+/// decoder state, also when the channel stops with output left over.
+#[test]
+fn ipu_output_in_bulk_matches_single_quadwords() {
+    let run = |single: bool| {
+        let mut b = dma_bus();
+        let mut s = spr();
+        for (i, x) in b.ram[0x1000..0x1300].iter_mut().enumerate() {
+            *x = (i * 7 % 251) as u8;
+        }
+        // CSC of two macroblocks: 2 x 24 quadwords in, 2 x 64 out.
+        b.write32(IPU_CMD, 0x7000_0002);
+        for (c, a, n) in [(CH_IPU_TO, 0x1000, 48), (CH_IPU_FROM, 0x2000, 100)] {
+            b.dmac.write(CH_BASE[c] + MADR, a);
+            b.dmac.write(CH_BASE[c] + QWC, n);
+            start(&mut b, c, 0);
+        }
+        let moved = if single {
+            std::iter::from_fn(|| Some(b.dma_run(&mut s, 1)).filter(|&n| n != 0)).sum()
+        } else {
+            run_dma(&mut b, &mut s)
+        };
+        let ch = &b.dmac.ch[CH_IPU_FROM];
+        let regs = (ch.chcr, ch.madr, ch.qwc, b.dmac.stat, b.intc.stat);
+        let ctrl = b.read32(IPU_CMD + 16);
+        (moved, regs, ctrl, b.ram[0x2000..0x2800].to_vec())
+    };
+    let bulk = run(false);
+    assert_eq!(bulk.0, 148);
+    assert_eq!(bulk.2 >> 4 & 15, 8, "28 quadwords stay in the IPU, its FIFO shows 8");
+    assert_eq!(bulk, run(true));
+}
+
 #[test]
 fn ipu_intra_macroblock_survives_mid_decode_snapshot() {
     let mut p = Ps2::new();
@@ -427,6 +462,31 @@ fn ipu_fdec_crosses_a_quadword_and_waits_for_data() {
     b.write128(IPU_IN_FIFO, 0x78_56_34);
     assert_eq!(b.read32(IPU_CMD), 0x1234_5678);
     assert_eq!(b.read32(IPU_CMD + 32) & 127, 120);
+}
+
+/// A command can end with fewer than 32 bits left in the IPU (the
+/// bitstream DMA stopped). IPU_TOP is then BUSY but still shows the bits
+/// it has, left-aligned. Contra's movie player tests TOP for a start code
+/// after each macroblock without waiting for BUSY: all-zero data there
+/// read as the end of the slice, the player dropped the rest of it, and
+/// the picture kept a broken band (mostly the top macroblock row).
+#[test]
+fn ipu_top_shows_the_bits_left_when_the_input_runs_dry() {
+    let mut b = dma_bus();
+    b.write32(IPU_CMD, 0);
+    let mut stream = [0u8; 16];
+    stream[12..].copy_from_slice(&[0xC0, 0x12, 0x34, 0x56]);
+    b.write128(IPU_IN_FIFO, u128::from_le_bytes(stream));
+    b.write32(IPU_CMD, 0x4000_003F);
+    // VDEC macroblock_address_increment 33 bits on: code '1' at bit 96.
+    b.write32(IPU_CMD, 0x3000_0021);
+    assert_eq!(b.read32(IPU_CMD + 16) >> 31, 0);
+    assert_eq!(b.read32(IPU_CMD), 0x0001_0001);
+    assert_eq!(b.read32(IPU_CMD + 0x30), 0x8024_68AC, "bits 97..127");
+    assert_eq!(b.read32(IPU_CMD + 0x34), 1 << 31);
+    b.write128(IPU_IN_FIFO, 0x80);
+    assert_eq!(b.read32(IPU_CMD + 0x30), 0x8024_68AD);
+    assert_eq!(b.read32(IPU_CMD + 0x34), 0);
 }
 
 // ---- DMAC transfers --------------------------------------------------------
@@ -501,6 +561,61 @@ fn source_chain_follows_every_tag_id() {
     assert_eq!(ch.asr[0], 0x2030, "call pushed the address after its data");
     assert_eq!(ch.sadr, 7 * 16);
     assert_ne!(b.dmac.stat & (1 << CH_SPR_TO), 0);
+}
+
+#[test]
+fn dma_addresses_in_the_vu_window_reach_vu_memory() {
+    // Measured: Contra: Shattered Soldier's TRAIN mission builds a list in
+    // VU0 data memory and copies it to the scratchpad with toSPR from MADR
+    // 0x1100_4000. The copy came from main RAM at 0x0100_4000 instead, the
+    // game took a pointer out of it and stopped on a TLB miss after the
+    // loading screen.
+    let mut b = dma_bus();
+    let mut s = spr();
+    for i in 0..3 {
+        put_qw(&mut b.vu0.data, 16 * i, data(10 * i));
+        put_qw(&mut b.ram, 0x0100_4000 + 16 * i, [0xDEAD_BEEF; 4]);
+    }
+    b.dmac.write(CH_BASE[CH_SPR_TO] + MADR, 0x1100_4000);
+    b.dmac.write(CH_BASE[CH_SPR_TO] + QWC, 3);
+    b.dmac.write(CH_BASE[CH_SPR_TO] + SADR, 0x100);
+    start(&mut b, CH_SPR_TO, 0);
+    assert_eq!(run_dma(&mut b, &mut s), 3);
+    for i in 0..3 {
+        assert_eq!(get_qw(&s, 0x100 + 16 * i), data(10 * i), "VU0 data quadword {i}");
+    }
+    // fromSPR into VU1 data and micro memory; a micro store is seen by the
+    // decoded program caches.
+    put_qw(&mut s, 0x200, data(70));
+    put_qw(&mut s, 0x210, data(80));
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x1100_C010);
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + QWC, 1);
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + SADR, 0x200);
+    start(&mut b, CH_SPR_FROM, 0);
+    run_dma(&mut b, &mut s);
+    assert_eq!(get_qw(&b.vu1.data, 0x10), data(70));
+    assert_eq!(get_qw(&b.ram, 0x0100_C010), [0; 4], "main RAM untouched");
+    let before = b.micro_gen[1];
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x1100_8020);
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + QWC, 1);
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + SADR, 0x210);
+    start(&mut b, CH_SPR_FROM, 0);
+    run_dma(&mut b, &mut s);
+    assert_eq!(get_qw(&b.vu1.micro, 0x20), data(80));
+    assert!(b.micro_gen[1] > before);
+    // The VIF1 burst path reads VU memory too.
+    for i in 0..4 {
+        put_qw(&mut b.vu1.data, 0x100 + 16 * i, data(100 + 10 * i));
+    }
+    b.dmac.write(CH_BASE[CH_VIF1] + MADR, 0x1100_C100);
+    b.dmac.write(CH_BASE[CH_VIF1] + QWC, 4);
+    start(&mut b, CH_VIF1, CHCR_DIR);
+    assert_eq!(b.dma_run(&mut s, 32), 4);
+    for i in 0..4 {
+        for j in 0..4 {
+            assert_eq!(b.vif1.fifo.pop_front(), Some(100 + 10 * i + j), "VIF1 quadword {i}");
+        }
+    }
 }
 
 #[test]
@@ -1081,6 +1196,67 @@ fn bulk_unpack_matches_single_word_delivery_across_wrap_and_skip() {
                 assert!(fast.vif.idle());
             }
         }
+    }
+}
+
+/// Reads `n` bits from a little-endian word stream at bit `at`.
+fn stream_bits(words: &[u32], at: u32, n: u32) -> u128 {
+    (0..n).fold(0u128, |v, i| {
+        let b = at + i;
+        v | (((words[(b / 32) as usize] >> (b % 32)) & 1) as u128) << i
+    })
+}
+
+#[test]
+fn packed_unpacks_match_the_bit_stream_in_any_delivery() {
+    // Every format, read straight from the FIFO, against a reference that
+    // decodes the bit stream on its own: odd and single-word deliveries,
+    // skipping writes, and the wrap of VU1 memory (base 1019).
+    for vn in 0..4u32 {
+        for vl in 0..4u32 {
+            if vl == 3 && vn != 3 { continue; }
+            for cycle in [0x0101u32, 0x0103, 0x0307] {
+                for usn in [false, true] {
+                    for chunk in [1usize, 7, 64] {
+                        let n = 37u32;
+                        let bits = vector_bits(vn, vl);
+                        let data: Vec<u32> = (0..(bits * n).div_ceil(32))
+                            .map(|w| (w + 1).wrapping_mul(0x9e37_79b9) ^ 0x5a5a_0f0f)
+                            .collect();
+                        let mut r = VifRig::new(1);
+                        r.feed(&[vcode(CMD_STCYCL, 0, cycle),
+                            vcode(0x60 | vn << 2 | vl, n, 1019 | (usn as u32) << 14)]);
+                        for part in data.chunks(chunk) { r.feed(part); }
+                        r.feed(&[vcode(CMD_MARK, 0, 1)]);
+                        assert_eq!(r.vif.mark, 1, "vn{vn} vl{vl} consumed exactly its data");
+                        let (cl, wl) = cycle_regs(cycle);
+                        for k in 0..n {
+                            let want = expand(stream_bits(&data, k * bits, bits), vn, vl, usn);
+                            let addr = (1019 + k / wl * cl + k % wl) & 1023;
+                            assert_eq!(r.qw(addr), want,
+                                "vn{vn} vl{vl} cycle {cycle:04X} usn {usn} chunk {chunk} vector {k}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_moves_whole_quadwords_in_any_delivery() {
+    let words: Vec<u32> = (0..36).collect();
+    let want: Vec<[u32; 4]> = words.chunks(4).map(|q| q.try_into().unwrap()).collect();
+    for chunk in [1usize, 3, 5, 8, 64] {
+        let mut r = VifRig::new(1);
+        r.feed(&[vcode(CMD_DIRECT, 0, 9)]);
+        for part in words.chunks(chunk) {
+            r.feed(part);
+            assert_eq!(r.vif.read(R_NUM) as usize, 9 - r.p2.len(), "chunk {chunk}");
+        }
+        r.feed(&[vcode(CMD_MARK, 0, 3)]);
+        assert_eq!(r.p2.iter().copied().collect::<Vec<_>>(), want, "chunk {chunk}");
+        assert_eq!(r.vif.mark, 3);
     }
 }
 
@@ -2809,4 +2985,19 @@ fn the_ee_sees_iop_ram_while_it_runs() {
     // Outside a slice the RAM is back with the IOP (savestates see it).
     assert!(p.bus.iop_ram.is_empty());
     assert_eq!(p.iop.as_real().unwrap().hw.ram.len(), IOP_RAM_SIZE);
+}
+
+/// The real BIOS stalls before its logo with the 1024-cycle service
+/// interval (measured with SCPH-39001: the EE and the IOP both wait in
+/// their idle loops forever), so a machine running it keeps the 128-cycle
+/// interval it booted with before. The built-in kernel keeps 1024. The
+/// boot itself is checked by `tests/bios.rs` (`shows_the_boot_logo`, needs
+/// a BIOS copy in PS2_BIOS).
+#[test]
+fn a_real_bios_machine_keeps_the_short_service_interval() {
+    let mut p = Ps2::new();
+    assert_eq!(p.quantum(), QUANTUM);
+    p.bios_stem = Some("bios".into());
+    assert_eq!(p.quantum(), BIOS_QUANTUM);
+    assert!(BIOS_QUANTUM < QUANTUM);
 }

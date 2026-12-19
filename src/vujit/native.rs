@@ -24,18 +24,28 @@ pub(super) fn flush(a:&mut Assembler) {
 }
 
 pub(super) fn constants(a:&mut Assembler) {
+    let abs=i32::MAX;
+    let exp=0x7f80_0000;
+    let top=0x7f7f_ffff;
     let bias=(80i32<<24)^i32::MIN;
     let limit=((96i32<<24)-1)^i32::MIN;
-    let abs=i32::MAX;
-    dynasm!(a; .align 16; magnitude:; .i32 abs,abs,abs,abs
-        ; .align 32; bias_vec:; .i32 bias,bias,bias,bias,bias,bias,bias,bias
-        ; limit_vec:; .i32 limit,limit,limit,limit,limit,limit,limit,limit);
+    dynasm!(a; .align 32; magnitude:; .i32 abs,abs,abs,abs,abs,abs,abs,abs
+        ; exponent:; .i32 exp,exp,exp,exp,exp,exp,exp,exp
+        ; bias_vec:; .i32 bias,bias,bias,bias,bias,bias,bias,bias
+        ; limit_vec:; .i32 limit,limit,limit,limit,limit,limit,limit,limit
+        ; zero:; .i32 0,0,0,0
+        ; largest:; .i32 top,top,top,top
+        ; reversed:);
+    // Plain MAC records hold host-order sign / zero lane masks; the MAC
+    // register is their byte with the bits reversed.
+    a.extend((0..=255u8).map(u8::reverse_bits));
 }
 
-// Accept zero and normal operands whose products and sums stay in
-// range. Exceptional lanes use the precise VU arithmetic helper.
-// Check both sources in one vector. Shifting removes the sign and
-// doubles both the magnitude and range endpoints. Zero is also valid.
+// The hot path accepts zero and normal operands whose products and sums
+// stay in range (biased exponents 80..175), checked for both sources in one
+// vector: shifting removes the sign and doubles both the magnitude and the
+// range endpoints. Zero is also valid. Refused pairs try `careful_guard`
+// out of line before the exact helper.
 fn guard(a:&mut Assembler,accumulate:bool) {
     dynasm!(a; vinserti128 ymm3,ymm0,xmm1,1; vpslld ymm3,ymm3,1
         ; vpxor ymm5,ymm5,ymm5; vpcmpeqd ymm4,ymm3,ymm5
@@ -51,11 +61,55 @@ fn guard(a:&mut Assembler,accumulate:bool) {
     }
 }
 
+// Out of line, the host computes in single precision with embedded round
+// toward zero, which is the VU's arithmetic whenever every value is an
+// IEEE normal or zero: denormal operands read as zero of their sign
+// (flushed here), and
+// exponent 255 (an ordinary VU number, Inf / NaN on the host) leaves for
+// the exact helper. XMM0 = fs, XMM1 = ft, XMM2 = ACC; XMM5 marks the lanes
+// where fs or ft is zero. EAX gets the lanes holding exponent 255.
+fn careful_guard(a:&mut Assembler,accumulate:bool) {
+    dynasm!(a; vinserti128 ymm3,ymm0,xmm1,1
+        ; vpand ymm4,ymm3,[>exponent]; vpcmpeqd ymm5,ymm4,[>exponent]);
+    a.extend([0xc5u8,0xfc,0x50,0xc5]); // vmovmskps eax,ymm5
+    dynasm!(a; vpxor ymm5,ymm5,ymm5; vpcmpeqd ymm4,ymm4,ymm5
+        ; vpand ymm4,ymm4,[>magnitude]; vpandn ymm3,ymm4,ymm3
+        ; vpand ymm4,ymm3,[>magnitude]; vpcmpeqd ymm5,ymm4,ymm5
+        ; vmovdqa xmm0,xmm3; vextracti128 xmm1,ymm3,1
+        ; vextracti128 xmm4,ymm5,1; vpor xmm5,xmm5,xmm4);
+    if accumulate {
+        dynasm!(a; vmovdqu xmm2,[rbx+ACC]; vpand xmm4,xmm2,[>exponent]
+            ; vpcmpeqd xmm3,xmm4,[>exponent]);
+        a.extend([0xc5u8,0xf8,0x50,0xd3]); // vmovmskps edx,xmm3
+        dynasm!(a; or eax,edx; vpcmpeqd xmm4,xmm4,[>zero]
+            ; vpand xmm4,xmm4,[>magnitude]; vpandn xmm2,xmm4,xmm2);
+    }
+}
+
+// Lanes of XMM0 the host cannot have computed like the VU, into EAX: a
+// result of the largest host magnitude (round toward zero turns every
+// overflow into it, and the VU continues to exponent 255), a denormal sum
+// (the VU flushes it and raises U), and a zero or denormal product of two
+// non-zero operands (an underflow). XMM1 / XMM3 / XMM4 are scratch.
+fn unexact(a:&mut Assembler,product:bool) {
+    dynasm!(a; vpand xmm1,xmm0,[>exponent]; vpcmpeqd xmm1,xmm1,[>zero]
+        ; vpand xmm3,xmm0,[>magnitude]);
+    if product {
+        dynasm!(a; vpandn xmm1,xmm5,xmm1);
+    } else {
+        dynasm!(a; vpcmpeqd xmm4,xmm3,[>zero]; vpandn xmm1,xmm4,xmm1);
+    }
+    dynasm!(a; vpcmpeqd xmm4,xmm3,[>largest]; vpor xmm1,xmm1,xmm4);
+    a.extend([0xc5u8,0xf8,0x50,0xc1]); // vmovmskps eax,xmm1
+}
+
 type Label = dynasmrt::DynamicLabel;
 
 #[derive(Default)]
 pub(super) struct Exits {
     arithmetic: Vec<(Label,Label,usize)>,
+    // (entry, tail, slow, op, lanes) of the out-of-line careful path.
+    careful: Vec<(Label,Label,Label,Fmac,i32)>,
     budgets: Vec<(Label,i32)>,
 }
 
@@ -63,6 +117,22 @@ impl Exits {
     // Keep exception helpers and precise mid-block budget exits outside
     // the sequential issue path. The native stack frame is still live.
     pub fn emit(self,a:&mut Assembler,pairs:&[MicroPair]) {
+        for (entry,tail,slow,op,lanes) in self.careful {
+            // XMM0 / XMM1 still hold the unflushed sources.
+            let accumulate=matches!(op,Fmac::Madd|Fmac::Msub);
+            dynasm!(a; =>entry);
+            careful_guard(a,accumulate);
+            dynasm!(a; test eax,lanes*17; jnz =>slow);
+            compute_packed(a,op);
+            unexact(a,!matches!(op,Fmac::Add|Fmac::Sub));
+            dynasm!(a; test eax,lanes; jnz =>slow);
+            if accumulate {
+                accumulate_packed(a,op);
+                unexact(a,false);
+                dynasm!(a; test eax,lanes; jnz =>slow);
+            }
+            dynasm!(a; jmp =>tail);
+        }
         for (slow,resume,n) in self.arithmetic {
             dynasm!(a; =>slow; vzeroupper);
             exact(a,&pairs[n],true);
@@ -74,7 +144,18 @@ impl Exits {
     }
 }
 
-fn math(a:&mut Assembler,op:Fmac,mask:u8,slow:Option<Label>) {
+// EVEX packed {rz-sae} leaves host rounding untouched. Round the product
+// independently before adding or subtracting it from ACC.
+fn compute_packed(a:&mut Assembler,op:Fmac) {
+    let opcode=match op { Fmac::Add=>0x58, Fmac::Sub=>0x5c, _=>0x59 };
+    a.extend([0x62u8,0xf1,0x7c,0x78,opcode,0xc1]);
+}
+fn accumulate_packed(a:&mut Assembler,op:Fmac) {
+    let second=if op==Fmac::Madd {0x58} else {0x5c};
+    a.extend([0x62u8,0xf1,0x6c,0x78,second,0xc0]);
+}
+
+fn math(a:&mut Assembler,op:Fmac,mask:u8,slow:Option<Label>,exits:&mut Exits) {
     if !op.flags() {
         // Compare signed integer keys so exponent 255 and -0 keep VU order.
         dynasm!(a; movdqa xmm3,xmm0; psrad xmm3,31; psrld xmm3,1; pxor xmm3,xmm0
@@ -89,16 +170,13 @@ fn math(a:&mut Assembler,op:Fmac,mask:u8,slow:Option<Label>) {
     }
     let lanes=(mask.reverse_bits()>>4) as i32;
     let accumulate=matches!(op,Fmac::Madd|Fmac::Msub);
+    let (careful,tail)=(a.new_dynamic_label(),a.new_dynamic_label());
+    exits.careful.push((careful,tail,slow.unwrap(),op,lanes));
     guard(a,accumulate);
-    dynasm!(a; test eax,lanes*17; jnz =>slow.unwrap());
-    // EVEX packed {rz-sae} leaves host rounding untouched. Round the
-    // product independently before adding or subtracting it from ACC.
-    let opcode=match op { Fmac::Add=>0x58, Fmac::Sub=>0x5c, _=>0x59 };
-    a.extend([0x62u8,0xf1,0x7c,0x78,opcode,0xc1]);
-    if accumulate {
-        let second=if op==Fmac::Madd {0x58} else {0x5c};
-        a.extend([0x62u8,0xf1,0x6c,0x78,second,0xc0]);
-    }
+    dynasm!(a; test eax,lanes*17; jnz =>careful);
+    compute_packed(a,op);
+    if accumulate { accumulate_packed(a,op); }
+    dynasm!(a; =>tail);
     dynasm!(a; vzeroupper; movmskps eax,xmm0; pxor xmm3,xmm3; cmpps xmm3,xmm0,0
         ; movmskps edx,xmm3; shl edx,4; or eax,edx; and eax,lanes*17
         ; mov [rsp+r12+48],r9; mov [rsp+r12+56],rax; add r12,16);
@@ -212,12 +290,25 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
     let flags_due=matches!(lo,Lower::Fc{..}|Lower::Fcget{..}|Lower::Fm{..}
         |Lower::Fs{..}|Lower::Fsset{..});
     deps.reads(a,pair);
+    // FCGET and FMAND / FMEQ / FMOR read the newest flags landed by the
+    // issue clock straight from the issue log when it holds them; the
+    // helper (which also lands Q, so not with a Q operand) otherwise.
+    let inline_read = !matches!(up,Upper::Arith{src:Src::Q,..})
+        && matches!(lo,Lower::Fcget{it}|Lower::Fm{it,..} if it!=0);
     if flags_due {
+        let done=a.new_dynamic_label();
+        if inline_read {
+            let fallback=a.new_dynamic_label();
+            logged_flags(a,lo,fallback);
+            dynasm!(a; jmp =>done; =>fallback);
+        }
         // The helper receives the post-stall issue time in R9. Combining
         // retirement with observation avoids a second pipeline walk.
         let target=observe_flags as *const () as i64;
         dynasm!(a; mov rcx,rbx; lea rdx,[rsp+48]; mov r8,r12; mov rax,QWORD target
             ; call rax; xor r12d,r12d; mov r13,[rbx+CLOCK]; mov r9,r13);
+        if inline_read { flags(a,lo); }
+        dynasm!(a; =>done);
     } else if wait!=0 || matches!(lo,Lower::Mfp{..}) || matches!(up,Upper::Arith{src:Src::Q,..}) {
         let sync=sync as *const () as i64;
         dynasm!(a; mov rcx,rbx; mov rdx,r9; mov r8d,wait; mov rax,QWORD sync
@@ -285,17 +376,17 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
                 Src::Bc(c)=>dynasm!(a; movdqu xmm1,[rbx+vf(ft)]; pshufd xmm1,xmm1,(c*85) as i8),
                 _=>dynasm!(a; movdqu xmm1,[rbx+vf(ft)]),
             }
-            if simd || !op.flags() {math(a,op,dest,slow);}
+            if simd || !op.flags() {math(a,op,dest,slow,exits);}
             ((!acc).then_some(fd),dest)
         }
         Upper::Opmula{fs,ft}|Upper::Opmsub{fs,ft,..}=>{
             dynasm!(a; movdqu xmm0,[rbx+vf(fs)]; movdqu xmm1,[rbx+vf(ft)]
                 ; pshufd xmm0,xmm0,9; pshufd xmm1,xmm1,18);
             if let Upper::Opmsub{fd,..}=up {
-                if simd { math(a,Fmac::Msub,14,slow); }
+                if simd { math(a,Fmac::Msub,14,slow,exits); }
                 (Some(fd),14)
             } else {
-                if simd { math(a,Fmac::Mul,14,slow); }
+                if simd { math(a,Fmac::Mul,14,slow,exits); }
                 (None,14)
             }
         }
@@ -403,7 +494,9 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
             let bits=if data_mask==255 && matches!(lo,Lower::Xtop{..}) {0i16} else {data_mask as i16};
             if it!=0 {dynasm!(a; mov ax,[rbx+at]; and ax,bits; mov [rbx+vi(it)],ax);}
         }
-        Lower::Fc{..}|Lower::Fcget{..}|Lower::Fs{..}|Lower::Fsset{..}|Lower::Fm{..}=>flags(a,lo),
+        Lower::Fc{..}|Lower::Fcget{..}|Lower::Fs{..}|Lower::Fsset{..}|Lower::Fm{..}=>{
+            if !inline_read { flags(a,lo); }
+        }
         // Already emitted by the caller before entering the vector pipe.
         Lower::Sq{..}|Lower::Sqi{..}|Lower::Sqd{..}|Lower::Iaddiu{..}|
         Lower::Isubiu{..}|Lower::Iaddi{..}|Lower::Ialu{..}=>unreachable!(),
@@ -454,6 +547,49 @@ extern "win64" fn elementary(v:&mut Vu,pair:&MicroPair) {
 extern "win64" fn kick(v:&Vu,pair:&MicroPair,h:&mut Vu1Host) {
     use aruanps2_vu::VuHost;
     if let Lower::Xgkick{is}=pair.pipes().1 { h.xgkick(&v.data,v.vi[is as usize]&1023); }
+}
+
+// Issue log records: [rsp+48+i] issue clock, [rsp+56+i] masks. A record
+// has landed when issue + 4 <= R9; records are in issue order. MAC records
+// are plain sign / zero masks (< 256) or full MAC values (bit 16); CLIP
+// records have bit 8 without bit 16 (issue + 4 is compared, so a clock
+// below 4 cannot wrap). Jumps to `fallback` when the log does
+// not hold the answer (it lies in the queue or the registers).
+fn logged_flags(a:&mut Assembler,lo:Lower,fallback:Label) {
+    let (top,found)=(a.new_dynamic_label(),a.new_dynamic_label());
+    dynasm!(a; mov rcx,r12);
+    match lo {
+        Lower::Fm{it,is,op,..}=>{
+            let exact=a.new_dynamic_label();
+            dynasm!(a; =>top; test rcx,rcx; jz =>fallback; sub rcx,16
+                ; mov r10,[rsp+rcx+48]; add r10,4; cmp r10,r9; ja =>top
+                ; mov rax,[rsp+rcx+56]; bt eax,16; jc =>exact
+                ; cmp eax,256; jae =>top
+                ; lea rdx,[>reversed]; movzx eax,BYTE [rdx+rax]; jmp =>found
+                ; =>exact; and eax,0xffff; =>found
+                ; movzx edx,WORD [rbx+vi(is)]);
+            use aruanps2_vu::decode::FlOp;
+            match op {
+                FlOp::Eq=>dynasm!(a; cmp eax,edx; sete al; movzx eax,al),
+                FlOp::And=>dynasm!(a; and eax,edx),
+                FlOp::Or=>dynasm!(a; or eax,edx),
+            }
+            dynasm!(a; mov [rbx+vi(it)],ax);
+        }
+        Lower::Fcget{it}=>{
+            // The two newest landed judgements, newest in bits 5-0.
+            let second=a.new_dynamic_label();
+            dynasm!(a; xor r11d,r11d
+                ; =>top; test rcx,rcx; jz =>fallback; sub rcx,16
+                ; mov r10,[rsp+rcx+48]; add r10,4; cmp r10,r9; ja =>top
+                ; mov rax,[rsp+rcx+56]; mov edx,eax; and edx,0x10100; cmp edx,0x100; jne =>top
+                ; and eax,63; test r11d,r11d; jnz =>second
+                ; lea r11d,[rax+64]; jmp =>top
+                ; =>second; shl eax,6; and r11d,63; or eax,r11d; =>found
+                ; mov [rbx+vi(it)],ax);
+        }
+        _=>unreachable!(),
+    }
 }
 
 fn flags(a:&mut Assembler,lo:Lower) {

@@ -453,6 +453,13 @@ impl Ee {
                 || self.fdiv_reg >= 32 || dependencies & (1 << self.fdiv_reg) == 0)
     }
 
+    /// COP0 instructions are allowed (kernel mode or Status.CU0): native
+    /// blocks holding CACHE run only then.
+    #[inline]
+    pub fn native_cop0_usable(&self) -> bool {
+        self.cop0_usable()
+    }
+
     /// Only issue unit-cost native FPU transfers when no divider result is pending.
     #[inline]
     pub fn block_fpu_ready(&self) -> bool {
@@ -572,6 +579,15 @@ impl Ee {
                 16 if word == 0x42000018 => {
                     self.eret();
                     self.tick(1, Some((Op::Eret, false)));
+                    return true;
+                }
+                // EI / DI: an enabled interrupt is taken before the next
+                // block, whose budget checks the pending lines again.
+                16 if word == 0x42000038 || word == 0x42000039 => {
+                    let (on, op) = if word & 1 == 0 { (true, Op::Ei) } else { (false, Op::Di) };
+                    self.set_eie(on);
+                    self.r.jump(next);
+                    self.tick(1, Some((op, false)));
                     return true;
                 }
                 // A BC0 polling loop sees the same DMA condition until the

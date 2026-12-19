@@ -547,7 +547,7 @@ impl Bus {
         })
     }
 
-    fn vu_read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
+    pub(crate) fn vu_read<const N: usize>(&mut self, addr: u32) -> [u8; N] {
         let mut b = [0u8; N];
         if let Some((m, o, _)) = self.vu_mem(addr) {
             b.copy_from_slice(&m[o..o + N]);
@@ -555,7 +555,7 @@ impl Bus {
         b
     }
 
-    fn vu_write(&mut self, addr: u32, v: &[u8]) {
+    pub(crate) fn vu_write(&mut self, addr: u32, v: &[u8]) {
         let mut unit = None;
         if let Some((m, o, code)) = self.vu_mem(addr) {
             m[o..o + v.len()].copy_from_slice(v);

@@ -604,6 +604,7 @@ impl GsGpu {
 
     /// Native memory into every sample plane.
     fn expand(&mut self) {
+        self.rec.forget_hi();
         if self.k == 1 {
             return;
         }

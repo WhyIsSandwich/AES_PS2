@@ -38,6 +38,10 @@ pub const F_ANCHOR_U: u32 = 1;
 pub const F_ANCHOR_V: u32 = 2;
 pub const F_MIRROR_U: u32 = 4;
 pub const F_MIRROR_V: u32 = 8;
+/// The texture holds only native texels (every sample plane alike):
+/// bilinear filtering at k x blends neighbouring native texels, not the
+/// identical copies of one texel in its sample planes.
+pub const F_NATIVE_TEX: u32 = 16;
 
 /// Kernel an op runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +78,11 @@ impl Pages {
     pub fn add(&mut self, o: &Pages) {
         for (a, b) in self.0.iter_mut().zip(o.0.iter()) {
             *a |= b;
+        }
+    }
+    pub fn remove(&mut self, o: &Pages) {
+        for (a, b) in self.0.iter_mut().zip(o.0.iter()) {
+            *a &= !b;
         }
     }
 }
@@ -200,6 +209,9 @@ pub struct Recorder {
     bwrites: Pages,
     bf: Pages,
     bz: Pages,
+    /// Pages drawn at k x since their last native write (upload, copy of
+    /// native data, expand): their sample planes differ.
+    hi: Pages,
     // Binning scratch.
     count: Vec<u32>,
     fill: Vec<u32>,
@@ -303,6 +315,7 @@ impl Recorder {
             bwrites: Pages::default(),
             bf: Pages::default(),
             bz: Pages::default(),
+            hi: Pages::default(),
             count: vec![0; TILES_SIDE * TILES_SIDE],
             fill: vec![0; TILES_SIDE * TILES_SIDE],
             touched: Vec::new(),
@@ -316,6 +329,7 @@ impl Recorder {
     pub fn reset_from(&mut self, gs: &Gs) {
         self.last_load = None;
         self.xfer = None;
+        self.forget_hi();
         let t: &Transfer = &gs.xfer;
         if t.dir == XFER_HOST_TO_LOCAL {
             let mut r = XferRec {
@@ -343,6 +357,11 @@ impl Recorder {
             }
             self.xfer = Some(r);
         }
+    }
+
+    /// Every sample plane was just filled from native memory.
+    pub fn forget_hi(&mut self) {
+        self.hi = Pages::default();
     }
 
     /// Start a submit at scale `k`.
@@ -742,7 +761,12 @@ impl Recorder {
         w[0] = p.kind;
         w[1] = ctx;
         w[2] = self.clut_slot;
-        w[3] = Self::anchors(p);
+        // Decided before this primitive's own writes: it samples memory
+        // as earlier batches left it (feedback flushes the batch).
+        let native_tex = p.ctx.attr.tme && !inf.tpages.hits(&self.hi);
+        w[3] = Self::anchors(p) | if native_tex { F_NATIVE_TEX } else { 0 };
+        self.hi.add(&inf.fpages);
+        self.hi.add(&inf.zpages);
         for (i, x) in v.iter().enumerate() {
             let b = 4 + i * 10;
             w[b] = x.x as u32;
@@ -871,6 +895,13 @@ impl Recorder {
             p.dsay + h - 1,
         );
         let serial = sp.hits(&dp) || w > 2048 || h > 2048;
+        // Every sample plane is copied: the destination inherits the
+        // source's planes (page granularity).
+        if sp.hits(&self.hi) {
+            self.hi.add(&dp);
+        } else {
+            self.hi.remove(&dp);
+        }
         let n = w * h;
         let op = Op {
             kernel: Kernel::Copy,
@@ -952,6 +983,7 @@ impl Recorder {
                 groups: if serial { 1 } else { avail.div_ceil(64) },
             };
             self.pre_op(op, &Pages::default(), &wp);
+            self.hi.remove(&wp);
             // Drop the consumed words.
             let drop = (used / 32) as usize;
             x.words.drain(..drop);

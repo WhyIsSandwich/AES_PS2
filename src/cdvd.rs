@@ -156,10 +156,18 @@ pub struct CdvdSetup {
 // Region-free startup can pair two different logo pitches. Detect the
 // source by correlation between neighbouring scanlines. Copy encoded
 // samples without modifying the image, drive key or DVD sector headers.
-fn adapt_logo_sector(d: &mut Disc, pal: bool, sector: usize, out: &mut [u8]) {
+// An image dumped without the system area (all twelve sectors zero) has
+// no logo: serve the stored value of a pressed disc's empty logo pixel,
+// `blank` (the byte the transfer mask turns into 0), so the firmware
+// draws the background instead of a flat grey box.
+fn adapt_logo_sector(d: &mut Disc, pal: bool, blank: u8, sector: usize, out: &mut [u8]) {
     let mut image = [0u8; 12 * 2048];
     for (n, chunk) in image.chunks_exact_mut(2048).enumerate() {
         if d.read_sector(n as u32, chunk.try_into().unwrap()).is_err() { return; }
+    }
+    if image.iter().all(|&b| b == 0) {
+        out.fill(blank);
+        return;
     }
     fit_logo(&image, pal, sector, out);
 }
@@ -706,13 +714,14 @@ impl Cdvd {
                             self.error = READ_ERROR_RANGE;
                         }
                     }
+                    let control = self.regs[0x3a];
                     if self.boot_phase == 2 && lba < 12 && (dvd || size == 2048)
                         && let Some(d) = disc.as_deref_mut()
                     {
                         let start = if dvd { 12 } else { 0 };
-                        adapt_logo_sector(d, self.pal_firmware, lba as usize, &mut buf[start..start+2048]);
+                        let blank = if control & 1 != 0 { self.regs[0x24] } else { 0 };
+                        adapt_logo_sector(d, self.pal_firmware, blank, lba as usize, &mut buf[start..start+2048]);
                     }
-                    let control = self.regs[0x3a];
                     if control != 0 {
                         for x in &mut buf {
                             if control & 1 != 0 { *x ^= self.regs[0x24]; }
@@ -1363,6 +1372,47 @@ mod tests {
             for row in out.chunks_exact(dst) {
                 assert_eq!(row, &out[..dst]);
             }
+        }
+    }
+
+    #[test]
+    fn an_image_without_a_logo_reads_as_an_empty_logo() {
+        // Virtua Fighter 4 Evolution's image has zeros in sectors 0-11:
+        // the transfer mask turned them into a flat grey box drawn over
+        // the BIOS's own "PlayStation 2" animation.
+        let iso = temp_iso(
+            "cdvd-nologo",
+            &[("SYSTEM.CNF", b"BOOT2 = cdrom0:\\SLUS_206.16;1\r\nVMODE = NTSC\r\n".to_vec())],
+        );
+        let mut d = Disc::open(&iso.path).unwrap();
+        let mut cd = cdvd();
+        cd.advance(0, Some(&mut d));
+        for b in [0, 0, 0, 75, 0, 0, 0] {
+            cd.write8(R_NSTAT, b, 0, None);
+        }
+        cd.write8(R_NCMD, 0x0c, 0, Some(&mut d));
+        cd.advance(QUICK_CYCLES, Some(&mut d));
+        assert_ne!(cd.regs[0x24], 0, "the disc's mask byte");
+        // Mask and rotate on, as the firmware sets them for the logo.
+        cd.write8(0x3a, 0x23, QUICK_CYCLES, None);
+        for b in [0u8, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0] {
+            cd.write8(R_NSTAT, b, QUICK_CYCLES, None);
+        }
+        cd.write8(R_NCMD, N_READ_CD, QUICK_CYCLES, Some(&mut d));
+        cd.advance(IOP_HZ, Some(&mut d));
+        let w = cd.dma_take(12 * 512).expect("the twelve logo sectors");
+        assert!(w.iter().all(|&x| x == 0), "empty logo pixels decode to 0");
+        // After the logo request the same sectors read as the image's
+        // bytes, masked.
+        for (n, lba) in [12u8, 0].into_iter().enumerate() {
+            let now = (n as u64 + 1) * IOP_HZ;
+            for b in [lba, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0] {
+                cd.write8(R_NSTAT, b, now, None);
+            }
+            cd.write8(R_NCMD, N_READ_CD, now, Some(&mut d));
+            cd.advance(now + IOP_HZ / 2, Some(&mut d));
+            let w = cd.dma_take(512).unwrap();
+            assert!(w.iter().all(|&x| x != 0), "sector {lba}");
         }
     }
 

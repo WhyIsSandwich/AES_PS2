@@ -1218,6 +1218,65 @@ fn dmacman_slices_start_the_channel() {
     assert_eq!(ch.madr, 0x5000 + 4 * 0x20);
 }
 
+/// Regression: intrman numbers DMA channels 7-12 from 0x28 (0x27 is the
+/// DMA bus error, ps2sdk `intrman.h`). Contra's disc LIBSD registered its
+/// SPU2 core 1 transfer handler on 0x28 and enabled 0x28: the kernel took
+/// that for channel 8, so the channel 7 completion was never flagged nor
+/// handled, its sound thread waited for the transfer forever and the
+/// game sat on "NOW LOADING...".
+#[test]
+fn dma_channel_7_completion_reaches_the_handler_of_line_0x28() {
+    for ch in 0..13 {
+        assert_eq!(intr_line_dma(dma_intr_line(ch)), Some(ch));
+    }
+    assert_eq!(dma_intr_line(4), 0x24);
+    assert_eq!(dma_intr_line(7), 0x28);
+    assert_eq!(dma_intr_line(12), 0x2D);
+    assert_eq!(intr_line_dma(0x27), None, "bus error line");
+    let mut a = Asm::new();
+    a.imports("intrman", &[REGISTER_INTR, ENABLE_INTR]);
+    a.imports("dmacman", &[28, 32]);
+    let append = emit_append(&mut a);
+    let handler = a.at();
+    a.prologue();
+    a.jal(append);
+    a.li(V0, 1);
+    a.epilogue();
+    let entry = a.at();
+    a.prologue();
+    a.addiu(SP, SP, -32);
+    for (line, arg) in [(0x27, 0x27), (0x28, 0x77)] {
+        a.li(A0, line);
+        a.li(A1, 1);
+        a.la(A2, handler);
+        a.li(A3, arg);
+        a.call("intrman", REGISTER_INTR);
+        a.li(A0, line);
+        a.call("intrman", ENABLE_INTR);
+    }
+    // SPU2 core 1 (channel 7): 2 blocks of 0x10 words from 0x5000.
+    a.li(A0, crate::iop_bus::IOP_CH_SPU1 as u32);
+    a.li(A1, 0x5000);
+    a.li(A2, 0x10);
+    a.li(A3, 2);
+    a.li(T0, 1);
+    a.sw(T0, SP, 16);
+    a.call("dmacman", 28);
+    a.li(A0, crate::iop_bus::IOP_CH_SPU1 as u32);
+    a.call("dmacman", 32);
+    a.addiu(SP, SP, 32);
+    a.li(V0, 0);
+    a.epilogue();
+    let mut r = Rig::new();
+    let id = r.start(&a.irx("dma7", entry));
+    r.run(20_000);
+    let d = &r.k.iop.hw.dma;
+    assert_eq!(d.ch[crate::iop_bus::IOP_CH_SPU1].chcr & crate::iop_bus::IOP_CHCR_START, 0, "channel 7 ran");
+    assert_ne!(d.dicr2 & 1 << 16, 0, "EnableIntr(0x28) enables channel 7");
+    assert_eq!(d.dicr2 & 1 << 17, 0, "not channel 8");
+    assert_eq!(r.log(id), vec![0x77], "the handler of 0x28 ran once, the bus error one never");
+}
+
 /// A plain image of `sectors` 2048-byte sectors (sector n filled with n).
 fn temp_disc(name: &str, sectors: u32) -> crate::disc::Disc {
     let dir = std::env::temp_dir().join(format!("aruanps2-iopk-{}-{name}", std::process::id()));
@@ -1716,7 +1775,8 @@ fn mcserv_reports_a_formatted_ps2_card_over_sif() {
     assert_eq!(ee_bytes(&r, 0x30_0000, 4), [0; 4]);
     call(&mut r, sd, 1, &[0,0,0,1,1,1,0,0x310000], 4);
     r.run(RPC_LATENCY + 300);
-    assert_eq!(ee_bytes(&r, 0x30_0000, 4), [0; 4]);
+    // libmc.h: the first call sees a newly inserted formatted card (-1).
+    assert_eq!(ee_bytes(&r, 0x30_0000, 4), (-1i32).to_le_bytes());
     let info = ee_bytes(&r, 0x310000, 148);
     assert_eq!(info[0], 2);
     assert!(u32::from_le_bytes(info[4..8].try_into().unwrap()) > 8000);

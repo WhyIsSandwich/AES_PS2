@@ -146,6 +146,85 @@ pub const ALARM_LINE_CYCLES: u64 = 18_743;
 /// down to 16 bytes.
 pub const MAIN_PRIORITY: u32 = 0;
 pub const MAX_THREADS: usize = 256;
+
+/// The thread slots by id. Occupied slots are tracked in a bitmask, so
+/// the scheduler's scans visit live threads only, in id order (the same
+/// order and tie-breaking as a scan of every slot).
+#[derive(Clone)]
+pub struct ThreadTable {
+    slots: Vec<Option<Thread>>,
+    live: [u64; MAX_THREADS / 64],
+}
+
+impl Default for ThreadTable {
+    fn default() -> Self {
+        Self { slots: vec![None; MAX_THREADS], live: [0; MAX_THREADS / 64] }
+    }
+}
+
+impl ThreadTable {
+    pub fn get(&self, id: usize) -> Option<&Thread> {
+        self.slots.get(id).and_then(|t| t.as_ref())
+    }
+
+    pub fn get_mut(&mut self, id: usize) -> Option<&mut Thread> {
+        self.slots.get_mut(id).and_then(|t| t.as_mut())
+    }
+
+    pub fn put(&mut self, id: usize, t: Thread) {
+        self.slots[id] = Some(t);
+        self.live[id / 64] |= 1 << (id % 64);
+    }
+
+    pub fn remove(&mut self, id: usize) {
+        if id < MAX_THREADS {
+            self.slots[id] = None;
+            self.live[id / 64] &= !(1 << (id % 64));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The first free id at or above `from`.
+    pub fn free_from(&self, from: usize) -> Option<usize> {
+        (from..MAX_THREADS).find(|&i| self.live[i / 64] & (1 << (i % 64)) == 0)
+    }
+
+    /// Occupied ids, ascending.
+    pub fn ids(&self) -> LiveIds {
+        LiveIds { live: self.live, word: 0 }
+    }
+
+    /// Live threads with their ids, ascending.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &Thread)> {
+        self.ids().map(|i| (i, self.slots[i].as_ref().unwrap()))
+    }
+}
+
+/// The ids of a [`ThreadTable`]'s occupied slots, ascending: a plain loop
+/// over the bitmask words (the scheduler scans them on every yield).
+pub struct LiveIds {
+    live: [u64; MAX_THREADS / 64],
+    word: usize,
+}
+
+impl Iterator for LiveIds {
+    type Item = usize;
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        while self.word < self.live.len() {
+            let bits = self.live[self.word];
+            if bits != 0 {
+                self.live[self.word] = bits & (bits - 1);
+                return Some(self.word * 64 + bits.trailing_zeros() as usize);
+            }
+            self.word += 1;
+        }
+        None
+    }
+}
 pub const MAX_SEMAS: usize = 256;
 /// Assumption: a handler returning a negative value ends the chain of
 /// handlers for that cause (the others still run otherwise).
@@ -307,6 +386,19 @@ impl Ctx {
             status: cpu.cop0[reg::STATUS] & !(status::EXL | status::ERL),
         }
     }
+    /// [`Ctx::take`] written in place: a thread switch saves straight
+    /// into the thread's own context, without a temporary copy.
+    pub fn store(&mut self, cpu: &EeRegs, pc: u32) {
+        self.gpr = cpu.gpr;
+        self.hi = cpu.hi;
+        self.lo = cpu.lo;
+        self.sa = cpu.sa;
+        self.pc = pc;
+        self.fpr = cpu.fpr;
+        self.acc = cpu.acc;
+        self.fcr31 = cpu.fcr31;
+        self.status = cpu.cop0[reg::STATUS] & !(status::EXL | status::ERL);
+    }
     pub fn put(&self, cpu: &mut EeRegs) {
         cpu.gpr = self.gpr;
         cpu.gpr[0] = 0;
@@ -456,7 +548,7 @@ pub struct SifList {
 
 #[derive(Clone)]
 pub struct Kernel {
-    pub threads: Vec<Option<Thread>>,
+    pub threads: ThreadTable,
     pub current: Option<usize>,
     pub seq: u64,
     pub semas: Vec<Option<Sema>>,
@@ -509,7 +601,7 @@ fn neg1() -> u128 {
 impl Kernel {
     pub fn new() -> Kernel {
         Kernel {
-            threads: vec![None; MAX_THREADS],
+            threads: ThreadTable::default(),
             current: None,
             seq: 0,
             semas: vec![None; MAX_SEMAS],
@@ -584,7 +676,7 @@ impl Kernel {
         gp: u32,
         args: Vec<String>,
     ) {
-        self.threads = vec![None; MAX_THREADS];
+        self.threads.clear();
         self.intc.clear();
         self.dmac.clear();
         self.alarms.clear();
@@ -601,7 +693,7 @@ impl Kernel {
         ctx.gpr[29] = (MEM_SIZE - 0x10) as u128;
         ctx.gpr[31] = K_RET_THREAD as u128;
         self.seq += 1;
-        self.threads[1] = Some(Thread {
+        self.threads.put(1, Thread {
             status: THS_RUN,
             func: entry,
             stack: MEM_SIZE - 0x10_000,
@@ -687,7 +779,7 @@ impl Kernel {
     // ---- scheduling -------------------------------------------------------
 
     fn thread(&mut self, id: u32) -> Option<&mut Thread> {
-        self.threads.get_mut(id as usize).and_then(|t| t.as_mut())
+        self.threads.get_mut(id as usize)
     }
 
     /// The thread id a call means (0 = the calling thread).
@@ -703,7 +795,7 @@ impl Kernel {
     /// of its priority's queue.
     fn make_ready(&mut self, id: usize) {
         self.seq += 1;
-        if let Some(t) = self.threads[id].as_mut() {
+        if let Some(t) = self.threads.get_mut(id) {
             t.status = if t.status & THS_SUSPEND != 0 {
                 THS_SUSPEND
             } else {
@@ -719,8 +811,7 @@ impl Kernel {
     /// best (lowest) priority, earliest in its queue.
     pub fn pick(&self) -> Option<usize> {
         let mut best: Option<(u32, u64, usize)> = None;
-        for (i, t) in self.threads.iter().enumerate() {
-            let Some(t) = t else { continue };
+        for (i, t) in self.threads.iter() {
             if t.status != THS_READY && t.status != THS_RUN {
                 continue;
             }
@@ -737,13 +828,18 @@ impl Kernel {
     /// resume); it is saved into that thread first.
     fn schedule(&mut self, cpu: &mut EeRegs) {
         let next = self.pick();
+        self.switch_to(cpu, next);
+    }
+
+    /// [`Kernel::schedule`] with the pick already made.
+    fn switch_to(&mut self, cpu: &mut EeRegs, next: Option<usize>) {
         if next == self.current && next.is_some() {
             return;
         }
         if let Some(cur) = self.current
-            && let Some(t) = self.threads[cur].as_mut()
+            && let Some(t) = self.threads.get_mut(cur)
         {
-            t.ctx = Ctx::take(cpu, cpu.pc);
+            t.ctx.store(cpu, cpu.pc);
             if t.status == THS_RUN {
                 t.status = THS_READY;
             }
@@ -751,7 +847,7 @@ impl Kernel {
         self.current = next;
         match next {
             Some(n) => {
-                let t = self.threads[n].as_mut().unwrap();
+                let t = self.threads.get_mut(n).unwrap();
                 t.status = THS_RUN;
                 t.ctx.put(cpu);
             }
@@ -1002,6 +1098,90 @@ impl Kernel {
 
     // ---- syscalls ---------------------------------------------------------
 
+    /// RotateThreadReadyQueue: the first ready / running thread of `prio`
+    /// goes to the back of its priority's queue.
+    fn rotate(&mut self, prio: u32) {
+        self.seq += 1;
+        let seq = self.seq;
+        let first = self
+            .threads
+            .iter()
+            .filter(|(_, t)| t.prio == prio && (t.status == THS_READY || t.status == THS_RUN))
+            .min_by_key(|(_, t)| t.seq)
+            .map(|(i, _)| i);
+        if let Some(i) = first {
+            self.threads.get_mut(i).unwrap().seq = seq;
+        }
+    }
+
+    /// [`Kernel::rotate`] followed by [`Kernel::pick`], in one scan of the
+    /// threads. The rotation moves one thread back, so the pick is the
+    /// best ready thread unless that was the moved one; then it is the
+    /// better of the second best and the moved thread with its new place.
+    fn rotate_and_pick(&mut self, prio: u32) -> Option<usize> {
+        self.seq += 1;
+        let seq = self.seq;
+        let mut best: Option<(u32, u64, usize)> = None;
+        let mut second: Option<(u32, u64, usize)> = None;
+        let mut first: Option<(u64, usize)> = None;
+        for (i, t) in self.threads.iter() {
+            if t.status != THS_READY && t.status != THS_RUN {
+                continue;
+            }
+            let k = (t.prio, t.seq, i);
+            if best.is_none_or(|b| k < b) {
+                second = best;
+                best = Some(k);
+            } else if second.is_none_or(|s| k < s) {
+                second = Some(k);
+            }
+            if t.prio == prio && first.is_none_or(|(s, _)| t.seq < s) {
+                first = Some((t.seq, i));
+            }
+        }
+        let Some((_, moved)) = first else {
+            return best.map(|b| b.2);
+        };
+        self.threads.get_mut(moved).unwrap().seq = seq;
+        match best {
+            Some(b) if b.2 == moved => {
+                let back = (prio, seq, moved);
+                Some(second.map_or(back, |s| s.min(back)).2)
+            }
+            b => b.map(|b| b.2),
+        }
+    }
+
+    /// RotateThreadReadyQueue (and its interrupt variant), the call
+    /// waiting threads yield with: measured, movie players make tens of
+    /// thousands per field. Served here with the same steps as
+    /// [`Kernel::exception`] followed by [`Kernel::syscall`], without the
+    /// general path's large frames. False = not such a call (or a game
+    /// installed its own handler for it): take the general path.
+    #[inline(never)]
+    fn quick_yield(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
+        let n = (cpu.gpr32(3) as i32).unsigned_abs();
+        if (cpu.cop0[reg::CAUSE] & cause::EXCCODE) >> 2 != cause::SYS
+            || !(n == 0x2B || n == 0x2C)
+            || self.trace
+            || bus.read32(K_SYSTAB + 4 * n) != 0
+        {
+            return false;
+        }
+        self.syscalls += 1;
+        cpu.cop0[reg::STATUS] &= !status::EXL;
+        cpu.jump(cpu.cop0[reg::EPC].wrapping_add(4));
+        let prio = cpu.gpr32(4);
+        Self::ret(cpu, 0);
+        if self.irq.is_none() {
+            let next = self.rotate_and_pick(prio);
+            self.switch_to(cpu, next);
+        } else {
+            self.rotate(prio);
+        }
+        true
+    }
+
     fn exception(&mut self, cpu: &mut EeRegs, bus: &mut Bus) {
         let code = (cpu.cop0[reg::CAUSE] & cause::EXCCODE) >> 2;
         let epc = cpu.cop0[reg::EPC];
@@ -1223,7 +1403,7 @@ impl Kernel {
             0x20 => self.create_thread(bus, a[0]),
             0x21 => match self.thread(a[0]) {
                 Some(t) if t.status == THS_DORMANT => {
-                    self.threads[a[0] as usize] = None;
+                    self.threads.remove(a[0] as usize);
                     0
                 }
                 _ => -1,
@@ -1257,8 +1437,8 @@ impl Kernel {
                 } else {
                     if let Some(cur) = self.current {
                         if n == 0x24 {
-                            self.threads[cur] = None;
-                        } else if let Some(t) = self.threads[cur].as_mut() {
+                            self.threads.remove(cur);
+                        } else if let Some(t) = self.threads.get_mut(cur) {
                             t.status = THS_DORMANT;
                         }
                         self.current = None;
@@ -1298,23 +1478,7 @@ impl Kernel {
                 }
             }
             0x2B | 0x2C => {
-                let prio = a[0];
-                self.seq += 1;
-                let seq = self.seq;
-                // The first thread of that priority goes to the back.
-                let first = self
-                    .threads
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, t)| t.as_ref().map(|t| (i, t)))
-                    .filter(|(_, t)| {
-                        t.prio == prio && (t.status == THS_READY || t.status == THS_RUN)
-                    })
-                    .min_by_key(|(_, t)| t.seq)
-                    .map(|(i, _)| i);
-                if let Some(i) = first {
-                    self.threads[i].as_mut().unwrap().seq = seq;
-                }
+                self.rotate(a[0]);
                 resched = true;
                 0
             }
@@ -1361,7 +1525,7 @@ impl Kernel {
             }
             0x32 => {
                 let cur = self.current.unwrap_or(0);
-                match self.threads.get_mut(cur).and_then(|t| t.as_mut()) {
+                match self.threads.get_mut(cur) {
                     Some(t) if !in_irq => {
                         if t.wakeups > 0 {
                             t.wakeups -= 1;
@@ -1429,7 +1593,7 @@ impl Kernel {
             0x3D => {
                 let end = if a[1] as i32 == -1 {
                     self.current
-                        .and_then(|c| self.threads[c].as_ref())
+                        .and_then(|c| self.threads.get(c))
                         .map(|t| t.stack)
                         .unwrap_or(MEM_SIZE)
                 } else {
@@ -1462,8 +1626,8 @@ impl Kernel {
                     -1
                 } else {
                     self.semas[id as usize] = None;
-                    for i in 0..MAX_THREADS {
-                        if let Some(t) = self.threads[i].as_mut()
+                    for i in self.threads.ids() {
+                        if let Some(t) = self.threads.get_mut(i)
                             && t.status & THS_WAIT != 0
                             && t.wait == TSW_SEMA
                             && t.wait_id == id
@@ -1485,8 +1649,6 @@ impl Kernel {
                     let waiter = self
                         .threads
                         .iter()
-                        .enumerate()
-                        .filter_map(|(i, t)| t.as_ref().map(|t| (i, t)))
                         .filter(|(_, t)| {
                             t.status & THS_WAIT != 0 && t.wait == TSW_SEMA && t.wait_id == id
                         })
@@ -1521,7 +1683,7 @@ impl Kernel {
                         let cur = cur.unwrap();
                         self.seq += 1;
                         let seq = self.seq;
-                        let t = self.threads[cur].as_mut().unwrap();
+                        let t = self.threads.get_mut(cur).unwrap();
                         t.status = THS_WAIT;
                         t.wait = TSW_SEMA;
                         t.wait_id = id;
@@ -1544,7 +1706,7 @@ impl Kernel {
                 let waiting = self
                     .threads
                     .iter()
-                    .flatten()
+                    .map(|(_, t)| t)
                     .filter(|t| t.status & THS_WAIT != 0 && t.wait == TSW_SEMA && t.wait_id == id)
                     .count() as u32;
                 match self.sema(id).cloned() {
@@ -1675,9 +1837,9 @@ impl Kernel {
     /// return): save it and run something else.
     fn current_blocks(&mut self, cpu: &mut EeRegs) {
         if let Some(cur) = self.current
-            && let Some(t) = self.threads[cur].as_mut()
+            && let Some(t) = self.threads.get_mut(cur)
         {
-            t.ctx = Ctx::take(cpu, cpu.pc);
+            t.ctx.store(cpu, cpu.pc);
         }
         self.current = None;
         self.schedule(cpu);
@@ -1689,11 +1851,11 @@ impl Kernel {
 
     fn create_thread(&mut self, bus: &mut Bus, p: u32) -> i32 {
         let f: Vec<u32> = (0..9).map(|i| Self::rd32(bus, p + 4 * i)).collect();
-        let Some(id) = (2..MAX_THREADS).find(|&i| self.threads[i].is_none()) else {
+        let Some(id) = self.threads.free_from(2) else {
             return -1;
         };
         let prio = f[5].min(127);
-        self.threads[id] = Some(Thread {
+        self.threads.put(id, Thread {
             status: THS_DORMANT,
             func: f[1],
             stack: f[2],
@@ -1720,7 +1882,7 @@ impl Kernel {
             (a[1], a[1].wrapping_add(size))
         };
         if let Some(c) = self.current
-            && let Some(t) = self.threads[c].as_mut()
+            && let Some(t) = self.threads.get_mut(c)
         {
             t.stack = base;
             t.stack_size = size;
@@ -1794,7 +1956,7 @@ impl Kernel {
     /// kernel starts it ([`Kernel::check_exec`]).
     fn load_exec(&mut self, cpu: &mut EeRegs, bus: &mut Bus, path: String, args: Vec<String>) {
         self.note(format!("LoadExecPS2({path})"));
-        self.threads = vec![None; MAX_THREADS];
+        self.threads.clear();
         self.current = None;
         self.intc.clear();
         self.dmac.clear();
@@ -1907,23 +2069,11 @@ pub fn set_gs_crt(bus: &mut Bus, interlace: u32, mode: u32, ffmd: u32) {
         .priv_write(P_SMODE2, (interlace & 1) as u64 | ((ffmd & 1) as u64) << 1);
 }
 
-impl EeHle for Kernel {
-    fn block_budget(&self, cpu: &EeRegs) -> u64 {
-        if cpu.pc & 0xFFFF_E000 == 0x8000_0000 {
-            0
-        } else {
-            self.next_poll.saturating_sub(cpu.cycles)
-        }
-    }
-
-    fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
-        let pc = cpu.pc;
-        if pc & 0xFFFF_E000 != 0x8000_0000 {
-            if cpu.cycles >= self.next_poll {
-                return self.poll(cpu, bus);
-            }
-            return false;
-        }
+impl Kernel {
+    /// The kernel's own addresses (exception vectors, return trampolines,
+    /// idle): everything [`EeHle::ee_step`] does not serve inline.
+    #[inline(never)]
+    fn kernel_entry(&mut self, pc: u32, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
         match pc {
             K_VEC_COMMON => self.exception(cpu, bus),
             K_VEC_INT => self.interrupt(cpu, bus),
@@ -1956,6 +2106,37 @@ impl EeHle for Kernel {
             _ => return false,
         }
         true
+    }
+
+    #[inline(never)]
+    fn poll_now(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
+        self.poll(cpu, bus)
+    }
+}
+
+impl EeHle for Kernel {
+    fn block_budget(&self, cpu: &EeRegs) -> u64 {
+        if cpu.pc & 0xFFFF_E000 == 0x8000_0000 {
+            0
+        } else {
+            self.next_poll.saturating_sub(cpu.cycles)
+        }
+    }
+
+    // Called before every interpreted instruction: the common cases stay
+    // small here, the kernel's own entry points live out of line.
+    fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
+        let pc = cpu.pc;
+        if pc & 0xFFFF_E000 != 0x8000_0000 {
+            if cpu.cycles >= self.next_poll {
+                return self.poll_now(cpu, bus);
+            }
+            return false;
+        }
+        if pc == K_VEC_COMMON && self.quick_yield(cpu, bus) {
+            return true;
+        }
+        self.kernel_entry(pc, cpu, bus)
     }
 
     fn vblank(&mut self, bus: &mut Bus) {
@@ -1991,8 +2172,6 @@ impl EeHle for Kernel {
         let live: Vec<(usize, &Thread)> = self
             .threads
             .iter()
-            .enumerate()
-            .filter_map(|(i, t)| t.as_ref().map(|t| (i, t)))
             .collect();
         w.u32(live.len() as u32);
         for (i, t) in live {
@@ -2129,7 +2308,7 @@ impl EeHle for Kernel {
             }
             let seq = r.u64()?;
             let ctx = Ctx::load(r)?;
-            k.threads[i] = Some(Thread {
+            k.threads.put(i, Thread {
                 status: f[0],
                 wait: f[1],
                 wait_id: f[2],
@@ -2338,8 +2517,8 @@ impl EeHle for Kernel {
             self.irq.is_some(),
             self.exec_pending
         );
-        for (i, t) in self.threads.iter().enumerate() {
-            if let Some(t) = t {
+        for (i, t) in self.threads.iter() {
+            {
                 s += &format!(
                     "  thread {i}: status {:#x} wait {} id {} prio {} pc {:08X} func {:08X}\n",
                     t.status, t.wait, t.wait_id, t.prio, t.ctx.pc, t.func

@@ -471,12 +471,22 @@ fn wr_qw(b: &mut [u8], o: usize, q: [u32; 4]) {
     }
 }
 
+/// A DMAC address (bit 31 clear) in the VU memory windows of the physical
+/// map, 0x1100_0000-0x1100_FFFF (VU0 / VU1 micro and data memory).
+pub(crate) fn in_vu_window(a: u32) -> bool {
+    a & 0xFFFF_0000 == crate::bus::VU_BASE
+}
+
 impl Bus {
-    /// A quadword at a DMAC address: bit 31 selects the scratchpad.
-    /// Assumption: other addresses wrap into main memory.
-    pub fn dma_read(&self, spr: &[u8], a: u32) -> [u32; 4] {
+    /// A quadword at a DMAC address: bit 31 selects the scratchpad; the VU
+    /// memory windows are VU memory, as on the EE's physical map (measured:
+    /// Contra copies VU0 data memory to the scratchpad with toSPR from
+    /// 0x1100_4000). Assumption: other addresses wrap into main memory.
+    pub fn dma_read(&mut self, spr: &[u8], a: u32) -> [u32; 4] {
         if a & 0x8000_0000 != 0 {
             rd_qw(spr, (a & 0x3FF0) as usize)
+        } else if in_vu_window(a) {
+            rd_qw(&self.vu_read::<16>(a & !0xF), 0)
         } else {
             rd_qw(&self.ram, (a & RAM_MASK & !0xF) as usize)
         }
@@ -485,9 +495,20 @@ impl Bus {
     pub fn dma_write(&mut self, spr: &mut [u8], a: u32, q: [u32; 4]) {
         if a & 0x8000_0000 != 0 {
             wr_qw(spr, (a & 0x3FF0) as usize, q)
+        } else if in_vu_window(a) {
+            let mut b = [0u8; 16];
+            wr_qw(&mut b, 0, q);
+            self.vu_write(a & !0xF, &b);
         } else {
             wr_qw(self.ram.write_span((a & RAM_MASK & !0xF) as usize,16), 0, q)
         }
+    }
+
+    /// A running channel addresses VU1 memory: VU1 stays on the emulation
+    /// thread while it moves (the parallel VU1 window lends VU1 away).
+    pub(crate) fn dma_reaches_vu1(&self) -> bool {
+        self.dmac.ch.iter().any(|ch| ch.running() && [ch.madr, ch.tadr].iter()
+            .any(|&a| a & 0x8000_0000 == 0 && a & 0xFFFF_8000 == crate::bus::VU1_MICRO))
     }
 
     /// The peripheral of a memory -> peripheral channel takes a quadword.
@@ -636,7 +657,7 @@ impl Bus {
                     // A forward VIF1 payload has no per-word side effects.
                     // Stop at FIFO capacity, arbitration, tag or physical wrap.
                     if c == CH_VIF1 && !to_mem && !ch.stall_ctl && !ch.in_ring
-                        && ch.qwc > 1 && max - used > 1
+                        && ch.qwc > 1 && max - used > 1 && !in_vu_window(ch.madr)
                     {
                         let space = (crate::vif::VIF1_FIFO_QW * 4)
                             .saturating_sub(self.vif1.fifo.len()) / 4;
@@ -664,6 +685,29 @@ impl Bus {
                         ch.qwc -= n as u32;
                         used += n as u32;
                         continue;
+                    }
+                    // IPU output to RAM: the quadwords the decoder does not
+                    // react to (see Ipu::idle_output) move as one copy.
+                    if c == CH_IPU_FROM && to_mem && ch.madr & 0x8000_0000 == 0 && max - used > 1
+                        && !in_vu_window(ch.madr)
+                    {
+                        let off = (ch.madr & RAM_MASK & !15) as usize;
+                        let n = self.ipu.idle_output()
+                            .min(ch.qwc.min(max - used) as usize)
+                            .min((self.ram.len() - off) / 16);
+                        if n > 1 {
+                            self.ipu.take_output(n, self.ram.write_span(off, n * 16));
+                            let next = ch.madr.wrapping_add(16 * n as u32);
+                            let is_sts = self.dmac.sts() == Some(c);
+                            let ch = &mut self.dmac.ch[c];
+                            ch.madr = next;
+                            ch.qwc -= n as u32;
+                            if is_sts && ch.stall_ctl {
+                                self.dmac.stadr = next & 0x7FFF_FFF0;
+                            }
+                            used += n as u32;
+                            continue;
+                        }
                     }
                     let ok = if to_mem {
                         self.data_in(c, spr)

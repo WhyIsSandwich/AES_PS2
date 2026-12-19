@@ -225,6 +225,69 @@ fn compile(unit:u8, pc: usize, bytes: &[u8]) -> Option<Block> {
     Some(Block { unit, words, chain, _pairs: pairs, code: a.finalize().ok()? })
 }
 
+/// A run of VU0 macro-mode upper operations (COP2 arithmetic) that ends an
+/// EE block, compiled with the micro-block emitter: each operation is an
+/// upper instruction paired with a lower NOP, without branches, TPC or
+/// end bits. It issues exactly like [`Vu::issue_run`]: an operation
+/// starts only while the clock is below the budget, stalls for its
+/// operands, and the issue log lands the flags as the interpreter does.
+pub(crate) struct MacroRun {
+    _pairs: Box<[MicroPair]>,
+    code: ExecutableBuffer,
+}
+
+/// Lower word of a micro NOP.
+const LOWER_NOP: u32 = 0x8000_033c;
+
+impl MacroRun {
+    /// `raw` are COP2 words that decode to upper macro operations; any
+    /// other word (lower-pipe macros) keeps the interpreter.
+    pub(crate) fn compile(raw: &[u32]) -> Option<MacroRun> {
+        // Dependencies count issues in a byte.
+        if raw.is_empty() || raw.len() > 128 || !std::is_x86_feature_detected!("sse4.1") { return None; }
+        if !raw.iter().all(|&w| matches!(aruanps2_vu::decode_macro(w), Some(aruanps2_vu::Macro::Upper(_)))) {
+            return None;
+        }
+        let pairs: Box<[MicroPair]> = raw.iter().map(|&w| MicroPair::decode(w & 0x01ff_ffff, LOWER_NOP)).collect();
+        let mut a = Assembler::new().ok()?;
+        let clock = std::mem::offset_of!(Vu, cycle) as i32;
+        let stack = (48 + LOG_PAIRS * 16 + 24) as i32;
+        let simd = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2");
+        // RCX = machine, RDX = end clock. R14D counts issued operations.
+        dynasm!(a; .arch x64; push rbx; push rsi; push rdi; push r12; push r13; push r14; sub rsp,stack
+            ; mov rbx,rcx; mov rdi,rdx; xor esi,esi; xor r12d,r12d; xor r14d,r14d
+            ; mov QWORD [rsp+32],0; mov r13,[rcx+clock]; mov r9,r13);
+        let mut deps = native::Dependencies::new();
+        let mut exits = native::Exits::default();
+        for (n, pair) in pairs.iter().enumerate() {
+            // The log holds one record per operation: commit every block.
+            if n != 0 && n % PAIRS == 0 { native::flush(&mut a); }
+            dynasm!(a; mov r14d,n as i32; cmp r9,rdi; jae ->leave);
+            native::emit(&mut deps, &mut a, pair, simd, &mut exits, n, 255);
+        }
+        dynasm!(a; mov r14d,pairs.len() as i32; ->leave:);
+        native::flush(&mut a);
+        dynasm!(a; mov eax,r14d; add rsp,stack; pop r14; pop r13; pop r12; pop rdi; pop rsi; pop rbx; ret);
+        exits.emit(&mut a, &pairs);
+        native::constants(&mut a);
+        Some(MacroRun { _pairs: pairs, code: a.finalize().ok()? })
+    }
+
+    /// Issue operations while the clock is below `start + budget`: returns
+    /// (operations issued, cycles taken) like [`Vu::issue_run`].
+    pub(crate) fn run(&self, vu: &mut Vu, budget: u32) -> (u32, u32) {
+        let start = vu.cycle;
+        type Code = unsafe extern "win64" fn(*mut Vu, u64) -> u32;
+        // SAFETY: the decoded pairs the code points at live as long as the
+        // buffer; the machine is exclusive for the call and no host is used.
+        let issued = unsafe {
+            let call: Code = std::mem::transmute(self.code.ptr(AssemblyOffset(0)));
+            call(vu, start + budget as u64)
+        };
+        (issued, (vu.cycle - start) as u32)
+    }
+}
+
 // VU1 can overlap IOP execution only when no EE DMA can observe a
 // changed SIF FIFO. Transfer ownership, and join before servicing VIF/GIF.
 // The worker never holds machine references or runs past its deadline.
@@ -315,6 +378,134 @@ mod tests {
                 assert!(a.buf==b.buf,"{addr:x} cycle {}",vu.cycle);
             }
             assert!(cache.links[511]!=0);
+        }
+    }
+
+    /// Compiled VU0 macro runs against `Vu::issue_run`: random upper-pipe
+    /// COP2 words over a few registers (dependent stalls), operands of every
+    /// class (zero, denormal, tiny, ordinary, huge, exponent 255), results
+    /// and flags still in flight from earlier operations, every budget.
+    #[test]
+    fn compiled_macro_runs_issue_like_the_interpreter() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let value = |r: u64| {
+            let exp = match r % 8 {
+                0 => 0, 1 => (r >> 8) as u32 % 80, 2 => 176 + (r >> 8) as u32 % 80,
+                3 if r & 0x100 != 0 => 255, _ => 110 + (r >> 8) as u32 % 36,
+            };
+            ((r >> 63) as u32) << 31 | exp << 23 | ((r >> 20) as u32 & 0x7f_ffff) * ((r >> 40) & 1) as u32
+        };
+        let mut compiled = 0;
+        for trial in 0..400 {
+            let mut words = Vec::new();
+            while words.len() < 1 + (next() % 40) as usize {
+                let r = next();
+                let funct = if r & 3 == 0 { 0x3c | (r >> 2) as u32 & 3 } else { (r >> 2) as u32 % 0x30 };
+                let raw = 0x25 << 25 | ((r >> 8) as u32 & 15) << 21 | ((r >> 12) as u32 % 6) << 16
+                    | ((r >> 16) as u32 % 6) << 11 | ((r >> 20) as u32 & 31) << 6 | funct;
+                if matches!(aruanps2_vu::decode_macro(raw), Some(aruanps2_vu::Macro::Upper(_))) {
+                    words.push(raw);
+                }
+            }
+            let Some(run) = MacroRun::compile(&words) else { continue };
+            compiled += 1;
+            let mut base = Vu::new(0);
+            for r in 0..8 {
+                base.vf[r] = std::array::from_fn(|_| value(next()));
+            }
+            base.vf[0] = [0, 0, 0, 0x3f80_0000];
+            base.acc = std::array::from_fn(|_| value(next()));
+            base.q = value(next());
+            base.i = value(next());
+            base.cycle = next() % 1000;
+            // Leave results and flags in flight.
+            let warm: Vec<_> = words.iter().take(3).map(|&w| aruanps2_vu::decode_macro(w).unwrap()).collect();
+            base.issue_run(&warm, 3);
+            base.cycle += next() % 3;
+            for budget in [0, 1, 2, 3, 5, 9, (next() % 120) as u32, 1000] {
+                let (mut fast, mut slow) = (base.clone(), base.clone());
+                let ops: Vec<_> = words.iter().map(|&w| aruanps2_vu::decode_macro(w).unwrap()).collect();
+                let want = slow.issue_run(&ops, budget);
+                let got = run.run(&mut fast, budget);
+                assert_eq!(got, want, "trial {trial} budget {budget}: issued / cycles");
+                let (mut a, mut b) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
+                fast.save(&mut a);
+                slow.save(&mut b);
+                assert!(a.buf == b.buf, "trial {trial} budget {budget} {words:08x?}: first mismatch {:?}",
+                    a.buf.iter().zip(&b.buf).position(|(x, y)| x != y));
+            }
+        }
+        assert!(compiled > 300);
+    }
+
+    /// MAC and CLIP reads answered from the issue log inside compiled code
+    /// (FMAND / FMEQ / FMOR / FCGET) against the interpreter: random VU1
+    /// programs mixing arithmetic with every operand class (plain and full
+    /// MAC records), CLIP judgements, dependent stalls and flag reads at
+    /// every distance from their producers, cut at many budgets.
+    #[test]
+    fn logged_flag_reads_match_the_interpreter() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let value = |r: u64| {
+            let exp = match r % 8 {
+                0 => 0, 1 => (r >> 8) as u32 % 80, 2 => 176 + (r >> 8) as u32 % 79,
+                3 => [255, 1, 254, 80, 175, 176][(r >> 8) as usize % 6],
+                _ => 110 + (r >> 8) as u32 % 36,
+            };
+            ((r >> 63) as u32) << 31 | exp << 23 | ((r >> 20) as u32 & 0x7f_ffff)
+        };
+        let mut gif = GifUnit::new();
+        let mut host = Vu1Host { gif: &mut gif };
+        let mut cache = Cache::new();
+        cache.enabled = true;
+        for trial in 0..400 {
+            let mut vu = Vu::new(1);
+            for r in 1..8 { vu.vf[r] = std::array::from_fn(|_| value(next())); }
+            vu.acc = std::array::from_fn(|_| value(next()));
+            for r in 1..8 { vu.vi[r] = next() as u16; }
+            vu.mac = next() as u16;
+            vu.clip = next() as u32 & 0xff_ffff;
+            // Clocks near 0 (no wrap below the latency) and far from it.
+            vu.cycle = if trial % 2 == 0 { 0 } else { next() % (1 << 40) };
+            let base = (trial % 4) * 200;
+            let len = 20 + (next() % 40) as usize;
+            for n in 0..len {
+                let r = next();
+                let (fs, ft, fd) = (1 + (r >> 8) as u32 % 6, 1 + (r >> 12) as u32 % 6, 1 + (r >> 16) as u32 % 6);
+                let dest = 1 + (r >> 20) as u32 % 15;
+                let mut upper = match r % 6 {
+                    0 => 0x02ff,
+                    1 => 0xe << 21 | ft << 16 | fs << 11 | (0x1f >> 2) << 6 | 0x3c | 3,
+                    k => dest << 21 | ft << 16 | fs << 11 | fd << 6 | [0x28, 0x2c, 0x2a, 0x29][k as usize - 2],
+                };
+                let (it, is) = (1 + (r >> 24) as u32 % 7, 1 + (r >> 28) as u32 % 7);
+                let lower = match (r >> 32) % 6 {
+                    0 => 0x1a << 25 | it << 16 | is << 11,
+                    1 => 0x18 << 25 | it << 16 | is << 11,
+                    2 => 0x1b << 25 | it << 16 | is << 11,
+                    3 | 4 => 0x1c << 25 | it << 16,
+                    _ => 0x8000_033c,
+                };
+                if n == len - 2 { upper |= aruanps2_vu::E_BIT; }
+                let at = (base + n) * 8;
+                vu.micro[at..at + 4].copy_from_slice(&lower.to_le_bytes());
+                vu.micro[at + 4..at + 8].copy_from_slice(&upper.to_le_bytes());
+            }
+            vu.start(base as u32);
+            let mut slow = vu.clone();
+            cache.invalidate_links();
+            for budget in [1, 2, 3, 5, 7, 11, 4, 30, 200] {
+                let reason = cache.run(&mut vu, &mut host, budget);
+                assert_eq!(reason, slow.run(budget, &mut host), "trial {trial}");
+                let (mut a, mut b) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
+                vu.save(&mut a);
+                slow.save(&mut b);
+                assert!(a.buf == b.buf, "trial {trial} budget {budget}: first mismatch {:?}, vi {:?} vs {:?}",
+                    a.buf.iter().zip(&b.buf).position(|(x, y)| x != y), vu.vi, slow.vi);
+                if reason == VuStop::Ended { break; }
+            }
         }
     }
 

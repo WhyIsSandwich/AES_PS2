@@ -989,3 +989,140 @@ fn a_trap_halts_even_with_a_common_handler_recorded() {
     assert!(r.contains("HALTED") && r.contains("exception 13"), "{r}");
     assert_eq!(log_of(&p), Vec::<u32>::new());
 }
+
+#[test]
+fn the_thread_table_visits_live_slots_in_id_order() {
+    let mut k = Kernel::new();
+    let ready = |prio, seq| Thread { status: THS_READY, prio, seq, ..Default::default() };
+    for (id, prio, seq) in [(255, 3, 1), (70, 3, 1), (200, 3, 1), (1, 9, 0), (64, 3, 2)] {
+        k.threads.put(id, ready(prio, seq));
+    }
+    assert_eq!(k.threads.ids().collect::<Vec<_>>(), vec![1, 64, 70, 200, 255]);
+    // Same priority and queue position: the lowest id wins, across words.
+    assert_eq!(k.pick(), Some(70));
+    k.threads.remove(70);
+    assert_eq!(k.pick(), Some(200));
+    assert_eq!(k.threads.free_from(2), Some(2));
+    assert_eq!(k.threads.free_from(64), Some(65));
+    k.threads.remove(200);
+    k.threads.remove(255);
+    assert_eq!(k.pick(), Some(64));
+    assert_eq!(k.threads.iter().map(|(i, t)| (i, t.prio)).collect::<Vec<_>>(), vec![(1, 9), (64, 3)]);
+    k.threads.clear();
+    assert_eq!(k.threads.ids().count(), 0);
+    assert_eq!(k.pick(), None);
+}
+
+/// RotateThreadReadyQueue is served by a short path (`quick_yield`).
+/// It must leave the CPU and the kernel exactly as the general path
+/// does: return value, return address, the switch to the next thread
+/// with both contexts, the queue order, and the cases it must leave to
+/// the general path (a handler the game installed).
+#[test]
+fn a_yield_matches_the_general_system_call_path() {
+    // (call number, in an interrupt, a game handler installed)
+    for (num, in_irq, installed) in [
+        (0x2B, false, false),
+        (0x2C, false, false),
+        (-0x2C, false, false),
+        (0x2B, true, false),
+        (0x2B, false, true),
+    ] {
+        let mut k = Kernel::new();
+        let ctx = |base: u128| Ctx {
+            gpr: std::array::from_fn(|i| if i == 0 { 0 } else { base * 0x1_0000 + i as u128 }),
+            hi: base << 70,
+            lo: base << 3,
+            pc: 0x0010_0000 + base as u32 * 0x100,
+            fpr: std::array::from_fn(|i| base as u32 * 1000 + i as u32),
+            ..Default::default()
+        };
+        let thread = |status, prio, seq, base| Thread { status, prio, seq, ctx: ctx(base), ..Default::default() };
+        k.threads.put(1, thread(THS_READY, 3, 2, 1));
+        k.threads.put(2, thread(THS_RUN, 3, 1, 2));
+        k.threads.put(4, thread(THS_READY, 3, 3, 4));
+        k.threads.put(7, thread(THS_READY, 1, 0, 7));
+        k.threads.get_mut(7).unwrap().status = THS_WAIT;
+        k.current = Some(2);
+        k.seq = 3;
+        if in_irq {
+            k.irq = Some(Irq::default());
+        }
+        let mut cpu = Ee::new().r.clone();
+        ctx(9).put(&mut cpu);
+        cpu.gpr[3] = num as i64 as u64 as u128;
+        cpu.gpr[4] = 3;
+        cpu.cop0[reg::CAUSE] = cause::SYS << 2;
+        cpu.cop0[reg::EPC] = 0x0012_3450;
+        cpu.cop0[reg::STATUS] = STATUS_GAME | status::EXL;
+        cpu.jump(K_VEC_COMMON);
+        let (mut bus, mut bus_ref) = (Bus::new(), Bus::new());
+        if installed {
+            for b in [&mut bus, &mut bus_ref] {
+                b.write32(K_SYSTAB + 4 * 0x2B, 0x8001_2000);
+            }
+        }
+        let (mut kr, mut cr) = (k.clone(), cpu.clone());
+        assert!(k.ee_step(&mut cpu, &mut bus));
+        kr.exception(&mut cr, &mut bus_ref);
+        let what = format!("call {num:#x} irq {in_irq} installed {installed}");
+        assert_eq!(cpu.gpr, cr.gpr, "{what}");
+        assert_eq!((cpu.hi, cpu.lo, cpu.sa, cpu.fpr, cpu.acc, cpu.fcr31), (cr.hi, cr.lo, cr.sa, cr.fpr, cr.acc, cr.fcr31), "{what}");
+        assert_eq!((cpu.pc, cpu.next_pc, cpu.in_delay, cpu.cop0), (cr.pc, cr.next_pc, cr.in_delay, cr.cop0), "{what}");
+        assert_eq!((k.current, k.seq, k.syscalls), (kr.current, kr.seq, kr.syscalls), "{what}");
+        assert_eq!(k.usys_stack, kr.usys_stack, "{what}");
+        assert_eq!(k.irq, kr.irq, "{what}");
+        let all = |k: &Kernel| k.threads.iter().map(|(i, t)| (i, t.clone())).collect::<Vec<_>>();
+        assert_eq!(all(&k), all(&kr), "{what}");
+        if !in_irq && !installed {
+            // The caller went to the back: thread 1 runs, the caller's
+            // context waits with v0 = 0 and the return address.
+            assert_eq!(k.current, Some(1), "{what}");
+            assert_eq!(cpu.pc, 0x0010_0100, "{what}");
+            let saved = &k.threads.get(2).unwrap().ctx;
+            assert_eq!((saved.pc, saved.gpr[2], saved.status), (0x0012_3454, 0, STATUS_GAME), "{what}");
+        }
+        if installed {
+            assert_eq!(cpu.pc, 0x8001_2000, "{what}");
+        }
+    }
+}
+
+/// The yield's single scan (`rotate_and_pick`) against the rotation and
+/// the pick done one after the other, on tables of many shapes: several
+/// priorities, equal queue places (the lower id goes first), states that
+/// cannot run, ids across the bitmask words, no thread of the rotated
+/// priority, the rotated thread alone.
+#[test]
+fn one_scan_yield_matches_rotate_then_pick() {
+    let states = [THS_READY, THS_RUN, THS_WAIT, THS_SUSPEND, THS_READY];
+    let mut x = 0x2545_f491u32;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x
+    };
+    for case in 0..3000 {
+        let mut k = Kernel::new();
+        for _ in 0..1 + case % 7 {
+            let r = next();
+            k.threads.put(r as usize % MAX_THREADS, Thread {
+                status: states[(r >> 8) as usize % states.len()],
+                prio: (r >> 12) % 3,
+                seq: ((r >> 16) % 4) as u64,
+                ..Default::default()
+            });
+        }
+        k.seq = 10;
+        for prio in 0..4 {
+            let (mut a, mut b) = (k.clone(), k.clone());
+            a.rotate(prio);
+            let want = a.pick();
+            assert_eq!(b.rotate_and_pick(prio), want, "case {case} prio {prio}");
+            let all = |k: &Kernel| k.threads.iter().map(|(i, t)| (i, t.seq)).collect::<Vec<_>>();
+            assert_eq!(all(&b), all(&a), "case {case} prio {prio}");
+            assert_eq!(b.seq, a.seq);
+        }
+    }
+}

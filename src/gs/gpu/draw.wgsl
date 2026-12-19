@@ -282,16 +282,45 @@ fn filtered(lvl: u32, u0: i32, v0: i32, linear: bool) -> u32 {
     if !linear {
         return texel_at(lvl, u >> 4u, v >> 4u);
     }
-    let uu = u - 8;
-    let vv = v - 8;
-    let x = uu >> 4u;
-    let y = vv >> 4u;
-    let fu = uu & 15;
-    let fv = vv & 15;
+    // A texture of native texels holds k x k identical copies of each
+    // texel: blend native neighbours (step k), weights from the native
+    // position, so plane 0 matches the native picture. Upscaled render
+    // targets blend their own samples (step 1).
+    var step = 1;
+    var uu = u - 8;
+    var vv = v - 8;
+    var fu = uu & 15;
+    var fv = vv & 15;
+    var x = uu >> 4u;
+    var y = vv >> 4u;
+    let fl = pw(3u);
+    if g_hi && (fl & 16u) != 0u {
+        step = i32(g_k);
+        let s = 16 * step;
+        // Positions in native 1/16 texels times k. A 1:1 anchored axis
+        // carries texel * 16k + plane * 16 + native fraction instead:
+        // every plane takes the native sample there.
+        var su = u;
+        var sv = v;
+        if (fl & 1u) != 0u {
+            su = step * (16 * divf32(u, s) + (u & 15));
+        }
+        if (fl & 2u) != 0u {
+            sv = step * (16 * divf32(v, s) + (v & 15));
+        }
+        uu = su - 8 * step;
+        vv = sv - 8 * step;
+        let nx = divf32(uu, s);
+        let ny = divf32(vv, s);
+        fu = (uu - nx * s) / step;
+        fv = (vv - ny * s) / step;
+        x = nx * step;
+        y = ny * step;
+    }
     let c00 = unpack(texel_at(lvl, x, y));
-    let c10 = unpack(texel_at(lvl, x + 1, y));
-    let c01 = unpack(texel_at(lvl, x, y + 1));
-    let c11 = unpack(texel_at(lvl, x + 1, y + 1));
+    let c10 = unpack(texel_at(lvl, x + step, y));
+    let c01 = unpack(texel_at(lvl, x, y + step));
+    let c11 = unpack(texel_at(lvl, x + step, y + step));
     let s = c00 * (16 - fu) * (16 - fv) + c10 * fu * (16 - fv) + c01 * (16 - fu) * fv + c11 * fu * fv;
     return pack(vec4<u32>(s >> vec4<u32>(8u)));
 }

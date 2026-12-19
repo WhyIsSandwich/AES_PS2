@@ -17,6 +17,21 @@ const ACC:i32 = ee_offset!(acc);
 const FCR:i32 = ee_offset!(fcr31);
 const HI:i32 = ee_offset!(hi);
 const LO:i32 = ee_offset!(lo);
+const SA:i32 = ee_offset!(sa);
+const TAGLO:i32 = ee_offset!(cop0) + 4 * aruanps2_ee::reg::TAGLO as i32;
+const TAGHI:i32 = ee_offset!(cop0) + 4 * aruanps2_ee::reg::TAGHI as i32;
+const COP0:i32 = ee_offset!(cop0);
+
+/// COP0 registers MFC0 reads straight from storage: native code reads
+/// them from the register file. Count advances with time and Random with
+/// each instruction; Cause, Debug and the performance counters keep the
+/// timed path (the interpreter derives or samples them).
+fn stored_cop0(rd: u8) -> bool {
+    use aruanps2_ee::reg::*;
+    matches!(rd as usize, INDEX | ENTRYLO0 | ENTRYLO1 | CONTEXT | PAGEMASK | WIRED
+        | BADVADDR | ENTRYHI | COMPARE | STATUS | EPC | PRID | CONFIG | TAGLO | TAGHI
+        | ERROREPC)
+}
 use dynasmrt::{
     AssemblyOffset, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm, VecAssembler, x64::X64Relocation, mmap::MutableBuffer,
 };
@@ -48,6 +63,9 @@ struct Access {
     span: u16,
     step: i16,
     store: bool,
+    /// Index of the first instruction using this span. A device access
+    /// the native call can not serve ends the block's prefix there.
+    at: u8,
 }
 #[derive(Default)]
 struct Prefix {
@@ -120,6 +138,45 @@ enum Timed {
 }
 type Code = unsafe extern "win64" fn(*mut u128, usize, *const *mut u8, u32, *mut [u32; 4],u32) -> u64;
 
+/// A device read native code may take once at block entry: side-effect
+/// free, and stable until the next service point or EE device write
+/// (neither happens inside a native call). `slot` receives the bytes
+/// from `pa & !3`; the returned pointer is `pa`'s byte in it. The IPU
+/// registers (polled several at a time from one base) also come as a
+/// merged span; every other register only alone.
+fn sample_device(b: &mut Bus, pa: u32, size: u8, span: u16, slot: &mut [u32; 18]) -> Option<*mut u8> {
+    if b.trace.is_some() { return None; }
+    if (crate::bus::IPU_CMD..=0x1000_203f).contains(&pa) && pa + span as u32 <= 0x1000_2040 {
+        let from = pa & !3;
+        let n = (pa + span as u32 - from).div_ceil(4) as usize;
+        for (k, w) in slot[..n].iter_mut().enumerate() {
+            *w = b.hw_read32(from + 4 * k as u32);
+        }
+        return Some(slot.as_mut_ptr().cast::<u8>().wrapping_add((pa & 3) as usize));
+    }
+    if span != size as u16 { return None; }
+    let v = match (pa, size) {
+        (0x1200_0000..=0x1200_1fff, 1|2|4|8) =>
+            b.gs.priv_read((pa - 0x1200_0000) & !7) >> (8*(pa & 7)),
+        (0x1000_0000..=0x1000_1fff | 0x1000_3000..=0x1000_3fff |
+         0x1000_8000..=0x1000_e0ff | 0x1000_f200..=0x1000_f2ff |
+         crate::intc::I_STAT | crate::intc::I_MASK, 1|2|4) =>
+            (b.hw_read32(pa) >> (8*(pa & 3))) as u64,
+        _ => return None,
+    };
+    slot[0] = v as u32;
+    slot[1] = (v >> 32) as u32;
+    Some(slot.as_mut_ptr().cast())
+}
+
+/// Registers native code may read past the slice end: no producer runs
+/// before the next DMA, interrupt or video event. SIF registers, timers,
+/// the IPU and shared IOP RAM still rendezvous.
+fn stable_past_slice(pa: u32) -> bool {
+    matches!(pa, ROM_BASE..=0x1fff_ffff | 0x1000_3000..=0x1000_3fff | 0x1000_8000..=0x1000_e0ff
+        | crate::intc::I_STAT | crate::intc::I_MASK | 0x1200_0000..=0x1200_1fff)
+}
+
 #[inline(always)]
 fn issued(packed:u64, loops:u32, count:u32) -> u32 {
     // Bit 63 signals a nullified branch-likely delay slot.
@@ -151,8 +208,6 @@ struct Block {
     // delay slot live on independently translated guest pages.
     continuation: Option<(usize,u32)>,
     scalar: bool,
-    // Split a hot basic block once if its speculative tail requires MMIO.
-    split_checked: bool,
     timed: Option<(u32,Timed)>,
     prefixes: Vec<Prefix>,
     code: Option<Native>,
@@ -164,10 +219,14 @@ struct Block {
     loop_base: Option<(usize, u32)>,
     stream: bool,
     fpu: bool,
+    /// Contains CACHE: COP0 must be usable at entry.
+    cop0: bool,
     fpu_dependencies: u32,
     vu: bool,
     interlock: bool,
     upper: Vec<aruanps2_vu::Macro>,
+    /// `upper` compiled, when every operation is an upper-pipe macro.
+    upper_native: Option<crate::vujit::MacroRun>,
 }
 #[derive(Default)]
 #[repr(C)]
@@ -393,11 +452,41 @@ impl Cache {
         // order. Native code never reads the unused tail of this array.
         let mut offsets = [std::mem::MaybeUninit::<*mut u8>::uninit(); MAX];
         let mut attempt=true;
+        // A block whose preflight met a device access no native call can
+        // serve runs its prefix up to that instruction instead (pc, length).
+        let mut cut_at: Option<(u32, u32)> = None;
+        // Device reads a native chain samples, one slot per operand.
+        let mut chain_samples = [std::mem::MaybeUninit::<[u32; 18]>::uninit(); MAX];
         'blocks: loop {
             // Every dispatch path, including a return from a native chain,
             // must yield before executing a built-in kernel trampoline.
             // A chain can arrive here with a nonzero budget from its caller.
-            if pc & 0xffff_e000 == 0x8000_0000 && b.hle.is_some() { break; }
+            if pc & 0xffff_e000 == 0x8000_0000 && b.hle.is_some() {
+                // A system call is served here by the same single step the
+                // scheduler loop would take (no VU0 deadline applies while
+                // VU0 is stopped), then the window goes on at the address
+                // the kernel chose. Movie players yield to each other tens
+                // of thousands of times per field; leaving and re-entering
+                // the window for every call cost more than the call.
+                if pc != crate::kernel::K_VEC_COMMON || b.vu0.running() { break; }
+                if ran_total != 0 {
+                    b.now = cpu.cycles + (ran_total + stalls) as u64 - 1;
+                    cpu.retire_timed_block(ran_total, ran_total + stalls, pc);
+                    ran_total = 0;
+                    stalls = 0;
+                }
+                if cpu.cycles >= end || b.kick { return true; }
+                cpu.step(b);
+                // The call may start DMA or change interrupt masks: native
+                // code no longer crosses the next service point.
+                *horizon = (*horizon).min(end);
+                if cpu.cycles >= end || b.kick || cpu.in_delay { return true; }
+                pc = cpu.pc;
+                last_va = pc ^ 4096;
+                budget = 0;
+                attempt = true;
+                continue;
+            }
             let slot = cache_index(pc);
             if self.entries[slot].pc != pc {
                 let key = visit_index(pc);
@@ -429,11 +518,15 @@ impl Cache {
                     vif:&raw const b.dmac.ch[crate::dmac::CH_VIF1].chcr,
                     gif:&raw const b.dmac.ch[crate::dmac::CH_GIF].chcr,
                     tag:&raw const b.dmac.ch[crate::dmac::CH_GIF].tadr,
+                    bus:std::ptr::from_mut(b),
+                    samples:chain_samples.as_mut_ptr(),
+                    crossing:*horizon > end,
                 };
                 let (pages,mask)=cpu.native_mapping();
                 let vector=cpu.cop0[aruanps2_ee::reg::STATUS] & aruanps2_ee::status::CU2 != 0
                     && !b.vu0.running();
-                let mode=mask as u32 | ((cpu.block_fpu_ready() as u32)<<8) | ((vector as u32)<<9);
+                let mode=mask as u32 | ((cpu.block_fpu_ready() as u32)<<8) | ((vector as u32)<<9)
+                    | ((cpu.native_cop0_usable() as u32)<<10);
                 // SAFETY: The first cache way owns all live link targets.
                 // No entry, slab, or mapping can move during native execution.
                 // Each target guards both its code and all RAM accesses before
@@ -573,6 +666,9 @@ impl Cache {
             }
             let count = (block.words.len() / 4 - block.upper.len()) as u32;
             if block.interlock && b.vu0.running() { break; }
+            if block.cop0 && !cpu.native_cop0_usable() {
+                break 'blocks;
+            }
             if block.fpu && !cpu.block_fpu_available(block.fpu_dependencies, ran_total + stalls) {
                 break 'blocks;
             }
@@ -589,7 +685,7 @@ impl Cache {
             // The common successor has no timing, prefix or iteration
             // bookkeeping. Preflight RAM operands before entering native
             // code. Device accesses fall through to the full decoder.
-            if block.scalar && budget >= count {
+            if block.scalar && budget >= count && cut_at.is_none_or(|(at, _)| at != pc) {
                 let mut direct = std::ptr::null_mut();
                 let mut ready = true;
                 for (dst,m) in offsets.iter_mut().zip(&block.access) {
@@ -598,28 +694,20 @@ impl Cache {
                     let Some((pa,spr)) = cpu.native_address(va,m.store) else { break 'blocks };
                     let off=pa & RAM_MASK;
                     if pa >= RAM_WINDOW_END || spr {
-                        if !spr && m.store && !block.split_checked {
-                            block.split_checked = true;
-                            // The whole path was guarded before entry. Compile a
-                            // shorter, independently valid path to avoid retrying
-                            // the same device guard at each preceding instruction.
-                            if let Some(short) = before_store(&mut self.arena, pc, block) {
-                                e.link = short.code.as_ref().map_or(0, |code| code.link);
-                                e.block = Some(Box::new(short));
-                                e.stamps = [0; 2];
-                                continue 'blocks;
-                            }
-                        }
                         ready=false;
                         break;
                     }
-                    if pa & (m.size as u32 - 1)!=0 || (off & 4095) + m.span as u32 > 4096
+                    let Some(last) = span_end(cpu, va, pa, m) else { break 'blocks };
+                    if pa & (m.size as u32 - 1)!=0
                         || off as usize + m.span as usize > b.ram.len()
-                        || (m.store && (off >> 12 == other_page ||
-                            (a < RAM_WINDOW_END && off >> 12 == (a & RAM_MASK) >> 12))) {
+                        || (m.store && [off >> 12, last >> 12].iter().any(|&p| p == other_page ||
+                            (a < RAM_WINDOW_END && p == (a & RAM_MASK) >> 12))) {
                         break 'blocks;
                     }
-                    if m.store {b.ram.invalidate(off as usize);}
+                    if m.store {
+                        b.ram.invalidate(off as usize);
+                        b.ram.invalidate(last as usize);
+                    }
                     direct=ram_base.wrapping_add(off as usize);
                     dst.write(direct);
                 }
@@ -655,16 +743,20 @@ impl Cache {
             // Repeatedly ending a time slice inside the same block is
             // common in polling loops. Cache only hot prefixes. The parent
             // byte check also invalidates every prefix on code changes.
-            let (block, count) = if budget < count + (!block.upper.is_empty()) as u32 {
-                if budget < 2 { break 'blocks; }
-                let budget = block.continuation.map_or(budget, |(n,_)| budget.min(n as u32));
+            let forced = cut_at.filter(|&(at, _)| at == pc).map(|(_, n)| n);
+            let limit = forced.map_or(budget, |n| budget.min(n));
+            let (block, count) = if limit < count + (!block.upper.is_empty()) as u32 {
+                if limit < 2 { break 'blocks; }
+                let budget = block.continuation.map_or(limit, |(n,_)| limit.min(n as u32));
                 let index = budget as usize - 2;
                 if block.prefixes.len() <= index {
                     block.prefixes.resize_with(index + 1, Prefix::default);
                 }
                 let prefix = &mut block.prefixes[index];
                 if prefix.hits < 64 {
-                    prefix.hits += 1;
+                    // A device cut repeats on every run of this path:
+                    // compile its prefix at once.
+                    prefix.hits = if forced.is_some() { 64 } else { prefix.hits + 1 };
                     if prefix.hits == 64 {
                         // compile drops a branch lacking its delay slot.
                         prefix.native = measured(&mut self.stats,&mut self.arena,pc, &bytes[..budget as usize * 4], false).map(Box::new);
@@ -679,17 +771,21 @@ impl Cache {
             // Each sampled register needs its own stable slot until the
             // native call returns. Preflight rejects all device writes,
             // so no instruction in the block can change these values.
-            let mut samples = [std::mem::MaybeUninit::<u64>::uninit(); MAX];
+            let mut wide = [std::mem::MaybeUninit::<[u32; 18]>::uninit(); MAX];
             let mut direct = std::ptr::null_mut::<u8>();
             let mut stream_runs = if block.stream { budget / count } else { 1 };
             let ram = (b.ram.jit_ptr(), b.ram.len());
             let spr_bank = (cpu.scratchpad.as_mut_ptr(), cpu.scratchpad.len());
             let iop_bank = (b.iop_ram.as_mut_ptr(), b.iop_ram.len());
+            let mut cut = None;
             for (index,(dst, m)) in offsets.iter_mut().zip(&block.access).enumerate() {
                 let va = cpu.gpr32(m.base as usize).wrapping_add(m.offset);
                 // Quadword loads and stores discard the low four address bits.
                 let va = if m.size == 16 { va & !15 } else { va };
-                if m.span > m.size as u16 && (va & 4095) + m.span as u32 > 4096 {
+                // A span across a page boundary: RAM only (see span_end),
+                // never a stream, whose run count assumes one page.
+                let crosses = m.span > m.size as u16 && (va & 4095) + m.span as u32 > 4096;
+                if crosses && block.stream {
                     break 'blocks;
                 }
                 let Some((pa, spr)) = cpu.native_address(va, m.store) else {
@@ -697,14 +793,13 @@ impl Cache {
                 };
                 if pa & (m.size as u32 - 1) != 0 { break 'blocks; }
                 if pa >= RAM_WINDOW_END {
+                    if crosses { break 'blocks; }
                     stream_runs = 1;
                     use crate::bus::{IOP_RAM_EE, IOP_RAM_EE_END};
                     // These status registers have no producer before the
                     // scheduler's next DMA, IRQ or video event. SIF registers,
                     // timers and shared IOP RAM must still rendezvous.
-                    if *horizon > end && (b.vu1.running() || !matches!(pa, ROM_BASE..=0x1fff_ffff |
-                        0x1000_3000..=0x1000_3fff | 0x1000_8000..=0x1000_e0ff |
-                        crate::intc::I_STAT | crate::intc::I_MASK | 0x1200_0000..=0x1200_1fff)) {
+                    if *horizon > end && (b.vu1.running() || !stable_past_slice(pa)) {
                         let left = end.saturating_sub(cpu.cycles + (ran_total + stalls) as u64);
                         if left < count as u64 { break 'blocks; }
                         *horizon = end;
@@ -713,7 +808,7 @@ impl Cache {
                     if spr { break 'blocks; }
                     // ROM and the lent IOP window are stable for the lifetime
                     // of a native call. Never map a write to firmware.
-                    let address = match pa {
+                    let address = 'device: { Some(match pa {
                         ROM_BASE..=0x1fff_ffff if !m.store => {
                             let off = (pa - ROM_BASE) as usize;
                             if off + m.span as usize > b.rom.len() { break 'blocks; }
@@ -726,29 +821,35 @@ impl Cache {
                         }
                         // Only sample pure reads, including those after a
                         // conditional edge that might not execute. Streaming
-                        // or merged spans require an actual memory bank.
-                        _ if !m.store && !block.stream
-                            && m.span == m.size as u16 && b.trace.is_none() => {
-                            let status_word = match (pa,m.size) {
-                                (0x1200_0000..=0x1200_1fff, 1|2|4|8) =>
-                                    b.gs.priv_read((pa - 0x1200_0000) & !7) >> (8*(pa & 7)),
-                                (0x1000_0000..=0x1000_1fff | 0x1000_3000..=0x1000_3fff |
-                                 0x1000_8000..=0x1000_e0ff | 0x1000_f200..=0x1000_f2ff |
-                                 crate::intc::I_STAT | crate::intc::I_MASK, 1|2|4) =>
-                                    (b.hw_read32(pa) >> (8*(pa & 3))) as u64,
-                                _ => break 'blocks,
-                            };
-                            std::ptr::from_mut(samples[index].write(status_word)).cast()
+                        // spans require an actual memory bank.
+                        _ if !m.store && !block.stream => {
+                            match sample_device(b, pa, m.size, m.span, wide[index].write([0; 18])) {
+                                Some(p) => p,
+                                None => break 'device None,
+                            }
                         }
-                        _ => break 'blocks,
+                        _ => break 'device None,
+                    }) };
+                    // Device writes and registers without a stable sample go
+                    // through the bus: end the native part before them.
+                    let Some(address) = address else {
+                        cut = Some(m.at as u32);
+                        break;
                     };
                     if block.access.len()==1 { direct = address; } else { dst.write(address); }
                     continue;
                 }
                 let offset = pa & RAM_MASK;
+                let last = if spr {
+                    if crosses { break 'blocks; }
+                    offset
+                } else {
+                    let Some(last) = span_end(cpu, va, pa, m) else { break 'blocks };
+                    last
+                };
                 // A write into the code page could replace a later instruction.
-                if !spr && m.store && (offset >> 12 == other_page ||
-                    (a < RAM_WINDOW_END && offset >> 12 == (a & RAM_MASK) >> 12)) {
+                if !spr && m.store && [offset >> 12, last >> 12].iter().any(|&p| p == other_page ||
+                    (a < RAM_WINDOW_END && p == (a & RAM_MASK) >> 12)) {
                     break 'blocks;
                 }
                 // Prevalidate both memory banks independently. No buffer
@@ -768,9 +869,19 @@ impl Cache {
                         stream_runs = room / step + 1;
                     }
                 }
-                if !spr && m.store {b.ram.invalidate(offset as usize);}
+                if !spr && m.store {
+                    b.ram.invalidate(offset as usize);
+                    b.ram.invalidate(last as usize);
+                }
                 let address = bank.0.wrapping_add(offset as usize);
                 if block.access.len()==1 { direct = address; } else { dst.write(address); }
+            }
+            if let Some(at) = cut {
+                if at >= 2 && at < count {
+                    cut_at = Some((pc, at));
+                    continue 'blocks;
+                }
+                break 'blocks;
             }
             // Win64 ABI on both hosts: RCX=GPR, RDX=zero, R8=direct base or validated address list, R9D=iterations.
             // Stack arguments are VU0 vectors and a forwarded CP0 value.
@@ -813,6 +924,7 @@ impl Cache {
                 }
             };
             let ran = issued(packed, loops, count);
+            cut_at = None;
             // A trap in the first instruction must return for precise
             // single-step handling, even after a successful predecessor.
             if ran == 0 && count != 0 { break; }
@@ -834,7 +946,10 @@ impl Cache {
             if !block.upper.is_empty() {
                 let now = cpu.cycles + (ran_total + stalls) as u64;
                 b.vu0.cycle = b.vu0.cycle.max(now);
-                let (issued,cost)=b.vu0.issue_run(&block.upper,budget);
+                let (issued,cost)=match &block.upper_native {
+                    Some(run) => run.run(&mut b.vu0,budget),
+                    None => b.vu0.issue_run(&block.upper,budget),
+                };
                 stalls += cost-issued;
                 ran_total += issued;
                 pc = pc.wrapping_add(4*issued);
@@ -1111,7 +1226,7 @@ fn packed(op: Op) -> bool {
         | Pceqh | Pceqb | Pmaxh | Pminh | Pextlb | Pextlh | Pextlw | Pextub | Pextuh | Pextuw
         | Psllh | Psrlh | Psrah | Psllw | Psrlw | Psraw
         | Pcpyh | Pexeh | Prevh | Pexch | Pexew | Pexcw | Prot3w
-        | Pcpyld | Pcpyud) || (matches!(op, Pmaxw | Pminw) && std::is_x86_feature_detected!("sse4.1"))
+        | Pcpyld | Pcpyud | Ppacb | Ppach | Ppacw | Qfsrv) || (matches!(op, Pmaxw | Pminw) && std::is_x86_feature_detected!("sse4.1"))
 }
 
 fn trapping(op: Op) -> bool {
@@ -1123,6 +1238,12 @@ fn dest(i: Inst) -> Option<u8> {
     use Op::*;
     Some(match i.op {
         Sync | Pref | Lwc1 | Mtc1 | Lqc2 => 0,
+        // Caches are not modelled: the index loads (IXLTG / IXLDT / DXLTG /
+        // DXLDT) clear TagLo / TagHi, every other operation does nothing.
+        Cache => 0,
+        Mtsa | Mtsab | Mtsah => 0,
+        Mfsa => i.rd,
+        Mfc0 if stored_cop0(i.rd) => i.rt,
         Qmtc2 => 0,
         Qmfc2 => i.rt,
         Mfc1 => i.rt,
@@ -1145,6 +1266,23 @@ fn dest(i: Inst) -> Option<u8> {
             }
         }
     })
+}
+/// RAM offset of the last byte of a span starting at `va` (RAM address
+/// `pa`). One base register's accesses share a span, and a span can reach
+/// across a page boundary (measured: 0x724 bytes in a movie player's state
+/// update); it is served when the next page follows in RAM, which the
+/// translation of its last byte shows. Longer spans and other memory: None.
+#[inline]
+fn span_end(cpu: &Ee, va: u32, pa: u32, m: &Access) -> Option<u32> {
+    let last = (pa & RAM_MASK) + m.span as u32 - 1;
+    if (va & 4095) + m.span as u32 <= 4096 {
+        return Some(last);
+    }
+    if m.span > 4096 {
+        return None;
+    }
+    let (end, spr) = cpu.native_address(va.wrapping_add(m.span as u32 - 1), m.store)?;
+    (!spr && end < RAM_WINDOW_END && end & RAM_MASK == last).then_some(last)
 }
 fn measured(stats: &mut Option<Stats>, arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block> {
     let Some(s) = stats else { return compile(arena,pc,bytes,iop) };
@@ -1185,18 +1323,6 @@ fn join_call(arena:&mut Arena,cpu:&Ee,b:&Bus,pc:u32,head:&Block)->Option<Block> 
 }
 
 #[cold]
-fn before_store(arena: &mut Arena, pc: u32, block: &Block) -> Option<Block> {
-    // Never splice a target onto the caller's page. A branch without
-    // its delay slot is dropped by compile_path and retried normally.
-    let bytes = &block.words[..block.continuation.map_or(block.words.len(), |(n,_)| n*4)];
-    let at = bytes.chunks_exact(4).position(|w| {
-        memory(decode(u32::from_le_bytes(w.try_into().unwrap())).op)
-            .is_some_and(|(_, write)| write)
-    })?;
-    if at < 2 { return None; }
-    compile(arena, pc, &bytes[..at*4], false)
-}
-
 fn compile(arena: &mut Arena, pc: u32, bytes: &[u8], iop: bool) -> Option<Block> {
     compile_path(arena,pc,bytes,iop,None)
 }
@@ -1219,7 +1345,7 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
         // reservation per block and never speculate past a trapping op.
         let special = match i.op {
             Op::DivS|Op::SqrtS|Op::RsqrtS => Some(Timed::Divider(i.raw)),
-            Op::Mfc0 if i.rd as usize!=aruanps2_ee::reg::RANDOM =>
+            Op::Mfc0 if i.rd as usize!=aruanps2_ee::reg::RANDOM && (iop || !stored_cop0(i.rd)) =>
                 Some(Timed::Cop0{rd:i.rd as usize,word:i.raw}),
             Op::Mult|Op::Multu|Op::Mult1|Op::Multu1|Op::Mfhi|Op::Mfhi1|Op::Mflo|Op::Mflo1 =>
                 Some(Timed::HiLo {
@@ -1273,7 +1399,7 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
         if iop && (i.op == Op::Jalr || packed(i.op) || trapping(i.op)
             || matches!(i.op, Op::Lwu | Op::Ld | Op::Lq | Op::Sd | Op::Sq | Op::Lqc2 | Op::Sqc2)
             || likely(i.op) || uses_fpu(i.op) || matches!(i.op,
-            Op::Qmtc2 | Op::Qmfc2 |
+            Op::Qmtc2 | Op::Qmfc2 | Op::Cache | Op::Mtsa | Op::Mtsab | Op::Mtsah | Op::Mfsa |
             Op::Daddu | Op::Dsubu | Op::Daddiu | Op::Movz | Op::Movn | Op::Sync | Op::Pref
             | Op::Dsll | Op::Dsrl | Op::Dsra | Op::Dsll32 | Op::Dsrl32 | Op::Dsra32
             | Op::Dsllv | Op::Dsrlv | Op::Dsrav)) {
@@ -1300,6 +1426,7 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
                 span: size as u16,
                 step: 0,
                 store: w,
+                at: ops.len() as u8,
             });
             store = w;
         }
@@ -1363,12 +1490,14 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
         has_branch = true;
     }
     let mut upper = Vec::new();
+    let mut upper_raw = Vec::new();
     if !iop && exits == 0 && !has_branch && !matches!(timed, Some((_, Timed::Divider(_))))
         && !ops.iter().any(|i| trapping(i.op)) {
         for word in bytes[ops.len()*4..].chunks_exact(4) {
             let raw = u32::from_le_bytes(word.try_into().ok()?);
             let Some(op) = aruanps2_vu::decode_macro(raw) else { break };
             upper.push(op);
+            upper_raw.push(raw);
         }
     }
     if ops.len() < 2 && timed.is_none() && upper.is_empty() {
@@ -1377,15 +1506,17 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
     if ops.is_empty() {
         return Some(Block {
             continuation: None,
-            scalar:false, split_checked: true,
+            scalar:false,
             timed:None,
             prefixes: Vec::new(),
             interlock: true,
             vu: true,
             fpu: false,
+            cop0: false,
             fpu_dependencies: 0,
             code: None,
             words: bytes[..upper.len() * 4].to_vec(),
+            upper_native: crate::vujit::MacroRun::compile(&upper_raw),
             upper,
             access,
             repeat: false,
@@ -1448,6 +1579,7 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
                 range.span = ((old-lo) as u16 + range.span).max((at-lo) as u16 + m.size as u16);
                 range.offset = lo as u32;
                 range.store |= m.store;
+                range.at = range.at.min(m.at);
                 displacements[n] = (j as i32*8,at);
             } else {
                 displacements[n] = (spans.len() as i32*8,at);
@@ -1837,6 +1969,22 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
                 dynasm!(a;mov eax,[rcx+t];mov [rcx+FPR+foff],eax);
                 continue;
             }
+            if i.op == Cache {
+                if matches!(i.rt, 0x00 | 0x01 | 0x10 | 0x11) {
+                    dynasm!(a;mov DWORD [rcx+TAGLO],0;mov DWORD [rcx+TAGHI],0);
+                }
+                continue;
+            }
+            if matches!(i.op, Mtsa | Mtsab | Mtsah) {
+                if i.rs == 0 { dynasm!(a;xor eax,eax); } else { dynasm!(a;mov eax,[rcx+s]); }
+                match i.op {
+                    Mtsab => dynasm!(a;xor eax,z;and eax,15;shl eax,3),
+                    Mtsah => dynasm!(a;xor eax,z;and eax,7;shl eax,4),
+                    _ => {}
+                }
+                dynasm!(a;mov [rcx+SA],eax);
+                continue;
+            }
             if trapping(i.op) {
                 // Commit only the safe prefix. At overflow, return the
                 // faulting PC and prefix length for precise interpreter retry.
@@ -1864,7 +2012,7 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
             let (s,t) = if previous == Some(t) && matches!(i.op, Addu | Daddu | And | Or | Xor | Nor) {
                 (t,s)
             } else { (s,t) };
-            if previous != Some(s) && !matches!(i.op, Lui | Mfc1 | Sll | Srl | Sra |
+            if previous != Some(s) && !matches!(i.op, Lui | Mfc1 | Mfc0 | Sll | Srl | Sra |
                 Dsll | Dsrl | Dsra | Dsll32 | Dsrl32 | Dsra32) && !packed(i.op) {
                 if s == 0 { dynasm!(a;xor eax,eax); }
                 else if iop { dynasm!(a;mov eax,[rcx+s]); }
@@ -1872,6 +2020,19 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
             }
             match i.op {
                 Mfc1 => dynasm!(a;movsxd rax,DWORD [rcx+FPR+foff]),
+                Mfsa => dynasm!(a;mov eax,[rcx+SA]),
+                Mfc0 => dynasm!(a;movsxd rax,DWORD [rcx+COP0+4*i.rd as i32]),
+                Qfsrv => {
+                    // (rs:rt) >> SA bits: pick three of the four 64-bit
+                    // words by SA bit 6, then two double shifts by SA & 63.
+                    dynasm!(a; push rdx; push r8; mov r11,rcx; mov ecx,[r11+SA]; and ecx,127
+                        ; test ecx,64; jnz >upper
+                        ; mov rax,[r11+t]; mov rdx,[r11+t+8]; mov r8,[r11+s]; jmp >shift
+                        ; upper: ; mov rax,[r11+t+8]; mov rdx,[r11+s]; mov r8,[r11+s+8]
+                        ; shift: ; shrd rax,rdx,cl; shrd rdx,r8,cl
+                        ; mov [r11+d],rax; mov [r11+d+8],rdx; mov rcx,r11; pop r8; pop rdx);
+                    continue;
+                }
                 op if packed(op) => {
                     dynasm!(a;movdqu xmm0,[rcx+s];movdqu xmm1,[rcx+t]);
                     match i.op {
@@ -1919,6 +2080,14 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
                         Pextuw => dynasm!(a;punpckhdq xmm1,xmm0;movdqa xmm0,xmm1),
                         Pcpyld => dynasm!(a;punpcklqdq xmm1,xmm0;movdqa xmm0,xmm1),
                         Pcpyud => dynasm!(a;punpckhqdq xmm0,xmm1),
+                        // Even words / halfwords / bytes of rt, then of rs.
+                        Ppacw => dynasm!(a;pshufd xmm1,xmm1,0x08;pshufd xmm0,xmm0,0x08
+                            ;punpcklqdq xmm1,xmm0;movdqa xmm0,xmm1),
+                        Ppach => dynasm!(a;pshuflw xmm1,xmm1,0x08;pshufhw xmm1,xmm1,0x08;pshufd xmm1,xmm1,0x08
+                            ;pshuflw xmm0,xmm0,0x08;pshufhw xmm0,xmm0,0x08;pshufd xmm0,xmm0,0x08
+                            ;punpcklqdq xmm1,xmm0;movdqa xmm0,xmm1),
+                        Ppacb => dynasm!(a;psllw xmm1,8;psrlw xmm1,8;psllw xmm0,8;psrlw xmm0,8
+                            ;packuswb xmm1,xmm0;movdqa xmm0,xmm1),
                         Pmaxh => dynasm!(a;pmaxsw xmm0,xmm1),
                         Pminh => dynasm!(a;pminsw xmm0,xmm1),
                         Pand => dynasm!(a;pand xmm0,xmm1),
@@ -2081,11 +2250,16 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
                 matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
     let vector = ops.iter().any(|i|matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
     let fpu = ops.iter().any(|i|uses_fpu(i.op));
+    let cop0 = ops.iter().any(|i| matches!(i.op, Op::Cache | Op::Mfc0));
     // Stable memory addresses can be guarded once for all iterations.
     // Exits with partial issue or a likely delay slot still use the
     // standalone path so their fractional trip can be retired precisely.
     let whole = exits == 0 && !ops.iter().any(|i| trapping(i.op) || likely(i.op));
-    let entry = if !iop && timed.is_none() && upper.is_empty() && (!repeat || inert || whole) && !stream {
+    // Any other loop chains one trip at a time: a trip that leaves early
+    // returns its prefix like a straight block, and a full trip jumps to
+    // its own entry again under the same budget.
+    let trips = repeat && (inert || whole);
+    let entry = if !iop && timed.is_none() && upper.is_empty() && !stream {
         let successor = if !has_branch {
             Some(pc_at(ops.len()))
         } else {
@@ -2094,7 +2268,7 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
                 (pc_at(ops.len()-2).wrapping_add(4) & 0xf000_0000) | (br.imm<<2))
         };
         chain::emit(&mut a,pc,&bytes[..ops.len()*4],&access,continuation,successor,
-            exits!=0 || ops.iter().any(|i|trapping(i.op)),ops.iter().any(|i|likely(i.op)),fpu,vector,inert,repeat && !inert,loop_base,tail)
+            exits!=0 || ops.iter().any(|i|trapping(i.op)),ops.iter().any(|i|likely(i.op)),fpu,cop0,vector,inert,trips && !inert,loop_base.filter(|_| trips),tail)
     } else {None};
     // A non-linkable PC can still have a standalone translation.
     if entry.is_none() && let Some(label)=tail {
@@ -2106,12 +2280,13 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
     }
     Some(Block {
         continuation,
-        scalar:scalar_block, split_checked: false,
+        scalar:scalar_block,
         timed,
         prefixes: Vec::new(),
         interlock: !upper.is_empty() || ops.iter().any(|i| matches!(i.op, Op::Qmfc2 | Op::Qmtc2) && i.raw & 1 != 0),
         vu: !upper.is_empty() || vector,
         fpu: matches!(timed, Some((_, Timed::Divider(_)))) || fpu,
+        cop0,
         fpu_dependencies: ops.iter().fold(0, |mask, i| mask | match i.op {
             Op::Swc1 => 1 << i.rt,
             Op::Mfc1 => 1 << i.rd,
@@ -2121,6 +2296,7 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], iop:bool,
         }),
         code: Some(native),
         words: bytes[..(ops.len()+upper.len()) * 4].to_vec(),
+        upper_native: crate::vujit::MacroRun::compile(&upper_raw),
         upper,
         access,
         repeat,
@@ -2154,6 +2330,36 @@ mod tests {
             assert!(c.run(&mut cpu,&mut b,words.len() as u64));
             assert_eq!((cpu.gpr[5],cpu.gpr[6],cpu.gpr[7]),(0x123b,0x123b,0x3434));
         }
+    }
+
+    #[test]
+    fn chains_sample_device_registers_in_their_slow_path() {
+        // Before, a chained block reading an IPU register (or any device
+        // register but four fixed ones) left the chain for the Rust path.
+        let mut b = Bus::new();
+        b.ipu.write(0, 4 << 28); // FDEC with no data: busy
+        let (cmd, ctrl, top) = (b.ipu.read(0), b.ipu.read(1) as u32, b.ipu.read(3));
+        let mut slots = [std::mem::MaybeUninit::<[u32; 18]>::uninit(); MAX];
+        let (intc, vif, gif, tag) = (&raw const b.intc.stat, &raw const b.dmac.ch[0].chcr,
+            &raw const b.dmac.ch[0].chcr, &raw const b.dmac.ch[0].tadr);
+        let access = |offset: u32, size: u8, span: u16| Access { base: 1, offset, size, span, step: 0, store: false, at: 0 };
+        let read = |crossing: bool, b: &mut Bus, slots: &mut [std::mem::MaybeUninit<[u32; 18]>; MAX], va: u32, m: Access, i: usize| {
+            let banks = chain::Banks { scratch: std::ptr::null_mut(), trace: false, intc, vif, gif, tag,
+                bus: std::ptr::from_mut(b), samples: slots.as_mut_ptr(), crossing };
+            chain::special(&banks, va, (va & !4095) | 1, chain::mode(&m, i) as u32)
+        };
+        let p = read(false, &mut b, &mut slots, 0x1000_2000, access(0, 8, 8), 0);
+        assert!(!p.is_null(), "IPU_CMD read in a chain");
+        assert_eq!(unsafe { p.cast::<u64>().read_unaligned() }, cmd);
+        // ld CMD .. ld TOP from one base: one merged span, sampled whole.
+        let p = read(false, &mut b, &mut slots, 0x1000_2000, access(0, 8, 56), 1);
+        assert!(!p.is_null());
+        assert_eq!(unsafe { p.add(0x10).cast::<u32>().read_unaligned() }, ctrl);
+        assert_eq!(unsafe { p.add(0x30).cast::<u64>().read_unaligned() }, top);
+        // Past the slice end the IPU can change at the service point.
+        assert!(read(true, &mut b, &mut slots, 0x1000_2010, access(0x10, 4, 4), 2).is_null());
+        // The GIF FIFO pops on reads: never sampled.
+        assert!(read(false, &mut b, &mut slots, 0x1000_6000, access(0, 4, 4), 3).is_null());
     }
 
     #[test]
@@ -2283,6 +2489,39 @@ mod tests {
                 assert_eq!((cpu.pc,cpu.cycles),(hook,before+2));
             }
         }
+    }
+
+    #[test]
+    fn a_system_call_is_served_without_leaving_the_window() {
+        use crate::kernel::Kernel;
+        let start = 0x80100000;
+        // li v1,1; addiu a0,1; SYSCALL (1 returns 0); addiu a1,1;
+        // addiu a2,1; SYSCALL.
+        let code = [0x24030001, 0x24840001, 0x0000000c, 0x24a50001, 0x24c60001, 0x0000000c];
+        let mut b = Bus::new();
+        let mut reference = Bus::new();
+        for bus in [&mut b, &mut reference] {
+            bus.hle = Some(Box::new(Kernel::new()));
+            for (i, w) in code.into_iter().enumerate() { bus.write32(0x100000 + i as u32 * 4, w); }
+        }
+        let mut c = Cache::new();
+        c.enabled = true;
+        c.entry(start).hot = 12;
+        c.entry(start + 8).hot = 255;
+        c.entry(start + 12).hot = 12;
+        let mut cpu = Ee::new();
+        cpu.jump(start);
+        cpu.gpr[2] = 7;
+        // Game code runs with the kernel's Status (no boot vectors).
+        cpu.cop0[reg::STATUS] = crate::kernel::STATUS_GAME & !aruanps2_ee::status::IE;
+        cpu.refresh();
+        let mut check = Ee::new();
+        check.r = cpu.r.clone();
+        assert!(c.run(&mut cpu, &mut b, 100));
+        assert_eq!(cpu.pc, start + 20, "the window must go on after the call");
+        while check.pc != start + 20 { check.step(&mut reference); }
+        assert_same_ee(&cpu, &check);
+        assert_eq!((cpu.gpr[2], cpu.gpr[5], cpu.gpr[6]), (0, 1, 1));
     }
 
     #[test]
@@ -2763,15 +3002,21 @@ mod tests {
         b.write32(0x4008,12);
         b.write32(0x6000,0x12345678);
         cpu.jump(start);
-        for va in [0x80005ffcu128,0xa0004000] {
-            cpu.r.gpr[1]=va;
-            assert!(!c.run(&mut cpu,&mut b,2));
-            assert_eq!(cpu.pc,start);
-        }
+        // A store into the block's own page through the uncached alias.
+        cpu.r.gpr[1]=0xa0004000;
+        assert!(!c.run(&mut cpu,&mut b,2));
+        assert_eq!(cpu.pc,start);
         cpu.r.gpr[1]=0xa0006000;
         assert!(c.run(&mut cpu,&mut b,2));
         assert_eq!(b.read32(0x6004),0x12345678);
         assert_eq!(c.entry(start).block.as_ref().unwrap().access.len(),1);
+        // The span across the page boundary into the next RAM page.
+        b.write32(0x5ffc,0xcafe_f00d);
+        cpu.jump(start);
+        cpu.r.gpr[1]=0x80005ffc;
+        let end=cpu.cycles+2;
+        assert!(c.run(&mut cpu,&mut b,end));
+        assert_eq!(b.read32(0x6000),0xcafe_f00d);
     }
 
     #[test]
@@ -2878,6 +3123,113 @@ mod tests {
             let end=cpu.cycles+3;
             assert!(c.run(&mut cpu,&mut b,end));
             assert_eq!((cpu.gpr[2],cpu.gpr[3],cpu.gpr[5]),(4,mask as u128,4|mask as u128));
+        }
+    }
+
+    #[test]
+    fn ipu_register_reads_run_natively_and_match_the_interpreter() {
+        // The shape of a movie player's command poll: ld CMD, ld TOP,
+        // lw BP, lw CTRL with ALU work between them, then a SYSCALL.
+        let code = [0xdc220000u32, 0x3c081234, 0xdc250030, 0x35080005,
+            0x8c260020, 0x24090001, 0x8c230010, 0x0000000c];
+        let busy_fdec = |b: &mut Bus| { b.ipu.write(0, 4 << 28); };
+        let idle_with_data = |b: &mut Bus| {
+            b.ipu.write(0, 0);
+            for q in 0..3u128 { b.ipu.feed(0x0123_4567_89ab_cdef_0011_2233_4455_6677 ^ q << 9); }
+        };
+        for setup in [&busy_fdec as &dyn Fn(&mut Bus), &idle_with_data] {
+            let start = 0x80000000;
+            let mut c = Cache::new();
+            c.enabled = true;
+            c.entry(start).hot = 12;
+            let mut b = Bus::new();
+            let mut reference = Bus::new();
+            let mut cpu = Ee::new();
+            let mut check = Ee::new();
+            for (e, bus) in [(&mut cpu, &mut b), (&mut check, &mut reference)] {
+                e.jump(start);
+                e.gpr[1] = crate::bus::IPU_CMD as u128;
+                for (i, w) in code.into_iter().enumerate() { bus.write32(i as u32 * 4, w); }
+                setup(bus);
+            }
+            assert!(c.run(&mut cpu, &mut b, 7), "the block must run natively");
+            for _ in 0..7 { check.step(&mut reference); }
+            assert_eq!((cpu.pc, cpu.cycles), (check.pc, check.cycles));
+            assert_eq!(cpu.gpr, check.gpr);
+        }
+    }
+
+    #[test]
+    fn ram_work_before_a_device_access_runs_natively_up_to_it() {
+        // sd, daddu, sd, daddu, then a device access, then a SYSCALL.
+        // Before, a device store at the end made every earlier instruction
+        // single-step through the interpreter, one dispatch each.
+        let device_store = 0xac250010; // sw r5,0x10(r1): IPU_CTRL
+        let device_load = 0x8ce60000; // lw r6,0(r7): GIF FIFO, not sampled
+        for device in [device_store, device_load] {
+            let start = 0x80000000;
+            let mut c = Cache::new();
+            c.enabled = true;
+            c.entry(start).hot = 12;
+            let mut b = Bus::new();
+            let mut cpu = Ee::new();
+            cpu.jump(start);
+            cpu.gpr[1] = crate::bus::IPU_CMD as u128;
+            cpu.gpr[2] = 0x1111_2222_3333_4444;
+            cpu.gpr[3] = 0x0101_0101_0101_0101;
+            cpu.gpr[4] = 0x80001000;
+            cpu.gpr[7] = 0x1000_6000;
+            for (i, w) in [0xfc820000, 0x0043102d, 0xfc820008, 0x0043102d, device, 0x0000000c]
+                .into_iter().enumerate() {
+                b.write32(i as u32 * 4, w);
+            }
+            assert!(c.run(&mut cpu, &mut b, 64));
+            assert_eq!((cpu.pc, cpu.cycles), (start + 16, 4));
+            assert_eq!(b.read64(0x1000), 0x1111_2222_3333_4444);
+            assert_eq!(b.read64(0x1008), 0x1212_2323_3434_4545);
+            assert_eq!(cpu.gpr[2], 0x1313_2424_3535_4646);
+        }
+    }
+
+    #[test]
+    fn a_span_across_a_page_runs_natively_unless_it_reaches_the_code() {
+        // sw r2,0xf00(r1); sw r3,0x1100(r1) share one span across a page
+        // boundary; addiu r4,r4,1; optionally mult r5,r6 (a timed block
+        // takes the general path); then SYSCALL. Before, every such span
+        // sent its block to the interpreter one instruction at a time.
+        for timed in [false, true] {
+            let mut words = vec![0xac220f00, 0xac231100, 0x24840001];
+            if timed { words.push(0x00a60018); }
+            words.push(0x0000000c);
+            let n = words.len() as u32 - 1;
+            // (code address, r1): the span is 0x80010f00..=0x80011103, or
+            // reaches into the code page at 0x80001000.
+            for (start, base, native) in [(0x8000_0000u32, 0x8001_0000u32, true), (0x8000_1000, 0x8000_0000, false)] {
+                let mut c = Cache::new();
+                c.enabled = true;
+                c.entry(start).hot = 12;
+                let mut b = Bus::new();
+                let mut cpu = Ee::new();
+                cpu.jump(start);
+                cpu.gpr[1] = base as u128;
+                cpu.gpr[2] = 0x1234_5678;
+                cpu.gpr[3] = 0x9abc_def0;
+                cpu.gpr[5] = 3;
+                cpu.gpr[6] = 5;
+                for (i, &w) in words.iter().enumerate() {
+                    b.write32((start & 0x1fff_ffff) + i as u32 * 4, w);
+                }
+                let what = format!("timed {timed} start {start:08X}");
+                assert_eq!(c.run(&mut cpu, &mut b, 64), native, "{what}");
+                if native {
+                    assert_eq!((cpu.pc, cpu.cycles), (start + 4 * n, n as u64), "{what}");
+                    assert_eq!(b.read32((base & 0x1fff_ffff) + 0xf00), 0x1234_5678, "{what}");
+                    assert_eq!(b.read32((base & 0x1fff_ffff) + 0x1100), 0x9abc_def0, "{what}");
+                    assert_eq!(cpu.gpr[4], 1, "{what}");
+                } else {
+                    assert_eq!((cpu.pc, cpu.cycles), (start, 0), "{what}");
+                }
+            }
         }
     }
 
@@ -3270,7 +3622,204 @@ mod tests {
                 tested += 1;
             }
         }
-        assert_eq!(tested, 34 + 7 + 6*32 + 2 * std::is_x86_feature_detected!("sse4.1") as usize);
+        assert_eq!(tested, 38 + 7 + 6*32 + 2 * std::is_x86_feature_detected!("sse4.1") as usize);
+    }
+
+    #[test]
+    fn shift_amount_funnel_shift_packs_and_cache_ops_run_natively() {
+        let start = 0x80000000u32;
+        let mmi = |rd: u32, rs: u32, rt: u32, sa: u32, funct: u32| (0x1c << 26) | rs << 21 | rt << 16 | rd << 11 | sa << 6 | funct;
+        let program = [
+            (1 << 26) | 4 << 21 | 0x18 << 16 | 3, // mtsab r4, 3
+            mmi(3, 1, 2, 27, 0x28),                // qfsrv r3, r1, r2
+            (0x2f << 26) | 0x10 << 16,             // cache 0x10 (DXLTG), 0(r0)
+            5 << 11 | 0x28,                        // mfsa r5
+            mmi(6, 1, 2, 27, 8),                   // ppacb r6, r1, r2
+            mmi(7, 1, 2, 23, 8),                   // ppach r7, r1, r2
+            mmi(8, 1, 2, 19, 8),                   // ppacw r8, r1, r2
+            (1 << 26) | 9 << 21 | 0x19 << 16 | 1, // mtsah r9, 1
+            mmi(10, 2, 1, 27, 0x28),               // qfsrv r10, r2, r1
+            11 << 21 | 0x29,                       // mtsa r11
+            mmi(12, 1, 2, 27, 0x28),               // qfsrv r12, r1, r2
+            (0x2f << 26) | 0x18 << 16,             // cache 0x18, 0(r0)
+            0x0000000c,                            // syscall: ends the block
+        ];
+        let mut b = Bus::new();
+        for (n, w) in program.iter().enumerate() {
+            b.write32(n as u32 * 4, *w);
+        }
+        for (k, sa) in (0..20u32).zip([0u32, 1, 63, 64, 65, 100, 127, 128, 200, 37]).flat_map(|(k, s)| [(k, s), (k + 7, s ^ 0x55)]) {
+            let mut c = Cache::new();
+            c.enabled = true;
+            *c.entry(start) = Entry { pc: start, hot: 12, ..Default::default() };
+            let mut cpu = Ee::new();
+            let mut check = Ee::new();
+            for e in [&mut cpu, &mut check] {
+                e.jump(start);
+                e.gpr[1] = 0x80007fff0000ffff7f0080ff12345678;
+                e.gpr[2] = 0xffff0001000100017f0080ff87654321 ^ (k as u128 * 0x0101_0203_0405_0607_0809);
+                e.gpr[4] = k as u128;
+                e.gpr[9] = (k as u128) << 1;
+                e.gpr[11] = sa as u128;
+                e.cop0[aruanps2_ee::reg::TAGLO] = 0xdead;
+                e.cop0[aruanps2_ee::reg::TAGHI] = 0xbeef;
+            }
+            assert!(c.run(&mut cpu, &mut b, 12));
+            assert!(c.entry(start).block.as_ref().is_some_and(|b| b.code.is_some() && b.cop0), "not compiled");
+            for _ in 0..12 {
+                check.step(&mut b);
+            }
+            assert_eq!((cpu.pc, cpu.cycles, cpu.sa), (check.pc, check.cycles, check.sa), "k {k} sa {sa}");
+            assert_eq!(cpu.gpr, check.gpr, "k {k} sa {sa}");
+            assert_eq!(cpu.cop0, check.cop0, "k {k} sa {sa}");
+        }
+        // User mode without CU0: CACHE must reach the interpreter's
+        // coprocessor-unusable exception, never run natively.
+        let mut c = Cache::new();
+        c.enabled = true;
+        let mut cpu = Ee::new();
+        cpu.jump(start);
+        *c.entry(start) = Entry { pc: start, hot: 12, ..Default::default() };
+        assert!(c.run(&mut cpu, &mut b, 12));
+        cpu.jump(start + 8);
+        cpu.cop0[aruanps2_ee::reg::STATUS] = (cpu.cop0[aruanps2_ee::reg::STATUS]
+            & !(aruanps2_ee::status::KSU | aruanps2_ee::status::EXL | aruanps2_ee::status::ERL | aruanps2_ee::status::CU0))
+            | aruanps2_ee::status::KSU_USER;
+        *c.entry(start + 8) = Entry { pc: start + 8, hot: 12, ..Default::default() };
+        let before = cpu.cycles;
+        c.run(&mut cpu, &mut b, before + 12);
+        assert_eq!((cpu.pc, cpu.cycles), (start + 8, before), "user-mode CACHE ran natively");
+        cpu.step(&mut b);
+        assert_eq!((cpu.cop0[aruanps2_ee::reg::CAUSE] >> 2) & 31, 11);
+    }
+
+    #[test]
+    fn a_loop_with_an_early_exit_chains_one_trip_at_a_time() {
+        // addiu r2,1; beq r2,r3,+4 (leave); nop; addiu r5,2;
+        // bne r2,r4,start; nop; SYSCALL. Before, a loop with an exit had
+        // no chain entry and every trip returned to the dispatcher.
+        let start = 0x80100000;
+        let program = [0x24420001u32, 0x10430004, 0, 0x24a50002, 0x1444fffb, 0, 0x0000000c];
+        let mut b = Bus::new();
+        for (n, w) in program.iter().enumerate() { b.write32(0x100000 + n as u32 * 4, *w); }
+        let mut c = Cache::new();
+        c.enabled = true;
+        *c.entry(start) = Entry { pc: start, hot: 12, ..Default::default() };
+        let prepare = |e: &mut Ee| {
+            e.jump(start);
+            e.gpr[2] = 0;
+            e.gpr[3] = 7;
+            e.gpr[4] = 100;
+            e.gpr[5] = 0;
+        };
+        // The first visit compiles the loop.
+        let mut cpu = Ee::new();
+        prepare(&mut cpu);
+        c.run(&mut cpu, &mut b, 400);
+        let block = c.entry(start).block.as_ref().unwrap();
+        assert!(block.repeat && block.linked, "a loop with an internal exit");
+        assert_ne!(c.entry(start).link, 0, "the loop must be chainable");
+        // The second run enters through the chain.
+        let mut cpu = Ee::new();
+        let mut check = Ee::new();
+        prepare(&mut cpu);
+        prepare(&mut check);
+        assert!(c.run(&mut cpu, &mut b, 400));
+        assert_eq!((cpu.pc, cpu.gpr[2], cpu.gpr[5]), (start + 24, 7, 12));
+        while check.pc != start + 24 { check.step(&mut b); }
+        assert_same_ee(&cpu, &check);
+    }
+
+    #[test]
+    fn ei_and_di_stay_in_the_window_and_unmask_at_once() {
+        use crate::kernel::STATUS_GAME;
+        use aruanps2_ee::status::EIE;
+        // addiu r2; addiu r3; EI; addiu r5; addiu r6; DI; addiu r7;
+        // addiu r8; SYSCALL.
+        let start = 0x80100000;
+        let program = [0x24420001u32, 0x24630001, 0x42000038, 0x24a50001, 0x24c60001,
+            0x42000039, 0x24e70001, 0x25080001, 0x0000000c];
+        let setup = |b: &mut Bus, c: &mut Cache, e: &mut Ee, status: u32| {
+            for (n, w) in program.iter().enumerate() { b.write32(0x100000 + n as u32 * 4, *w); }
+            for (at, hot) in [(0, 12), (8, 255), (12, 12), (20, 255), (24, 12)] {
+                *c.entry(start + at) = Entry { pc: start + at, hot, ..Default::default() };
+            }
+            e.jump(start);
+            e.cop0[reg::STATUS] = status;
+            e.refresh();
+        };
+        // Nothing pending: one window runs every block and both edges.
+        let (mut b, mut reference) = (Bus::new(), Bus::new());
+        let mut c = Cache::new();
+        c.enabled = true;
+        let (mut cpu, mut check) = (Ee::new(), Ee::new());
+        setup(&mut b, &mut c, &mut cpu, STATUS_GAME & !EIE);
+        setup(&mut reference, &mut Cache::new(), &mut check, STATUS_GAME & !EIE);
+        assert!(c.run(&mut cpu, &mut b, 100));
+        assert_eq!(cpu.pc, start + 32, "EI and DI must not end the window");
+        for _ in 0..8 { check.step(&mut reference); }
+        assert_same_ee(&cpu, &check);
+        // A pending interrupt that EI unmasks is taken right after it.
+        let mut b = Bus::new();
+        let mut c = Cache::new();
+        c.enabled = true;
+        let mut cpu = Ee::new();
+        setup(&mut b, &mut c, &mut cpu, STATUS_GAME & !EIE);
+        b.intc.mask = 1 << crate::intc::INT_VBON;
+        b.intc.raise(crate::intc::INT_VBON);
+        c.run(&mut cpu, &mut b, 100);
+        assert_eq!(cpu.pc, start + 12);
+        assert_ne!(cpu.cop0[reg::STATUS] & EIE, 0);
+        cpu.step(&mut b);
+        assert_eq!(cpu.pc, 0x80000200, "the interrupt is taken before the next instruction");
+    }
+
+    #[test]
+    fn stored_cop0_reads_run_natively_and_can_chain() {
+        // A movie player's cache loop: cache DXLTG; mfc0 TagLo; mfc0
+        // Status; addiu; then a SYSCALL. The MFC0s made the block "timed",
+        // so it never chained and every pass went through the dispatcher.
+        let start = 0x80100000;
+        let program = [0xbc900000u32, 0x4002e000, 0x40036000, 0x24450001, 0x0000000c];
+        let mut b = Bus::new();
+        for (n, w) in program.iter().enumerate() {
+            b.write32(0x100000 + n as u32 * 4, *w);
+        }
+        let mut c = Cache::new();
+        c.enabled = true;
+        *c.entry(start) = Entry { pc: start, hot: 12, ..Default::default() };
+        let mut cpu = Ee::new();
+        let mut check = Ee::new();
+        for e in [&mut cpu, &mut check] {
+            e.jump(start);
+            e.gpr[2] = 0xaaaa_bbbb_cccc_dddd_eeee_ffff_1111_2222;
+            e.gpr[3] = 0x3333_4444_5555_6666_7777_8888_9999_0000;
+            e.gpr[4] = 0x80001000;
+            e.cop0[aruanps2_ee::reg::TAGLO] = 0xdead;
+        }
+        assert!(c.run(&mut cpu, &mut b, 4));
+        let block = c.entry(start).block.as_ref().unwrap();
+        assert!(block.timed.is_none() && block.cop0, "MFC0 of a stored register is not timed");
+        assert_ne!(c.entry(start).link, 0, "the block must be chainable");
+        for _ in 0..4 {
+            check.step(&mut b);
+        }
+        assert_same_ee(&cpu, &check);
+        assert_eq!(cpu.gpr[2] as u32, 0, "CACHE cleared TagLo before the read");
+        // Count still goes through the timed path.
+        assert!(!stored_cop0(aruanps2_ee::reg::COUNT as u8) && !stored_cop0(aruanps2_ee::reg::RANDOM as u8));
+        // User mode without CU0: the reads must reach the interpreter's
+        // coprocessor-unusable exception, never run natively.
+        cpu.jump(start + 4);
+        cpu.cop0[aruanps2_ee::reg::STATUS] = (cpu.cop0[aruanps2_ee::reg::STATUS]
+            & !(aruanps2_ee::status::KSU | aruanps2_ee::status::EXL | aruanps2_ee::status::ERL | aruanps2_ee::status::CU0))
+            | aruanps2_ee::status::KSU_USER;
+        *c.entry(start + 4) = Entry { pc: start + 4, hot: 12, ..Default::default() };
+        let before = cpu.cycles;
+        c.run(&mut cpu, &mut b, before + 4);
+        assert_eq!((cpu.pc, cpu.cycles), (start + 4, before), "user-mode MFC0 ran natively");
+        cpu.step(&mut b);
+        assert_eq!((cpu.cop0[aruanps2_ee::reg::CAUSE] >> 2) & 31, 11);
     }
 
     #[test]

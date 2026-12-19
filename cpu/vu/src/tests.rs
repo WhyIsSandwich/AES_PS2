@@ -1531,6 +1531,41 @@ fn packed_fmac_matches_integer_model() {
     }
 }
 
+/// Every operand class goes through the packed path now (the exact
+/// double-precision form takes what the single-precision one refuses):
+/// zeros, denormals, tiny and huge exponents, exponent 255, overflow and
+/// underflow. Same values and MAC flags as the integer model.
+#[cfg(target_arch="x86_64")]
+#[test]
+fn packed_math_matches_integer_model_for_every_operand_class() {
+    if !std::is_x86_feature_detected!("avx512f") { return; }
+    let mut vu = Vu::new(1);
+    let mut seed = 0x2545_F491u32;
+    let mut random = || {
+        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+        let exp = match seed % 7 { 0 => 0, 1 => 255, 2 => seed >> 25, 3 => 128 + (seed >> 25), _ => (seed >> 24) & 255 };
+        (seed & 0x807f_ffff) | exp << 23
+    };
+    for _ in 0..5000 {
+        vu.vf[1] = std::array::from_fn(|_| random());
+        vu.vf[2] = std::array::from_fn(|_| random());
+        vu.acc = std::array::from_fn(|_| random());
+        for op in [Fmac::Add,Fmac::Sub,Fmac::Mul,Fmac::Madd,Fmac::Msub] {
+            for (src, dest) in [(Src::Ft, 15), (Src::Ft, 9), (Src::Bc(2), 14), (Src::Ft, 1)] {
+                let up = Upper::Arith {op,src,acc:false,dest,fd:3,fs:1,ft:2};
+                let packed = vu.upper_compute(&up);
+                vu.packed_math = false;
+                let scalar = vu.upper_compute(&up);
+                vu.packed_math = true;
+                assert_eq!(packed.mac, scalar.mac, "{op:?} {:08X?} {:08X?} acc {:08X?}", vu.vf[1], vu.vf[2], vu.acc);
+                for k in 0..4 {
+                    if dest & fbit(k) != 0 { assert_eq!(packed.vals[k as usize], scalar.vals[k as usize], "{op:?} lane {k}"); }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_arch="x86_64")]
 #[test]
 fn cross_products_preserve_flags_and_masked_lanes() {
@@ -1577,5 +1612,48 @@ fn predecoded_macro_stream_matches_vu_pipeline() {
             assert_eq!(a.vf_ready, b.vf_ready);
             assert_eq!(a.drained_view(), b.drained_view());
         }
+    }
+}
+
+/// Retiring an issue log in one pass (`land_records`) against landing
+/// each record in order: plain sign / zero records, full MAC records and
+/// CLIP records mixed, some still in flight, from any MAC / status / CLIP.
+#[test]
+fn issue_log_retires_like_landing_each_record_in_order() {
+    let mut seed = 0x1234_5678_9ABC_DEF1u64;
+    let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    for _ in 0..20_000 {
+        let mut v = Vu::new(1);
+        v.mac = next() as u16;
+        v.status = next() as u16 & 0xFFF;
+        v.clip = next() as u32 & 0xFF_FFFF;
+        let start = next() % 1000;
+        let mut issue = start;
+        let records: Vec<[u64; 2]> = (0..next() % 40).map(|_| {
+            issue += 1 + next() % 3;
+            let r = next();
+            let masks = match r % 4 {
+                0 => 0x1_0000 | (r >> 8) & 0xFFFF,
+                1 => 0x100 | (r >> 8) & 63,
+                _ => (r >> 8) & 0xFF,
+            };
+            [issue, masks]
+        }).collect();
+        let through = issue.saturating_sub(next() % 6);
+        let mut want = v.clone();
+        let end = through + 1;
+        for &[at, m] in &records {
+            let (kind, val) = if m & 0x1_0000 != 0 { (EV_MAC, m as u32 & 0xFFFF) }
+                else if m & 256 != 0 { (EV_CLIP, m as u32 & 63) }
+                else { (EV_MAC, (m as u8).reverse_bits() as u32) };
+            let ev = FlagEv { due: at + FLAG_LATENCY, kind, val };
+            if ev.due < end { apply_ev(&mut want.mac, &mut want.status, &mut want.clip, ev); }
+            else { want.flag_q.push_back(ev); }
+        }
+        want.cycle = through;
+        v.retire_arithmetic(&records, through);
+        assert_eq!((v.mac, v.status, v.clip, v.cycle), (want.mac, want.status, want.clip, want.cycle), "{records:x?} through {through}");
+        assert_eq!(v.flag_q.iter().map(|e| (e.due, e.kind, e.val)).collect::<Vec<_>>(),
+            want.flag_q.iter().map(|e| (e.due, e.kind, e.val)).collect::<Vec<_>>());
     }
 }

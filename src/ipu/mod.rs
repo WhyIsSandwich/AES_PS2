@@ -140,8 +140,18 @@ impl Ipu {
             0 => self.value as u64 | busy << 63,
             1 => self.ctrl as u64 | busy << 31 | fifo | (self.output.len().min(8) as u64) << 4,
             2 => self.pos as u64 & 127 | fifo << 8 | (q.min(2) as u64) << 16,
-            _ => self.bits().peek(32).map(u64::from).unwrap_or(1 << 63),
+            _ => self.top(),
         }
+    }
+    /// IPU_TOP: the next 32 bits. With fewer in the IPU it is BUSY and
+    /// shows the bits it has, left-aligned (games test those for a start
+    /// code without waiting for BUSY).
+    fn top(&self) -> u64 {
+        let b = self.bits();
+        b.peek(32).map(u64::from).unwrap_or_else(|_| {
+            let n = (self.input.len() * 8).saturating_sub(self.pos).min(31);
+            b.peek(n).map_or(0, |v| u64::from(v) << (32 - n)) | 1 << 63
+        })
     }
     pub(crate) fn report(&self) -> String {
         format!(
@@ -177,6 +187,19 @@ impl Ipu {
             self.value = self.bits().peek(32).unwrap_or(0)
         }
         self.pump()
+    }
+    /// Output quadwords that can leave without the decoder doing anything:
+    /// [`Ipu::pop`] runs it only once the output is down to 8 quadwords.
+    pub fn idle_output(&self) -> usize {
+        self.output.len().saturating_sub(9)
+    }
+    /// Moves `n` <= [`Ipu::idle_output`] quadwords to `dst` (16 bytes each,
+    /// little-endian), the same as `n` pops.
+    pub fn take_output(&mut self, n: usize, dst: &mut [u8]) {
+        debug_assert!(n <= self.idle_output() && dst.len() == 16 * n);
+        for (q, d) in self.output.drain(..n).zip(dst.chunks_exact_mut(16)) {
+            d.copy_from_slice(&q.to_le_bytes());
+        }
     }
     pub fn pop(&mut self) -> (Option<u128>, bool) {
         let q = self.output.pop_front();

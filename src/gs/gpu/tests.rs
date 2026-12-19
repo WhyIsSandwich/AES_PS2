@@ -1148,6 +1148,89 @@ fn one_to_one_copies_keep_hi_res_samples() {
     }
 }
 
+/// Klonoa 2's title sky: a small uploaded texture magnified with bilinear
+/// filtering. At k x its sample planes hold k x k copies of each native
+/// texel, so the filter must blend native neighbours: sample 0 of every
+/// pixel is then the native picture, and the blocks carry the gradient
+/// (blending the copies made every texel a flat block). A render target
+/// drawn at k x and sampled 1:1 with bilinear keeps its own samples.
+#[test]
+fn magnified_native_textures_filter_across_native_texels() {
+    for k in [2u32, 3, 4] {
+        let Some(mut p) = Pair::new(1, false) else {
+            return;
+        };
+        p.gpu.set_scale(k);
+        let g = &mut p.gs;
+        // A 16 x 16 PSMCT32 texture at block 0x800, 4x magnified (each
+        // native pixel steps 4/16 texel: room for k x finer fractions).
+        g.write_reg(BITBLTBUF, 0x800u64 << 32 | 1 << 48);
+        g.write_reg(TRXPOS, 0);
+        g.write_reg(TRXREG, 16 | 16 << 32);
+        g.write_reg(TRXDIR, 0);
+        let mut r = Rng(7);
+        for _ in 0..128 {
+            let px = |r: &mut Rng| (r.next() & 0xFF_FFFF | 0x8000_0000) as u64;
+            let (a, b) = (px(&mut r), px(&mut r));
+            g.write_reg(HWREG, a | b << 32);
+        }
+        g.write_reg(FRAME_1, 1 << 16);
+        g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+        g.write_reg(TEX0_1, 0x800 | 1 << 14 | 4 << 26 | 4 << 30 | 1 << 34 | 1 << 35);
+        g.write_reg(TEX1_1, 1 | 1 << 5); // LCM, K = 0: magnify, MMAG linear
+        g.write_reg(PRIM, PRIM_SPRITE as u64 | 1 << 4 | 1 << 8);
+        g.write_reg(UV, 0);
+        g.write_reg(XYZ2, 0);
+        g.write_reg(UV, 256 | 256 << 16);
+        g.write_reg(XYZ2, (64 * 16) | (64 * 16) << 16);
+        p.check("magnified sprite");
+        let planes = p.gpu.read_planes();
+        let nat = p.gpu.read_back();
+        let kk = (k * k) as usize;
+        let (mut wrong, mut split) = (0, 0);
+        for y in 0..64 {
+            for x in 0..64 {
+                let a = crate::gs::swizzle::addr_psmct32(0, 1, x, y);
+                let n = u32::from_le_bytes(nat[a * 4..a * 4 + 4].try_into().unwrap());
+                wrong += (planes[a * kk] != n) as u32;
+                split += (1..kk).any(|j| planes[a * kk + j] != planes[a * kk]) as u32;
+            }
+        }
+        assert_eq!(wrong, 0, "k {k}: sample 0 differs from the native picture");
+        assert!(split > 3000, "k {k}: only {split} of 4096 pixels have a gradient inside");
+
+        // A render target drawn at k x, copied 1:1 with bilinear filtering
+        // at texel centres: the copy's samples are the source's.
+        let Some(mut p) = Pair::new(1, false) else {
+            return;
+        };
+        p.gpu.set_scale(k);
+        tri_scene(&mut p.gs);
+        let g = &mut p.gs;
+        g.write_reg(FRAME_1, 0x40 | 1 << 16);
+        g.write_reg(TEX0_1, 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35);
+        g.write_reg(TEX1_1, 1 | 1 << 5);
+        g.write_reg(PRIM, PRIM_SPRITE as u64 | 1 << 4 | 1 << 8);
+        g.write_reg(UV, 8 | 8 << 16);
+        g.write_reg(XYZ2, 0);
+        g.write_reg(UV, (64 * 16 + 8) | (64 * 16 + 8) << 16);
+        g.write_reg(XYZ2, (64 * 16) | (64 * 16) << 16);
+        p.check("bilinear 1:1 copy");
+        let planes = p.gpu.read_planes();
+        let mut diff = 0;
+        for y in 0..64 {
+            for x in 0..64 {
+                let a = crate::gs::swizzle::addr_psmct32(0, 1, x, y);
+                let b = crate::gs::swizzle::addr_psmct32(0x800, 1, x, y);
+                for j in 0..kk {
+                    diff += (planes[a * kk + j] != planes[b * kk + j]) as u32;
+                }
+            }
+        }
+        assert_eq!(diff, 0, "k {k}: bilinear 1:1 copy of a k x render target lost its samples");
+    }
+}
+
 #[test]
 fn two_renderers_agree() {
     let run = || -> Option<Vec<u8>> {

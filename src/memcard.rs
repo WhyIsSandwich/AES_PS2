@@ -103,7 +103,7 @@ impl Timestamp {
             0, self.sec, self.min, self.hour, self.day, self.month, y[0], y[1],
         ]
     }
-    fn from_bytes(b: &[u8]) -> Timestamp {
+    pub(crate) fn from_bytes(b: &[u8]) -> Timestamp {
         Timestamp {
             sec: b[1],
             min: b[2],
@@ -388,6 +388,20 @@ impl Card {
             data: format(clock),
             dirty: false,
         }
+    }
+
+    /// Writes a fresh file system over the whole card (libmc's format).
+    pub fn reformat(&mut self, clock: Timestamp) {
+        self.data = format(clock);
+        self.dirty = true;
+    }
+
+    /// Erases every block, leaving no file system (libmc's unformat).
+    /// The erased value is the one the card's flags selected before.
+    pub fn unformat(&mut self) {
+        let v = erased_byte(self.data[0x151]);
+        self.data.fill(v);
+        self.dirty = true;
     }
 
     /// A card from image bytes: 0x840000 bytes with ECC, or a plain

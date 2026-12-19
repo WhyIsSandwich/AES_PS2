@@ -6,6 +6,13 @@ pub(crate) const INVALID: i32 = -2;
 pub(crate) const FULL: i32 = -3;
 pub(crate) const MISSING: i32 = -4;
 pub(crate) const DENIED: i32 = -5;
+/// Assumption: renaming onto an existing name answers
+/// sceMcResFailReplace (-8, libmc-common.h); the reply is not documented.
+pub(crate) const RENAME_TAKEN: i32 = -8;
+/// Assumption: the attribute bits a caller can change (read, write,
+/// execute, copy protection, PDA application, PS1 data, hidden); the type
+/// bits (file, directory, closed, 0x0400, exists) stay the card's.
+const SETTABLE_MODE: u16 = MODE_READ | MODE_WRITE | MODE_EXEC | MODE_PROTECTED | 0x0800 | 0x1000 | MODE_HIDDEN;
 
 pub(crate) struct Volume<'a> {
     card: &'a mut Card,
@@ -232,6 +239,44 @@ impl<'a> Volume<'a> {
         e.mode &= !MODE_EXISTS;
         self.write_entry(p, &e)
     }
+    /// libmc's set file information: `info` is a `sceMcTblGetDir` (64
+    /// bytes, libmc-common.h); `flags` selects the creation time (1), the
+    /// modification time (2), the attributes (4) and the name (0x10, the
+    /// rename form).
+    pub fn set_info(&mut self, path: &str, info: &[u8; 64], flags: u32) -> ResultMc<()> {
+        let (p, mut e) = self.find(path)?;
+        if p == self.root().0 {
+            return Err(DENIED);
+        }
+        if flags & 1 != 0 {
+            e.created = Timestamp::from_bytes(&info[0..8]);
+        }
+        if flags & 2 != 0 {
+            e.modified = Timestamp::from_bytes(&info[8..16]);
+        }
+        if flags & 4 != 0 {
+            let attr = u16::from_le_bytes([info[20], info[21]]);
+            e.mode = (e.mode & !SETTABLE_MODE) | (attr & SETTABLE_MODE);
+        }
+        if flags & 0x10 != 0 {
+            let raw = &info[32..64];
+            let raw = &raw[..raw.iter().position(|&c| c == 0).unwrap_or(32)];
+            let name = std::str::from_utf8(raw).map_err(|_| DENIED)?;
+            if name.is_empty() || name.len() > 31 || name.contains('/') || name == "." || name == ".." {
+                return Err(DENIED);
+            }
+            if name != e.name {
+                let parent = path.rsplit_once('/').map_or("", |(d, _)| d);
+                let (_, dir) = self.find(parent)?;
+                if self.entries(&dir)?.iter().skip(2).any(|(_, x)| x.exists() && x.name == name) {
+                    return Err(RENAME_TAKEN);
+                }
+                e.name = name.to_string();
+            }
+        }
+        self.write_entry(p, &e)
+    }
+
     pub fn read(&self, path: &str, pos: usize, len: usize) -> ResultMc<Vec<u8>> {
         let (_, e) = self.find(path)?;
         if e.is_dir() {
