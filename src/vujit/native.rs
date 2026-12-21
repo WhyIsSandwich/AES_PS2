@@ -10,10 +10,14 @@ const I:i32=offset_of!(Vu,i) as i32;
 const PC:i32=offset_of!(Vu,tpc) as i32;
 fn vf(r:u8)->i32 { offset_of!(Vu,vf) as i32 + 16*r as i32 }
 
-unsafe extern "win64" fn commit(v:*mut Vu, events:*const [u64;2],bytes:usize) {
+unsafe extern "win64" fn commit(v:*mut Vu, events:*const [u32;2],bytes:usize) {
     // SAFETY: the block owns the machine and appends at most one initialized
     // record per pair into its aligned stack buffer, valid throughout this call.
-    unsafe { (*v).finish_arithmetic(std::slice::from_raw_parts(events,bytes/16)) }
+    unsafe {
+        let end=(*v).cycle;
+        (*v).retire_packed(std::slice::from_raw_parts(events,bytes/8),end-1);
+        (*v).cycle=end;
+    }
 }
 
 pub(super) fn flush(a:&mut Assembler) {
@@ -131,7 +135,8 @@ impl Exits {
                 unexact(a,false);
                 dynasm!(a; test eax,lanes; jnz =>slow);
             }
-            dynasm!(a; jmp =>tail);
+            // The main path's flag extraction compares with XMM5 = 0.
+            dynasm!(a; vpxor xmm5,xmm5,xmm5; jmp =>tail);
         }
         for (slow,resume,n) in self.arithmetic {
             dynasm!(a; =>slow; vzeroupper);
@@ -173,13 +178,139 @@ fn math(a:&mut Assembler,op:Fmac,mask:u8,slow:Option<Label>,exits:&mut Exits) {
     let (careful,tail)=(a.new_dynamic_label(),a.new_dynamic_label());
     exits.careful.push((careful,tail,slow.unwrap(),op,lanes));
     guard(a,accumulate);
-    dynasm!(a; test eax,lanes*17; jnz =>careful);
+    // A full-register write needs no lane mask: the record holds sign
+    // bits 0-3 and zero bits 4-7 only, and so does the guard result.
+    if lanes == 15 {
+        dynasm!(a; test eax,eax; jnz =>careful);
+    } else {
+        dynasm!(a; test eax,lanes*17; jnz =>careful);
+    }
     compute_packed(a,op);
     if accumulate { accumulate_packed(a,op); }
     dynasm!(a; =>tail);
-    dynasm!(a; vzeroupper; movmskps eax,xmm0; pxor xmm3,xmm3; cmpps xmm3,xmm0,0
-        ; movmskps edx,xmm3; shl edx,4; or eax,edx; and eax,lanes*17
-        ; mov [rsp+r12+48],r9; mov [rsp+r12+56],rax; add r12,16);
+    // Fuse sign and zero lanes in one extraction. The lower half
+    // preserves the sign of -0, the upper half marks both zero signs.
+    // XMM5 is still zero from the guard (the careful path restores it).
+    dynasm!(a; vcmpps xmm3,xmm0,xmm5,0
+        ; vinserti128 ymm3,ymm0,xmm3,1);
+    a.extend([0xc5u8,0xfc,0x50,0xc3]); // vmovmskps eax,ymm3
+    dynasm!(a; vzeroupper);
+    if lanes != 15 {
+        dynasm!(a; and eax,lanes*17);
+    }
+    dynasm!(a; mov [rsp+r12+48],r9d; mov [rsp+r12+52],eax; add r12,8);
+}
+
+// Relative issue times for straight-line VU1 code. Runtime stalls can
+// only increase a gap. After an unknown wait, start a new exact interval
+// but retain the lower bound across it. Each pair can append one record.
+#[derive(Default)]
+struct Schedule {
+    time: [u8; PAIRS + 1],
+    exact_from: u8,
+    records: [(u8, bool); PAIRS], // pair number, CLIP rather than MAC
+    count: usize,
+}
+
+impl Schedule {
+    fn issue(&mut self, n: u8, unknown: bool, producer: u8) -> Option<u8> {
+        let i = n as usize;
+        let earliest = self.time[i-1] + 1;
+        if unknown { self.exact_from = n; }
+        self.time[i] = earliest;
+        if producer == 0 { return Some(0); }
+        let delay = (self.time[producer as usize] + 4).saturating_sub(earliest);
+        if delay != 0 && producer < self.exact_from {
+            self.exact_from = n;
+            None
+        } else {
+            self.time[i] += delay;
+            Some(delay)
+        }
+    }
+
+    fn record(&mut self, n: u8, clip: bool) {
+        self.records[self.count] = (n,clip);
+        self.count += 1;
+    }
+
+    // Negative offsets from the log cursor. An intervening dynamic stall
+    // can change which producer is newest, so use the general scan then.
+    fn landed(&self, n: u8, clip: bool) -> Option<[i32; 2]> {
+        let mut offsets = [0; 2];
+        let mut found = 0;
+        for (i, &(writer, kind)) in self.records[..self.count].iter().rev().enumerate() {
+            if kind != clip { continue; }
+            if self.time[n as usize] - self.time[writer as usize] < 4 {
+                if writer < self.exact_from { return None; }
+                continue;
+            }
+            offsets[found] = -8 * (i as i32 + 1);
+            if !clip || found == 1 { return Some(offsets); }
+            found += 1;
+        }
+        None
+    }
+}
+
+#[test]
+fn scheduled_flags_respect_unknown_stalls_and_mixed_records() {
+    let mut s = Schedule::default();
+    assert_eq!(s.issue(1, false, 0), Some(0));
+    s.record(1, false);
+    assert_eq!(s.issue(2, false, 1), Some(3));
+    assert_eq!(s.landed(2, false), Some([-8,0]));
+    s.record(2, true);
+    s.issue(3, false, 0);
+    s.record(3, true);
+    s.issue(4, true, 0);
+    assert_eq!(s.landed(4, true), None);
+    assert_eq!(s.issue(5, false, 3), None);
+    s.record(5, false);
+    s.issue(6, false, 0);
+    assert_eq!(s.landed(6, true), None);
+    s.issue(7, false, 0);
+    assert_eq!(s.landed(7, true), Some([-16,-24]));
+    assert_eq!(s.landed(7, false), Some([-32,0]));
+}
+
+/// The translation of a VU1 block that fits in the budget: no budget
+/// checks, so the block only leaves after a delay slot (a taken branch or the
+/// program end), a D / T break, or its last pair. A lane's ready clock is
+/// stored only where something can read it back: a stall in this block that
+/// cannot be resolved at compile time, or an exit fewer than three issues
+/// later (lanes issued earlier have landed by then: every issue takes a cycle).
+#[derive(Clone)]
+pub(super) struct Plan {
+    /// Upper bound of the cycles the block takes: each pair one cycle, an
+    /// operand stall below the FMAC latency, and Q / P waits.
+    pub bound: i32,
+    exit_near: Vec<bool>,
+    /// (writer issue, lane) pairs a stall reads back from memory.
+    waited: Vec<(u8, u8)>,
+}
+
+impl Plan {
+    pub fn new(pairs: &[MicroPair], waited: Vec<(u8, u8)>) -> Self {
+        let count = pairs.len();
+        let exit: Vec<bool> = (0..count).map(|n| {
+            let (_, _, uw, _) = pairs[n].pipes();
+            n == 0 || delayed(&pairs[n - 1]) || uw & (D_BIT | T_BIT) != 0 || n + 1 == count
+        }).collect();
+        let exit_near = (0..count).map(|n| exit[n..(n + 3).min(count)].iter().any(|&e| e)).collect();
+        let bound = pairs.iter().map(|p| 4 + match p.pipes().1 {
+            Lower::Div{..} | Lower::Sqrt{..} | Lower::Rsqrt{..} | Lower::Waitq => 32,
+            Lower::Waitp | Lower::Efu{..} | Lower::Mfp{..} => 128,
+            _ => 0,
+        }).sum();
+        Self { bound, exit_near, waited }
+    }
+
+    /// The pair with this issue number writes `lane` (0..128): store its
+    /// ready clock?
+    fn publish(&self, issue: u8, lane: usize) -> bool {
+        self.exit_near[issue as usize - 1] || self.waited.contains(&(issue, lane as u8))
+    }
 }
 
 // Known issue numbers live only while emitting a straight-line block.
@@ -188,13 +319,24 @@ pub(super) struct Dependencies {
     writer: [u8; 128],
     issue: u8,
     observed: u128,
+    schedule: Option<Schedule>,
+    /// In-block results a stall read back from memory (writer issue, lane).
+    pub waited: Vec<(u8, u8)>,
+    pub plan: Option<Plan>,
+    /// Record data memory access clocks (VU1 on its own thread).
+    pub touch: bool,
 }
 impl Dependencies {
-    pub fn new() -> Self { Self { writer:[0;128], issue:0, observed:0 } }
+    pub fn new() -> Self { Self { writer:[0;128], issue:0, observed:0, schedule:None, waited:Vec::new(), plan:None, touch:false } }
+
+    pub fn micro(unit:u8) -> Self {
+        Self { schedule:(unit == 1).then(Schedule::default), ..Self::new() }
+    }
 
     fn reads(&mut self, a:&mut Assembler, pair:&MicroPair) {
         self.issue += 1;
         let mut latest = 0;
+        let mut incoming = false;
         let mut pending = None;
         for lane in pair.read_lanes() {
             let bit = 1u128 << lane;
@@ -205,7 +347,7 @@ impl Dependencies {
                 // All incoming lanes were issued before this block.
                 // With a four-cycle latency only the first three pairs
                 // can still be waiting for an external producer.
-                if self.issue < 4 { Self::wait(a,lane); }
+                if self.issue < 4 { incoming = true; Self::wait(a,lane); }
             } else if writer > latest && self.issue - writer < 4 {
                 // Both pipes publish at issue+4. Waiting for the newest
                 // producer covers all earlier producers in this block.
@@ -213,7 +355,14 @@ impl Dependencies {
                 pending = Some(lane);
             }
         }
-        if let Some(lane) = pending { Self::wait(a,lane); }
+        if let Some(schedule) = &mut self.schedule
+            && let Some(delay) = schedule.issue(self.issue, incoming, latest)
+        {
+            if delay != 0 { dynasm!(a; add r9,delay as i32); }
+        } else if let Some(lane) = pending {
+            self.waited.push((latest, lane));
+            Self::wait(a,lane);
+        }
     }
 
     fn wait(a:&mut Assembler,lane:u8) {
@@ -236,10 +385,19 @@ fn store(deps:&mut Dependencies,a:&mut Assembler,target:Option<u8>,mask:u8,src:u
     // Full-register writes publish the same ready clock in every
     // lane. Two packed stores replace four scalar stores. XMM4 is
     // already the lane merge scratch and never carries an operand.
+    // Fast translations publish ready clocks only where they can be read.
+    let publish = |deps: &Dependencies, lane: usize| deps.plan.as_ref().is_none_or(|p| p.publish(deps.issue, lane));
+    if let Some(r) = target && deps.plan.is_some()
+        && (0..4).any(|l| mask & (8 >> l) != 0 && publish(deps, 4 * r as usize + l))
+    {
+        dynasm!(a; lea r8,[r9+4]);
+    }
     if mask == 15 && let Some(r) = target {
         let at = Vu::READY_OFFSET as i32 + 32 * r as i32;
-        dynasm!(a; movq xmm4,r8; punpcklqdq xmm4,xmm4
-            ; movdqu [rbx+at],xmm4; movdqu [rbx+at+16],xmm4);
+        if (0..4).any(|l| publish(deps, 4 * r as usize + l)) {
+            dynasm!(a; movq xmm4,r8; punpcklqdq xmm4,xmm4
+                ; movdqu [rbx+at],xmm4; movdqu [rbx+at+16],xmm4);
+        }
         deps.writer[4*r as usize..4*r as usize+4].fill(deps.issue);
         deps.observed &= !(15u128 << (4*r));
         return;
@@ -252,10 +410,13 @@ fn store(deps:&mut Dependencies,a:&mut Assembler,target:Option<u8>,mask:u8,src:u
         }
         if let Some(r)=target {
             let index = 4*r as usize + lane as usize;
+            let stored = publish(deps, index);
             deps.writer[index] = deps.issue;
             deps.observed &= !(1u128 << index);
-            let at=Vu::READY_OFFSET as i32+32*r as i32+8*lane;
-            dynasm!(a; mov [rbx+at],r8);
+            if stored {
+                let at=Vu::READY_OFFSET as i32+32*r as i32+8*lane;
+                dynasm!(a; mov [rbx+at],r8);
+            }
         }
     }
 }
@@ -295,7 +456,25 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
     // helper (which also lands Q, so not with a Q operand) otherwise.
     let inline_read = !matches!(up,Upper::Arith{src:Src::Q,..})
         && matches!(lo,Lower::Fcget{it}|Lower::Fm{it,..} if it!=0);
-    if flags_due {
+    // A Q/P interlock can insert a variable gap before this pair.
+    // A possible helper call consumes the log on at least one path.
+    let mut direct = None;
+    if let Some(schedule) = &mut deps.schedule {
+        if wait != 0 { schedule.exact_from = deps.issue; }
+        if inline_read {
+            direct = schedule.landed(deps.issue, matches!(lo, Lower::Fcget{..}));
+        }
+        if flags_due && direct.is_none() { schedule.count = 0; }
+        match up {
+            Upper::Clip{..} => schedule.record(deps.issue, true),
+            Upper::Arith{op,..} if op.flags() => schedule.record(deps.issue, false),
+            Upper::Opmula{..} | Upper::Opmsub{..} => schedule.record(deps.issue, false),
+            _ => {}
+        }
+    }
+    if let Some(offsets) = direct {
+        direct_flags(a,lo,offsets);
+    } else if flags_due {
         let done=a.new_dynamic_label();
         if inline_read {
             let fallback=a.new_dynamic_label();
@@ -309,10 +488,16 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
             ; call rax; xor r12d,r12d; mov r13,[rbx+CLOCK]; mov r9,r13);
         if inline_read { flags(a,lo); }
         dynasm!(a; =>done);
-    } else if wait!=0 || matches!(lo,Lower::Mfp{..}) || matches!(up,Upper::Arith{src:Src::Q,..}) {
+    } else if wait>=2 || matches!(lo,Lower::Mfp{..}) {
+        // P consumers (EFU, WAITP, MFP): the helper lands P and Q.
         let sync=sync as *const () as i64;
         dynasm!(a; mov rcx,rbx; mov rdx,r9; mov r8d,wait; mov rax,QWORD sync
             ; call rax; mov r9,rax);
+    } else if wait!=0 || matches!(up,Upper::Arith{src:Src::Q,..}) {
+        // Q consumers only: DIV / SQRT / RSQRT / WAITQ wait for the result
+        // in flight, a Q operand reads it once landed. P stays queued for
+        // its own consumers (above) and the block-end commit.
+        land_q(a,wait!=0);
     }
     let guarded=matches!(up,Upper::Arith{op,..} if op.flags())
         || matches!(up,Upper::Opmula{..}|Upper::Opmsub{..});
@@ -365,7 +550,7 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
                 ; punpckldq xmm2,xmm1; movmskps eax,xmm2
                 ; movmskps edx,xmm0; and edx,4; movmskps ecx,xmm1
                 ; and ecx,4; add edx,ecx; shl edx,2; or eax,edx; or eax,256
-                ; mov [rsp+r12+48],r9; mov [rsp+r12+56],rax; add r12,16);
+                ; mov [rsp+r12+48],r9d; mov [rsp+r12+52],eax; add r12,8);
             (Some(0),0)
         }
         Upper::Arith{op,src,acc,dest,fd,fs,ft}=>{
@@ -398,7 +583,7 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
     } else if guarded {
         exact(a,pair,true);
     }
-    dynasm!(a; lea r8,[r9+4]);
+    if deps.plan.is_none() { dynasm!(a; lea r8,[r9+4]); }
     // Both pipes read old registers. Commit the upper last on lane collisions.
     match lo {
         Lower::Lq{dest,ft,is,..}|Lower::Lqi{dest,ft,is}|Lower::Lqd{dest,ft,is}=>{
@@ -408,8 +593,9 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
                 Lower::Lqd{..} if is!=0=>(-1,-1),
                 _=>(0,1),
             };
-            dynasm!(a; movzx eax,WORD [rbx+base]; add eax,disp; and eax,data_mask
-                ; shl eax,4; add rax,[rsp+32]; movdqu xmm1,[rax]);
+            dynasm!(a; movzx eax,WORD [rbx+base]; add eax,disp; and eax,data_mask);
+            if deps.touch { touch(a,false); }
+            dynasm!(a; shl eax,4; add rax,[rsp+32]; movdqu xmm1,[rax]);
             if is!=0 && step!=0 {dynasm!(a; add WORD [rbx+base],step);}
             store(deps,a,Some(ft),dest,1);
         }
@@ -421,8 +607,9 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
                 Lower::Ilw{imm,..}|Lower::Isw{imm,..}=>imm as i32,
                 _=>0,
             };
-            dynasm!(a; movzx eax,WORD [rbx+base]; add eax,disp; and eax,data_mask
-                ; shl eax,4; add rax,[rsp+32]);
+            dynasm!(a; movzx eax,WORD [rbx+base]; add eax,disp; and eax,data_mask);
+            if deps.touch { touch(a,matches!(lo,Lower::Isw{..}|Lower::Iswr{..})); }
+            dynasm!(a; shl eax,4; add rax,[rsp+32]);
             if matches!(lo,Lower::Isw{..}|Lower::Iswr{..}) {
                 dynasm!(a; movzx edx,WORD [rbx+reg]);
                 for lane in 0..4 {
@@ -454,6 +641,8 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
         Lower::Nop|Lower::Invalid(_)|Lower::Mtir{..}|Lower::Waitp|Lower::Waitq|
         Lower::Br{..}|Lower::Bal{..}|Lower::Jr{..}|Lower::Jalr{..}=>{}
         Lower::Efu{..}|Lower::Xgkick{..} if data_mask==255=>{}
+        Lower::Div{fs,fsf,ft,ftf} if simd=>quotient(a,pair,Some((fs,fsf)),(ft,ftf)),
+        Lower::Sqrt{ft,ftf} if simd=>quotient(a,pair,None,(ft,ftf)),
         Lower::Div{..}|Lower::Rsqrt{..}|Lower::Sqrt{..}|Lower::Efu{..}|Lower::Xgkick{..}=>{
             // These read old vector values. Preserve the upper result over
             // the device call, then commit both pipes at the same clock.
@@ -464,10 +653,7 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
                 Lower::Efu{..}=>elementary as *const (),
                 _=>kick as *const (),
             } as i64;
-            let ptr=pair as *const MicroPair as i64;
-            dynasm!(a; mov [rsp+40],r9; movdqu [rsp+TEMP],xmm0; mov rcx,rbx
-                ; mov rdx,QWORD ptr; mov r8,rsi; mov rax,QWORD function; call rax
-                ; movdqu xmm0,[rsp+TEMP]; mov r9,[rsp+40]; lea r8,[r9+4]);
+            device(a,pair,function);
         }
         Lower::Mfp{dest,ft}=>{
             dynasm!(a; movd xmm1,[rbx+offset_of!(Vu,p) as i32]; pshufd xmm1,xmm1,0);
@@ -506,16 +692,81 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
     dynasm!(a; inc r9);
 }
 
-const TEMP:i32=48+super::LOG_PAIRS as i32*16;
+// A lower-pipe helper (DIV / SQRT / RSQRT, EFU, XGKICK): it reads old
+// vector values. Preserve the upper result over the call, then commit
+// both pipes at the same clock. Queued results are due from the issue
+// clock, published here (the inline Q landing does not store it).
+fn device(a:&mut Assembler,pair:&MicroPair,function:i64) {
+    let ptr=pair as *const MicroPair as i64;
+    dynasm!(a; mov [rbx+CLOCK],r9; mov [rsp+40],r9; movdqu [rsp+TEMP],xmm0; mov rcx,rbx
+        ; mov rdx,QWORD ptr; mov r8,rsi; mov rax,QWORD function; call rax
+        ; movdqu xmm0,[rsp+TEMP]; mov r9,[rsp+40]; lea r8,[r9+4]);
+}
+
+// Lands the Q result in flight like `Vu::native_scalar_sync` (a Q
+// consumer): `wait` (DIV / SQRT / RSQRT / WAITQ) first stalls the issue
+// clock R9 until it is due. Landing copies the value to Q, replaces status
+// bits 4 / 5 and ORs them into the sticky bits 10 / 11. Clobbers RAX, RCX,
+// RDX only (the helper call it replaces clobbered every volatile register).
+fn land_q(a:&mut Assembler,wait:bool) {
+    let (live,due)=(Vu::Q_LIVE_OFFSET as i32,Vu::Q_DUE_OFFSET as i32);
+    let (val,bits)=(Vu::Q_VAL_OFFSET as i32,Vu::Q_FLAGS_OFFSET as i32);
+    let (q,status)=(offset_of!(Vu,q) as i32,offset_of!(Vu,status) as i32);
+    let skip=a.new_dynamic_label();
+    dynasm!(a; cmp WORD [rbx+live],0; je =>skip; mov rax,[rbx+due]; cmp rax,r9);
+    if wait { dynasm!(a; cmova r9,rax); } else { dynasm!(a; ja =>skip); }
+    dynasm!(a; mov eax,[rbx+val]; mov [rbx+q],eax
+        ; movzx edx,WORD [rbx+bits]; mov ecx,edx; shl ecx,6; or ecx,edx
+        ; movzx eax,WORD [rbx+status]; and eax,0xffcf; or eax,ecx; mov [rbx+status],ax
+        ; mov WORD [rbx+live],0; =>skip);
+}
+
+// DIV (num / den) and SQRT (den) issued inline. With both operands IEEE
+// normals (exponents 1..254) the VU truncates the exact quotient or root
+// to 24 bits, which is the host operation with round toward zero (EVEX
+// embedded rounding). Zero / denormal / exponent-255 operands and results
+// that are zero, denormal or at the largest host magnitude (where the
+// host's saturated overflow and the VU's exponent-255 numbers part) take
+// the exact helper. The Q slot was emptied by the WAITQ-style stall.
+fn quotient(a:&mut Assembler,pair:&MicroPair,num:Option<(u8,u8)>,den:(u8,u8)) {
+    use aruanps2_vu::{DIV_LATENCY,SQRT_LATENCY};
+    let (live,due)=(Vu::Q_LIVE_OFFSET as i32,Vu::Q_DUE_OFFSET as i32);
+    let (val,bits)=(Vu::Q_VAL_OFFSET as i32,Vu::Q_FLAGS_OFFSET as i32);
+    let field=|(r,f):(u8,u8)| vf(r)+4*f as i32;
+    let (slow,done)=(a.new_dynamic_label(),a.new_dynamic_label());
+    dynasm!(a; mov edx,[rbx+field(den)]; mov ecx,edx; shr ecx,23; and ecx,255
+        ; dec ecx; cmp ecx,253; ja =>slow);
+    let latency=if let Some(num)=num {
+        dynasm!(a; mov eax,[rbx+field(num)]; mov ecx,eax; shr ecx,23; and ecx,255
+            ; dec ecx; cmp ecx,253; ja =>slow; movd xmm1,eax; movd xmm2,edx; xor r10d,r10d);
+        a.extend([0x62u8,0xf1,0x76,0x78,0x5e,0xca]); // vdivss xmm1,xmm1,xmm2,{rz-sae}
+        DIV_LATENCY
+    } else {
+        // The root of the magnitude; a negative radicand raises I (bit 4).
+        dynasm!(a; mov r10d,edx; shr r10d,31; shl r10d,4; and edx,0x7fff_ffff; movd xmm2,edx);
+        a.extend([0x62u8,0xf1,0x76,0x78,0x51,0xca]); // vsqrtss xmm1,xmm1,xmm2,{rz-sae}
+        SQRT_LATENCY
+    };
+    let lat=latency as i32;
+    dynasm!(a; vzeroupper; movd eax,xmm1; mov ecx,eax; and ecx,0x7fff_ffff
+        ; cmp ecx,0x7f7f_ffff; je =>slow; shr ecx,23; dec ecx; cmp ecx,253; ja =>slow
+        ; mov [rbx+val],eax; mov [rbx+bits],r10w; lea rax,[r9+lat]; mov [rbx+due],rax
+        ; mov WORD [rbx+live],1; jmp =>done; =>slow);
+    let function=if num.is_some() {division::<0> as *const ()} else {division::<1> as *const ()} as i64;
+    device(a,pair,function);
+    dynasm!(a; =>done);
+}
+
+const TEMP:i32=48+super::LOG_PAIRS as i32*8;
 const RANDOM:i32=offset_of!(Vu,r) as i32;
 fn vi(reg:u8)->i32 {offset_of!(Vu,vi) as i32+2*reg as i32}
 
 // All helper arguments are valid only during the call. The immutable
 // decoded pair is owned by the block. The machine and host are exclusive.
-unsafe extern "win64" fn observe_flags(v:&mut Vu,events:*const [u64;2],bytes:usize,at:u64) {
+unsafe extern "win64" fn observe_flags(v:&mut Vu,events:*const [u32;2],bytes:usize,at:u64) {
     // SAFETY: the same bounded issue log as commit(), live for this call.
-    let events=unsafe {std::slice::from_raw_parts(events,bytes/16)};
-    v.retire_arithmetic(events,at);
+    let events=unsafe {std::slice::from_raw_parts(events,bytes/8)};
+    v.retire_packed(events,at);
 }
 extern "win64" fn sync(v:&mut Vu,ready:u64,wait:u32)->u64 {v.native_scalar_sync(ready,wait)}
 extern "win64" fn compute(v:&Vu,pair:&MicroPair,out:&mut [u32;4])->u32 {
@@ -527,7 +778,7 @@ fn exact(a:&mut Assembler,pair:&MicroPair,flags:bool) {
     dynasm!(a; mov [rsp+40],r9; mov rcx,rbx; mov rdx,QWORD ptr; lea r8,[rsp+TEMP]
         ; mov rax,QWORD func; call rax; movdqu xmm0,[rsp+TEMP]; mov r9,[rsp+40]);
     if flags {
-        dynasm!(a; or eax,65536; mov [rsp+r12+48],r9; mov [rsp+r12+56],rax; add r12,16);
+        dynasm!(a; or eax,65536; mov [rsp+r12+48],r9d; mov [rsp+r12+52],eax; add r12,8);
     }
 }
 extern "win64" fn division<const OP:u8>(v:&mut Vu,pair:&MicroPair) {
@@ -544,45 +795,84 @@ extern "win64" fn division<const OP:u8>(v:&mut Vu,pair:&MicroPair) {
 extern "win64" fn elementary(v:&mut Vu,pair:&MicroPair) {
     if let Lower::Efu{op,fs,fsf}=pair.pipes().1 { v.queue_efu(op,fs,fsf); }
 }
-extern "win64" fn kick(v:&Vu,pair:&MicroPair,h:&mut Vu1Host) {
+extern "win64" fn kick(v:&mut Vu,pair:&MicroPair,h:&mut Vu1Host) {
     use aruanps2_vu::VuHost;
-    if let Lower::Xgkick{is}=pair.pipes().1 { h.xgkick(&v.data,v.vi[is as usize]&1023); }
+    if let Lower::Xgkick{is}=pair.pipes().1 {
+        let a=v.vi[is as usize]&1023;
+        let n=h.xgkick_at(&v.data,a,v.pair_start);
+        if let Some(t)=&mut v.touch {
+            for k in 0..n { t.read[((a as u32+k)&1023) as usize]=v.pair_start; }
+        }
+    }
 }
 
-// Issue log records: [rsp+48+i] issue clock, [rsp+56+i] masks. A record
+/// With VU1 on its own thread: the clock of this access goes to the
+/// quadword's read (or written) slot. EAX holds the quadword index.
+pub(super) fn touch(a:&mut Assembler,write:bool) {
+    let at=Vu::TOUCH_OFFSET as i32;
+    let slot=if write {std::mem::offset_of!(aruanps2_vu::Touch,written)} else {std::mem::offset_of!(aruanps2_vu::Touch,read)} as i32;
+    dynasm!(a; mov rcx,[rbx+at]; mov [rcx+rax*8+slot],r9);
+}
+
+// Both the producer type and its distance from the cursor are fixed.
+// The exact arithmetic exit writes one full MAC record in the same slot.
+fn direct_flags(a:&mut Assembler,lo:Lower,offsets:[i32;2]) {
+    let [recent,older] = offsets.map(|offset| 52 + offset);
+    dynasm!(a; mov eax,[rsp+r12+recent]);
+    match lo {
+        Lower::Fm{..} => {
+            let ready=a.new_dynamic_label();
+            dynasm!(a; bt eax,16; jc =>ready
+                ; lea rdx,[>reversed]; movzx eax,BYTE [rdx+rax]; =>ready);
+            // The high marker bit is outside the 16-bit VI operand.
+            apply_mac(a,lo);
+        }
+        Lower::Fcget{it} => {
+            dynasm!(a; mov edx,[rsp+r12+older]; and eax,63; and edx,63
+                ; shl edx,6; or eax,edx; mov [rbx+vi(it)],ax);
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn apply_mac(a:&mut Assembler,lo:Lower) {
+    use aruanps2_vu::decode::FlOp;
+    let Lower::Fm{it,is,op,..} = lo else { unreachable!() };
+    match op {
+        FlOp::Eq=>dynasm!(a; cmp ax,[rbx+vi(is)]; sete al; movzx eax,al),
+        FlOp::And=>dynasm!(a; and ax,[rbx+vi(is)]),
+        FlOp::Or=>dynasm!(a; or ax,[rbx+vi(is)]),
+    }
+    dynasm!(a; mov [rbx+vi(it)],ax);
+}
+
+// Issue log records: [rsp+48+i] low clock, [rsp+52+i] masks. A record
 // has landed when issue + 4 <= R9; records are in issue order. MAC records
 // are plain sign / zero masks (< 256) or full MAC values (bit 16); CLIP
-// records have bit 8 without bit 16 (issue + 4 is compared, so a clock
-// below 4 cannot wrap). Jumps to `fallback` when the log does
+// records have bit 8 without bit 16 (unsigned age spans a clock wrap).
+// Jumps to `fallback` when the log does
 // not hold the answer (it lies in the queue or the registers).
 fn logged_flags(a:&mut Assembler,lo:Lower,fallback:Label) {
     let (top,found)=(a.new_dynamic_label(),a.new_dynamic_label());
     dynasm!(a; mov rcx,r12);
     match lo {
-        Lower::Fm{it,is,op,..}=>{
+        Lower::Fm{..}=>{
             let exact=a.new_dynamic_label();
-            dynasm!(a; =>top; test rcx,rcx; jz =>fallback; sub rcx,16
-                ; mov r10,[rsp+rcx+48]; add r10,4; cmp r10,r9; ja =>top
-                ; mov rax,[rsp+rcx+56]; bt eax,16; jc =>exact
+            dynasm!(a; =>top; test rcx,rcx; jz =>fallback; sub rcx,8
+                ; mov r10d,r9d; sub r10d,[rsp+rcx+48]; cmp r10d,4; jb =>top
+                ; mov eax,[rsp+rcx+52]; bt eax,16; jc =>exact
                 ; cmp eax,256; jae =>top
                 ; lea rdx,[>reversed]; movzx eax,BYTE [rdx+rax]; jmp =>found
-                ; =>exact; and eax,0xffff; =>found
-                ; movzx edx,WORD [rbx+vi(is)]);
-            use aruanps2_vu::decode::FlOp;
-            match op {
-                FlOp::Eq=>dynasm!(a; cmp eax,edx; sete al; movzx eax,al),
-                FlOp::And=>dynasm!(a; and eax,edx),
-                FlOp::Or=>dynasm!(a; or eax,edx),
-            }
-            dynasm!(a; mov [rbx+vi(it)],ax);
+                ; =>exact; =>found);
+            apply_mac(a,lo);
         }
         Lower::Fcget{it}=>{
             // The two newest landed judgements, newest in bits 5-0.
             let second=a.new_dynamic_label();
             dynasm!(a; xor r11d,r11d
-                ; =>top; test rcx,rcx; jz =>fallback; sub rcx,16
-                ; mov r10,[rsp+rcx+48]; add r10,4; cmp r10,r9; ja =>top
-                ; mov rax,[rsp+rcx+56]; mov edx,eax; and edx,0x10100; cmp edx,0x100; jne =>top
+                ; =>top; test rcx,rcx; jz =>fallback; sub rcx,8
+                ; mov r10d,r9d; sub r10d,[rsp+rcx+48]; cmp r10d,4; jb =>top
+                ; mov eax,[rsp+rcx+52]; mov edx,eax; and edx,0x10100; cmp edx,0x100; jne =>top
                 ; and eax,63; test r11d,r11d; jnz =>second
                 ; lea r11d,[rax+64]; jmp =>top
                 ; =>second; shl eax,6; and r11d,63; or eax,r11d; =>found
@@ -628,6 +918,12 @@ fn flags(a:&mut Assembler,lo:Lower) {
     }
 }
 
+/// Pairs whose start clock the host needs: XGKICK, and a D / T break.
+pub(super) fn stamped(pair:&MicroPair)->bool {
+    let (_,lo,uw,_)=pair.pipes();
+    matches!(lo,Lower::Xgkick{..}) || uw&(D_BIT|T_BIT)!=0
+}
+
 pub(super) fn delayed(pair:&MicroPair)->bool {
     let (_,lo,uw,_)=pair.pipes();
     uw&E_BIT!=0 || matches!(lo,Lower::Br{..}|Lower::Bal{..}|Lower::Jr{..}|Lower::Jalr{..})
@@ -636,7 +932,7 @@ pub(super) fn delayed(pair:&MicroPair)->bool {
 // R14D carries the next branch target (bit 12 valid), end delay (bit
 // 13), and stop code in the high half. Consume old delays before making
 // new ones, including branches in a delay slot and a budget split.
-pub(super) fn control(a:&mut Assembler,pair:&MicroPair,next:i32,pc_mask:i32,delay:bool,last:bool,exits:&mut Exits) {
+pub(super) fn control(a:&mut Assembler,pair:&MicroPair,next:i32,pc_mask:i32,delay:bool,last:bool,exits:&mut Exits,fast:bool) {
     use aruanps2_vu::decode::Cond;
     let (_,lo,uw,_)=pair.pipes();
     let defer = !last && !delay && uw&(D_BIT|T_BIT)==0;
@@ -682,7 +978,9 @@ pub(super) fn control(a:&mut Assembler,pair:&MicroPair,next:i32,pc_mask:i32,dela
         }
     }
     if delay {dynasm!(a; cmp DWORD [rbx+PC],next; jne >done);}
-    if defer {
+    if fast {
+        // The block fits in the budget: it runs to an exit.
+    } else if defer {
         let exit=a.new_dynamic_label();
         exits.budgets.push((exit,next));
         dynasm!(a; cmp r9,rdi; jae =>exit);

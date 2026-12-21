@@ -102,7 +102,7 @@ pub const VIF1_FIFO_QW: usize = 16;
 pub struct VifEnv<'a> {
     pub vu: &'a mut Vu,
     /// GIF PATH2 queue (VIF1 DIRECT / DIRECTHL); `None` for VIF0.
-    pub path2: Option<&'a mut VecDeque<[u32; 4]>>,
+    pub path2: Option<&'a mut crate::machine::gif::Qw>,
     /// Quadwords the PATH2 queue may hold.
     pub path2_cap: usize,
     /// PATH1 has data queued or in flight, or PATH2 owns the GIF.
@@ -165,9 +165,34 @@ struct Up {
     nbits: u32,
 }
 
+/// Records the words of quadwords `qw..qw + n` in `written` (one bit per
+/// word of VU1 data memory) while `track` is set.
+#[inline(always)]
+fn mark(written: &mut [u64; 64], track: bool, qw: usize, n: usize) {
+    if track {
+        for q in qw..qw + n {
+            written[(q >> 4) & 63] |= 0xF << ((q & 15) * 4);
+        }
+    }
+}
+
+/// Records one word: a masked unpack leaves the protected words of a
+/// quadword alone, so they must not travel with it.
+#[inline(always)]
+fn mark_word(written: &mut [u64; 64], track: bool, word: usize) {
+    if track {
+        written[(word >> 6) & 63] |= 1 << (word & 63);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vif {
     pub unit: u8,
+    /// While VU1 runs on its own thread, unpacks write a stand-in data
+    /// memory; the words marked here (one bit per word) go to the thread
+    /// after each service point (`vujit::Ahead::forward`).
+    pub(crate) track: bool,
+    pub(crate) written: [u64; 64],
     pub fifo: VecDeque<u32>,
     pub stat: u32,
     pub err: u32,
@@ -204,6 +229,8 @@ impl Vif {
     pub fn new(unit: u8) -> Self {
         Vif {
             unit,
+            track: false,
+            written: [0; 64],
             fifo: VecDeque::new(),
             stat: 0,
             err: 0,
@@ -368,10 +395,16 @@ impl Vif {
     #[inline]
     pub(crate) fn no_work(&self) -> bool {
         // An incomplete payload is still busy in STAT, but scheduling
-        // it cannot make progress until new data arrives. Wait, DIRECT
-        // and UNPACK can have pending work even with an empty FIFO.
-        self.fifo.is_empty() && !self.stop_req && matches!(self.state,
-            State::Idle | State::StMask | State::StRow(_) | State::StCol(_) | State::Mpg { .. })
+        // it cannot make progress until new data arrives. A full DIRECT
+        // quadword can still drain to PATH2. UNPACK may have a buffered
+        // vector or fill writes which do not need any more input.
+        self.fifo.is_empty() && !self.stop_req && match self.state {
+            State::Wait(_) => false,
+            State::Direct { .. } => self.dn < 4,
+            State::Unpack => self.up.cl >= self.up.wl && self.up.k < self.up.n
+                && self.up.nbits < vector_bits(self.up.vn, self.up.vl),
+            _ => true,
+        }
     }
 
     /// Decodes as much of the FIFO as the machine's state allows; true
@@ -429,23 +462,26 @@ impl Vif {
                     }
                 }
                 State::Mpg { addr, left } => {
-                    let Some(w) = self.fifo.pop_front() else {
-                        break;
-                    };
+                    // Stop at either wrap and at the command boundary. The
+                    // next iteration handles the other FIFO slice or address 0.
+                    let input = self.fifo.as_slices().0;
+                    if input.is_empty() { break; }
+                    let len = env.vu.micro.len();
+                    let o = addr as usize & (len - 1);
+                    let n = input.len().min(left as usize).min((len - o) / 4);
+                    let dst = &mut env.vu.micro[o..o + n * 4];
+                    Self::copy_words(dst, &input[..n]);
+                    self.fifo.drain(..n);
                     progress = true;
-                    let len = env.vu.micro.len() as u32;
-                    let o = (addr & (len - 1)) as usize;
-                    env.vu.micro[o..o + 4].copy_from_slice(&w.to_le_bytes());
-                    let (lo, hi) = env.micro_written.unwrap_or((o as u32, o as u32 + 4));
-                    env.micro_written = Some((lo.min(o as u32), hi.max(o as u32 + 4)));
-                    self.num = (left - 1).div_ceil(2);
-                    if left == 1 {
+                    let end = (o + n * 4) as u32;
+                    let (lo, hi) = env.micro_written.unwrap_or((o as u32, end));
+                    env.micro_written = Some((lo.min(o as u32), hi.max(end)));
+                    let left = left - n as u32;
+                    self.num = left.div_ceil(2);
+                    if left == 0 {
                         self.done();
                     } else {
-                        self.state = State::Mpg {
-                            addr: addr + 4,
-                            left: left - 1,
-                        };
+                        self.state = State::Mpg { addr: addr + 4 * n as u32, left };
                     }
                 }
                 State::Direct { left } => {
@@ -456,15 +492,18 @@ impl Vif {
                     // Whole quadwords move in one go while none is half
                     // assembled; the word path below handles the rest.
                     let room = env.path2_cap.saturating_sub(p2.len());
-                    let whole = (left as usize).min(room).min(self.fifo.len() / 4);
-                    if self.dn == 0 && whole != 0 {
-                        let mut words = self.fifo.drain(..whole * 4);
-                        for _ in 0..whole {
-                            let mut q = [0u32; 4];
-                            for w in &mut q { *w = words.next().unwrap(); }
-                            p2.push_back(q);
+                    let available = (left as usize).min(room).min(self.fifo.len() / 4);
+                    if self.dn == 0 && available != 0 {
+                        let input = self.fifo.as_slices().0;
+                        let whole = available.min(input.len() / 4).max(1);
+                        if input.len() < 4 {
+                            // One complete quadword straddles the FIFO wrap.
+                            p2.push_back(std::array::from_fn(|i| self.fifo[i]));
+                        } else {
+                            let (quads, _) = input[..whole*4].as_chunks::<4>();
+                            p2.extend(quads.iter().copied());
                         }
-                        drop(words);
+                        self.fifo.drain(..whole*4);
                         progress = true;
                         let left = left - whole as u32;
                         self.num = left;
@@ -710,71 +749,146 @@ impl Vif {
         self.state = State::Unpack;
     }
 
-    /// Whole word-aligned vectors in normal mode. Only consume words that
-    /// are already available, leaving partial vectors to the bit reader.
-    /// Track STCYCL skip gaps incrementally instead of dividing per vector.
     #[inline]
-    fn unpack_words<const WORDS: usize>(&mut self, vu: &mut Vu) {
-        let u = &mut self.up;
-        let mask = vu.qw_mask();
-        let mut pos = u.k % u.wl;
-        let mut addr = u.base + u.k / u.wl * u.cl + pos;
-        let mut remaining = (u.n-u.k).min(u.words_left / WORDS as u32) as usize;
-        while remaining != 0 {
-            let input = self.fifo.as_slices().0;
-            let n = remaining.min(input.len() / WORDS);
-            if n == 0 { break; }
-            let input = &input[..n * WORDS];
-            if WORDS == 4 && u.cl == u.wl && n <= (mask + 1 - (addr & mask)) as usize {
-                let at = (addr & mask) as usize * 16;
-                let dst = &mut vu.data[at..at + n*16];
-                #[cfg(target_endian="little")]
-                {
-                    // SAFETY: this read-only view spans exactly the initialized
-                    // bytes of the input words and expires before draining.
-                    let bytes = unsafe { std::slice::from_raw_parts(input.as_ptr().cast(), n*16) };
-                    dst.copy_from_slice(bytes);
-                }
-                #[cfg(target_endian="big")]
-                for (d,w) in dst.chunks_exact_mut(4).zip(input) { d.copy_from_slice(&w.to_le_bytes()); }
-                addr += n as u32;
-            } else {
-                for src in input.chunks_exact(WORDS) {
-                    let x = src[0];
-                    let lanes = if WORDS == 4 { [x,src[1],src[2],src[3]] }
-                    else if WORDS == 3 { [x,src[1],src[2],0] }
-                    else if WORDS == 2 && u.vn == 3 {
-                        let y = src[1];
-                        let widen = |v:u32| if u.usn {v & 65535} else {v as i16 as i32 as u32};
-                        [widen(x),widen(x>>16),widen(y),widen(y>>16)]
-                    } else if WORDS == 2 { [x,src[1],0,0] }
-                    else if u.vn == 3 {
-                        x.to_le_bytes().map(|b| if u.usn {b as u32} else {b as i8 as i32 as u32})
-                    } else { [x;4] };
-                    let at = (addr & mask) as usize * 16;
-                    for (dst,word) in vu.data[at..at+16].chunks_exact_mut(4).zip(lanes) {
-                        dst.copy_from_slice(&word.to_le_bytes());
-                    }
-                    addr += 1;
-                    pos += 1;
-                    if pos == u.wl { pos = 0; addr += u.cl-u.wl; }
-                }
-            }
-            self.fifo.drain(..n*WORDS);
-            remaining -= n;
-            u.k += n as u32;
-            u.words_left -= (n*WORDS) as u32;
+    fn copy_words(dst: &mut [u8], words: &[u32]) {
+        #[cfg(target_endian="little")]
+        {
+            // SAFETY: u32 has no padding and the shared byte view is
+            // limited to the initialized slice until the copy completes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words))
+            };
+            dst.copy_from_slice(bytes);
         }
-        self.num = u.n-u.k;
+        #[cfg(target_endian="big")]
+        for (d, w) in dst.chunks_exact_mut(4).zip(words) {
+            d.copy_from_slice(&w.to_le_bytes());
+        }
     }
 
-    /// Any other format in normal mode without mask or fill: the packed
-    /// vectors are read straight from the FIFO's first contiguous run
-    /// through the same bit buffer the per-word reader keeps, so a vector
-    /// split across calls continues exactly as there.
-    fn unpack_packed(&mut self, vu: &mut Vu) {
+    /// Word-aligned fast path: whole vectors from the FIFO's first
+    /// contiguous run, unmasked, any write cycle with `WL != 0`, and the
+    /// write mode in `MODE` (0 overwrite, 1 offset: add R, 2 difference:
+    /// add R and keep the sum). `FMT` is the command's VN field.
+    ///
+    /// `CL > WL` skips positions by advancing the address; `CL < WL`
+    /// fills the positions past `CL` from R (the `fill_value`
+    /// assumption). Every written vector is one 16-byte store, wrapping
+    /// at the end of VU memory where it starts; only whole vectors
+    /// already in the FIFO are consumed, so a partial vector stays for
+    /// the bit reader.
+    fn unpack_words<const WORDS: usize, const FMT: u8, const MODE: u8>(&mut self, vu: &mut Vu) {
+        let u = &mut self.up;
+        let input = self.fifo.as_slices().0;
+        let mask = vu.qw_mask();
+        let gap = if u.cl >= u.wl { u.cl - u.wl } else { 0 };
+        let mut k = u.k;
+        // A CL == WL cycle writes every vector: the whole run is one
+        // contiguous span and the row position is never needed.
+        let contiguous = u.cl == u.wl;
+        let mut pos = if contiguous { 0 } else { k % u.wl };
+        let mut addr = u
+            .base
+            .wrapping_add(k)
+            .wrapping_add((k / u.wl).wrapping_mul(gap));
+        let mut src = 0usize;
+        let mut left = u.words_left;
+        let mut r = self.r;
+        while k < u.n {
+            if pos >= u.cl {
+                // Filling write: the position past CL takes R unchanged.
+                let at = (addr & mask) as usize * 16;
+                Self::copy_words(&mut vu.data[at..at + 16], &r);
+                mark(&mut self.written, self.track, at / 16, 1);
+                k += 1;
+                addr = addr.wrapping_add(1);
+                pos += 1;
+                if pos == u.wl {
+                    pos = 0;
+                    addr = addr.wrapping_add(gap);
+                }
+                continue;
+            }
+            // One contiguous run of data vectors: the rest of the row (or
+            // the whole command at CL == WL), capped by the command's
+            // remaining input, whole vectors in the FIFO run and the end
+            // of VU memory.
+            let at = (addr & mask) as usize;
+            let row = if contiguous { u.n } else { u.cl.min(u.wl) - pos };
+            let take = row
+                .min(u.n - k)
+                .min(left / WORDS as u32)
+                .min(((input.len() - src) / WORDS) as u32)
+                .min(mask + 1 - at as u32) as usize;
+            if take == 0 {
+                break;
+            }
+            let raw = &input[src..src + take * WORDS];
+            mark(&mut self.written, self.track, at, take);
+            let dst = &mut vu.data[at * 16..(at + take) * 16];
+            if WORDS == 4 && MODE == 0 {
+                Self::copy_words(dst, raw);
+            } else {
+                let (quads, _) = raw.as_chunks::<WORDS>();
+                for (w, d) in quads.iter().zip(dst.chunks_exact_mut(16)) {
+                    let mut v = unpack_lanes::<WORDS, FMT>(w, u.usn);
+                    if MODE == 1 {
+                        for f in 0..4 {
+                            v[f] = v[f].wrapping_add(r[f]);
+                        }
+                    } else if MODE == 2 {
+                        for f in 0..4 {
+                            r[f] = v[f].wrapping_add(r[f]);
+                            v[f] = r[f];
+                        }
+                    }
+                    for (b, word) in d.chunks_exact_mut(4).zip(v) {
+                        b.copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+            }
+            k += take as u32;
+            src += take * WORDS;
+            left -= take as u32 * WORDS as u32;
+            addr = addr.wrapping_add(take as u32);
+            if !contiguous {
+                pos += take as u32;
+                if pos == u.wl {
+                    pos = 0;
+                    addr = addr.wrapping_add(gap);
+                }
+            }
+        }
+        if MODE == 2 {
+            self.r = r;
+        }
+        u.k = k;
+        u.words_left = left;
+        self.num = u.n - k;
+        self.fifo.drain(..src);
+    }
+
+    /// `unpack_words` with the write mode selected at run time.
+    #[inline]
+    fn unpack_words_mode<const WORDS: usize, const FMT: u8>(&mut self, vu: &mut Vu, mode: u8) {
+        match mode {
+            1 => self.unpack_words::<WORDS, FMT, 1>(vu),
+            2 => self.unpack_words::<WORDS, FMT, 2>(vu),
+            _ => self.unpack_words::<WORDS, FMT, 0>(vu),
+        }
+    }
+
+    /// Any other format in normal / offset / difference mode without
+    /// mask, skipping or plain writes (CL >= WL): the packed vectors are
+    /// read straight from the FIFO's first contiguous run through the
+    /// same bit buffer the per-word reader keeps, so a vector split
+    /// across calls continues exactly as there. `BITS` specializes the
+    /// V3 formats (zero selects the generic reader), `MODE` the write mode as in `unpack_words`.
+    fn unpack_packed<const BITS: u32, const MODE: u8>(&mut self, vu: &mut Vu) {
         let u = self.up;
-        let bits = vector_bits(u.vn, u.vl);
+        // Keep both V3 paths on the same carry/skip logic, with
+        // constant shifts and extension for all three lanes.
+        let bits = if BITS != 0 { BITS } else { vector_bits(u.vn, u.vl) };
         let qmask = vu.qw_mask();
         let input = self.fifo.as_slices().0;
         let (mut buf, mut nbits, mut used) = (u.buf, u.nbits, 0usize);
@@ -782,6 +896,7 @@ impl Vif {
         let mut k = u.k;
         let mut pos = k % u.wl;
         let mut addr = u.base + k / u.wl * u.cl + pos;
+        let mut r = self.r;
         while k < u.n {
             while nbits < bits && words_left > 0 && used < input.len() {
                 buf |= (input[used] as u128) << nbits;
@@ -793,14 +908,35 @@ impl Vif {
             let v = buf & low_mask(bits);
             buf = buf.checked_shr(bits).unwrap_or(0);
             nbits -= bits;
-            let [x, y, z, w] = expand(v, u.vn, u.vl, u.usn);
+            let mut lanes = if BITS == 24 {
+                expand(v, 2, 2, u.usn)
+            } else if BITS == 48 {
+                expand(v, 2, 1, u.usn)
+            } else {
+                expand(v, u.vn, u.vl, u.usn)
+            };
+            if MODE == 1 {
+                for j in 0..4 {
+                    lanes[j] = lanes[j].wrapping_add(r[j]);
+                }
+            } else if MODE == 2 {
+                for j in 0..4 {
+                    r[j] = lanes[j].wrapping_add(r[j]);
+                    lanes[j] = r[j];
+                }
+            }
+            let [x, y, z, w] = lanes;
             let q = x as u128 | (y as u128) << 32 | (z as u128) << 64 | (w as u128) << 96;
             let at = (addr & qmask) as usize * 16;
             vu.data[at..at + 16].copy_from_slice(&q.to_le_bytes());
+            mark(&mut self.written, self.track, at / 16, 1);
             k += 1;
             addr += 1;
             pos += 1;
             if pos == u.wl { pos = 0; addr += u.cl - u.wl; }
+        }
+        if MODE == 2 {
+            self.r = r;
         }
         self.fifo.drain(..used);
         self.up.buf = buf;
@@ -815,24 +951,48 @@ impl Vif {
     fn unpack_step(&mut self, vu: &mut Vu) -> (bool, bool) {
         let mut progress = false;
         let bits = vector_bits(self.up.vn, self.up.vl);
-        let normal = self.mode == 0 && !self.up.masked && self.up.cl >= self.up.wl && self.up.wl != 0;
-        let plain = normal && (self.up.vl == 0 || (self.up.vn == 3 && self.up.vl <= 2));
+        // Fast paths: no mask and WL != 0. The write mode is 0 overwrite,
+        // 1 offset, 2 difference (3 behaves as overwrite, as in
+        // `write_vector`). Word-aligned formats take `unpack_words`
+        // (skipping and filling cycles); packed formats with CL >= WL
+        // take the bit-buffer reader.
+        let unmasked = !self.up.masked && self.up.wl != 0;
+        let mode = match self.mode {
+            1 => 1u8,
+            2 => 2,
+            _ => 0,
+        };
+        let skipping = unmasked && self.up.cl >= self.up.wl;
+        let words = unmasked && bits % 32 == 0;
         while self.up.k < self.up.n {
-            if plain && self.up.nbits == 0 && self.fifo.len() >= 4 {
+            if words && self.up.nbits == 0 {
                 let old = self.up.k;
-                match bits {
-                    128 => self.unpack_words::<4>(vu),
-                    96 => self.unpack_words::<3>(vu),
-                    64 => self.unpack_words::<2>(vu),
-                    32 => self.unpack_words::<1>(vu),
+                match (bits, self.up.vn) {
+                    (128, _) => self.unpack_words_mode::<4, 3>(vu, mode),
+                    (96, _) => self.unpack_words_mode::<3, 2>(vu, mode),
+                    (64, 1) => self.unpack_words_mode::<2, 1>(vu, mode),
+                    (64, _) => self.unpack_words_mode::<2, 3>(vu, mode),
+                    (32, 0) => self.unpack_words_mode::<1, 0>(vu, mode),
+                    (32, 1) => self.unpack_words_mode::<1, 1>(vu, mode),
+                    (32, _) => self.unpack_words_mode::<1, 3>(vu, mode),
                     _ => unreachable!(),
                 }
                 progress |= old != self.up.k;
                 if self.up.k == self.up.n { break; }
             }
-            if normal && !self.fifo.is_empty() {
+            if skipping && !self.fifo.is_empty() {
                 let old = self.up.k;
-                self.unpack_packed(vu);
+                match (bits, mode) {
+                    (24, 1) => self.unpack_packed::<24, 1>(vu),
+                    (24, 2) => self.unpack_packed::<24, 2>(vu),
+                    (24, _) => self.unpack_packed::<24, 0>(vu),
+                    (48, 1) => self.unpack_packed::<48, 1>(vu),
+                    (48, 2) => self.unpack_packed::<48, 2>(vu),
+                    (48, _) => self.unpack_packed::<48, 0>(vu),
+                    (_, 1) => self.unpack_packed::<0, 1>(vu),
+                    (_, 2) => self.unpack_packed::<0, 2>(vu),
+                    _ => self.unpack_packed::<0, 0>(vu),
+                }
                 progress |= old != self.up.k;
                 if self.up.k == self.up.n { break; }
             }
@@ -915,6 +1075,7 @@ impl Vif {
             };
             let a = o + j * 4;
             vu.data[a..a + 4].copy_from_slice(&v.to_le_bytes());
+            mark_word(&mut self.written, self.track, a / 4);
         }
     }
 
@@ -1011,7 +1172,10 @@ impl Vif {
             2 => State::StMask,
             3 if a < 4 => State::StRow(a as u8),
             4 if a < 4 => State::StCol(a as u8),
-            5 => State::Mpg { addr: a, left: b },
+            // Every pending upload must admit at least one aligned word
+            // and finish without overflowing its byte address.
+            5 if a & 3 == 0 && (1..=512).contains(&b) && a.checked_add(4 * b).is_some() =>
+                State::Mpg { addr: a, left: b },
             6 => State::Direct { left: a },
             7 => State::Unpack,
             _ => return Err("vif: bad command state".into()),
@@ -1084,9 +1248,60 @@ pub fn vector_bits(vn: u32, vl: u32) -> u32 {
     if vl == 3 { 16 } else { (vn + 1) * (32 >> vl) }
 }
 
+/// One 16-bit field as a 32-bit value: unsigned (USN) or sign-extended.
+#[inline(always)]
+fn widen16(v: u32, usn: bool) -> u32 {
+    if usn { v & 0xFFFF } else { v as u16 as i16 as i32 as u32 }
+}
+
+/// One 8-bit field as a 32-bit value: unsigned (USN) or sign-extended.
+#[inline(always)]
+fn widen8(b: u8, usn: bool) -> u32 {
+    if usn { b as u32 } else { b as i8 as i32 as u32 }
+}
+
+/// One word-aligned input vector's four fields. `WORDS` is its size in
+/// 32-bit words and `FMT` the command's VN field, which selects the
+/// format: V4-32 (4 words); V3-32 (3); V2-32 / V4-16 (2); S-32 / V2-16 /
+/// V4-8 (1). Same values as `expand` for the packed formats.
+#[inline(always)]
+fn unpack_lanes<const WORDS: usize, const FMT: u8>(src: &[u32; WORDS], usn: bool) -> [u32; 4] {
+    let x = src[0];
+    if WORDS == 4 {
+        [x, src[1], src[2], src[3]]
+    } else if WORDS == 3 {
+        [x, src[1], src[2], 0]
+    } else if WORDS == 2 {
+        if FMT == 1 {
+            [x, src[1], 0, 0]
+        } else {
+            let y = src[1];
+            [
+                widen16(x, usn),
+                widen16(x >> 16, usn),
+                widen16(y, usn),
+                widen16(y >> 16, usn),
+            ]
+        }
+    } else if FMT == 1 {
+        [widen16(x, usn), widen16(x >> 16, usn), 0, 0]
+    } else if FMT == 3 {
+        let b = x.to_le_bytes();
+        [
+            widen8(b[0], usn),
+            widen8(b[1], usn),
+            widen8(b[2], usn),
+            widen8(b[3], usn),
+        ]
+    } else {
+        [x; 4]
+    }
+}
+
 /// Expands one packed input vector to x y z w. S: the value in all four
 /// fields. Assumption: the fields V2 (z, w) and V3 (w) do not supply are
 /// written as 0 (the manual calls them indeterminate).
+#[inline]
 pub fn expand(raw: u128, vn: u32, vl: u32, usn: bool) -> [u32; 4] {
     if vl == 3 {
         let v = raw as u32;
@@ -1121,4 +1336,241 @@ pub fn expand(raw: u128, vn: u32, vl: u32, usn: bool) -> [u32; 4] {
 /// register R (as if the mask said 01).
 fn fill_value(v: &Vif, field: usize) -> u32 {
     v.r[field]
+}
+
+#[test]
+fn mpg_restore_requires_a_bounded_word_aligned_transfer() {
+    for (addr, left, valid) in [(0, 512, true), (4, 1, true), (0x3fff, 2, false),
+                                (0, 0, false), (0, 513, false), (0xffff_fffc, 2, false)] {
+        let mut vif = Vif::new(1);
+        vif.state = State::Mpg { addr, left };
+        let mut w = Writer::new();
+        vif.save(&mut w);
+        assert_eq!(Vif::new(1).load(&mut Reader::new(&w.buf)).is_ok(), valid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn vcmd(cmd: u32, num: u32, imm: u32) -> u32 {
+        cmd << 24 | num << 16 | imm
+    }
+
+    /// Feeds a VIF1 a word stream the way the DMAC does, at most `chunk`
+    /// words (and never more than the FIFO holds) per run: `usize::MAX`
+    /// fills the FIFO, 1 word at a time exercises every partial state.
+    fn drive(vif: &mut Vif, vu: &mut Vu, stream: &[u32], chunk: usize) {
+        let mut env = VifEnv {
+            vu,
+            path2: None,
+            path2_cap: 0,
+            p12_busy: false,
+            gif_busy: false,
+            p3_image: false,
+            micro_written: None,
+        };
+        let cap = vif.fifo_cap_words();
+        let mut pos = 0usize;
+        let mut turns = 0usize;
+        while pos < stream.len() || !vif.idle() {
+            let room = cap.saturating_sub(vif.fifo.len());
+            let n = chunk.min(room).min(stream.len() - pos);
+            for w in &stream[pos..pos + n] {
+                vif.fifo.push_back(*w);
+            }
+            pos += n;
+            vif.run(&mut env);
+            turns += 1;
+            assert!(turns < 2_000_000, "the stream did not finish");
+        }
+    }
+
+    /// One UNPACK decoded by a plain reference: every output vector from
+    /// the bit stream (`expand`), the write cycle's address, the offset /
+    /// difference addition and filling positions from R.
+    #[allow(clippy::too_many_arguments)]
+    fn reference(
+        vn: u32,
+        vl: u32,
+        n: u32,
+        usn: bool,
+        mode: u32,
+        cycle: u32,
+        base: u32,
+        data: &[u32],
+        mem: &mut [u8],
+        r: &mut [u32; 4],
+    ) {
+        let bits = vector_bits(vn, vl);
+        let (cl, wl) = cycle_regs(cycle);
+        let qmask = (mem.len() / 16 - 1) as u32;
+        let mut v = 0u32;
+        for k in 0..n {
+            let pos = k % wl;
+            let addr = if cl >= wl { base + k / wl * cl + pos } else { base + k };
+            let filled = cl < wl && pos >= cl;
+            let mut lanes = if filled {
+                *r
+            } else {
+                let raw = (0..bits).fold(0u128, |acc, i| {
+                    let b = v * bits + i;
+                    acc | (((data[(b / 32) as usize] >> (b % 32)) & 1) as u128) << i
+                });
+                v += 1;
+                expand(raw, vn, vl, usn)
+            };
+            if !filled {
+                match mode {
+                    1 => lanes = std::array::from_fn(|j| lanes[j].wrapping_add(r[j])),
+                    2 => {
+                        for j in 0..4 {
+                            r[j] = lanes[j].wrapping_add(r[j]);
+                            lanes[j] = r[j];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let at = (addr & qmask) as usize * 16;
+            for j in 0..4 {
+                mem[at + j * 4..at + j * 4 + 4].copy_from_slice(&lanes[j].to_le_bytes());
+            }
+        }
+    }
+
+    /// A frame-like stream for one format / mode / cycle: STCYCL, STMOD,
+    /// then 256-vector UNPACKs walking VU1 memory.
+    fn stream(cmd: u32, mode: u32, cycle: u32, usn: bool, chunks: u32) -> Vec<u32> {
+        let bits = vector_bits((cmd >> 2) & 3, cmd & 3);
+        let (cl, wl) = cycle_regs(cycle);
+        let per = (data_vectors(256, cl, wl) * bits).div_ceil(32) as usize;
+        let mut s = Vec::with_capacity(2 + chunks as usize * (per + 1));
+        s.push(vcmd(CMD_STCYCL, 0, cycle));
+        s.push(vcmd(CMD_STMOD, 0, mode));
+        let mut x = 0x9e37_79b9u32;
+        for c in 0..chunks {
+            let addr = (c * 41 + 7) & 0x3FF;
+            s.push(vcmd(cmd, 0, addr | (usn as u32) << 14));
+            for _ in 0..per {
+                x = x.wrapping_mul(0x2545_f491) ^ 0x1234_5678;
+                s.push(x);
+            }
+        }
+        s
+    }
+
+    /// Every format, write mode, write cycle, delivery size and memory
+    /// wrap against the reference: the fast paths (word-aligned and
+    /// packed) must write the same bytes, the same R registers and
+    /// consume the command's input exactly.
+    #[test]
+    fn fast_unpacks_match_the_reference_in_every_mode_and_cycle() {
+        let formats = [
+            (0u32, 0u32), (0, 1), (0, 2),
+            (1, 0), (1, 1), (1, 2),
+            (2, 0), (2, 1), (2, 2),
+            (3, 0), (3, 1), (3, 2), (3, 3),
+        ];
+        let cycles = [
+            0x0101u32, 0x0404, 0x0102, 0x0104, 0x0307, 0x0201, 0x0301, 0x0302, 0x0200,
+        ];
+        let n = 37u32;
+        let base = 1019u32;
+        let r0 = [10u32, 20, 30, 40];
+        for (vn, vl) in formats {
+            let bits = vector_bits(vn, vl);
+            let cmd = 0x60 | vn << 2 | vl;
+            for mode in [0u32, 1, 2] {
+                for cycle in cycles {
+                    for usn in [false, true] {
+                        let (cl, wl) = cycle_regs(cycle);
+                        let dv = data_vectors(n, cl, wl);
+                        let words = (dv * bits).div_ceil(32) as usize;
+                        let data: Vec<u32> = (0..words as u32)
+                            .map(|w| (w + 1).wrapping_mul(0x9e37_79b9) ^ 0x5a5a_0f0f)
+                            .collect();
+                        let mut mem = vec![0xEEu8; 16384];
+                        let mut r = r0;
+                        reference(vn, vl, n, usn, mode, cycle, base, &data, &mut mem, &mut r);
+                        let mut s = vec![
+                            vcmd(CMD_STROW, 0, 0),
+                            r0[0],
+                            r0[1],
+                            r0[2],
+                            r0[3],
+                            vcmd(CMD_STCYCL, 0, cycle),
+                            vcmd(CMD_STMOD, 0, mode),
+                            vcmd(cmd, n, base | (usn as u32) << 14),
+                        ];
+                        s.extend(&data);
+                        s.push(vcmd(CMD_MARK, 0, 3));
+                        let label =
+                            format!("vn {vn} vl {vl} mode {mode} cycle {cycle:04X} usn {usn}");
+                        for chunk in [1usize, 3, 5, 64, usize::MAX] {
+                            let mut vu = Vu::new(1);
+                            vu.data.fill(0xEE);
+                            let mut vif = Vif::new(1);
+                            drive(&mut vif, &mut vu, &s, chunk);
+                            assert!(vif.idle(), "{label} chunk {chunk}: not finished");
+                            assert_eq!(vif.mark, 3, "{label} chunk {chunk}");
+                            assert_eq!(vif.r, r, "{label} chunk {chunk}: R registers");
+                            assert!(vu.data == mem, "{label} chunk {chunk}: VU data");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// GOW2-like UNPACK streams (256-vector commands, FIFO-fed): the time
+    /// per vector of every common format, write mode and write cycle.
+    /// Run with `--release -- --ignored --nocapture unpack_bench`.
+    #[test]
+    #[ignore = "timing benchmark"]
+    fn unpack_bench() {
+        // (label, UNPACK cmd, STMOD mode, STCYCL, USN)
+        let cases: [(&str, u32, u32, u32, bool); 15] = [
+            ("V3-8  normal  cl=1 wl=1", 0x6A, 0, 0x0101, false),
+            ("V3-8  offset  cl=1 wl=1", 0x6A, 1, 0x0101, false),
+            ("V3-8  diff    cl=1 wl=1", 0x6A, 2, 0x0101, false),
+            ("V3-8  diff    cl=1 wl=2 fill", 0x6A, 2, 0x0201, false),
+            ("V2-16 normal  cl=1 wl=1", 0x65, 0, 0x0101, false),
+            ("V2-16 offset  cl=1 wl=1", 0x65, 1, 0x0101, false),
+            ("V2-16 dir     cl=2 wl=1 skip", 0x65, 2, 0x0102, false),
+            ("V2-16 normal  cl=1 wl=2 fill", 0x65, 0, 0x0201, false),
+            ("V4-32 normal  cl=1 wl=1", 0x6C, 0, 0x0101, false),
+            ("V4-32 offset  cl=1 wl=1", 0x6C, 1, 0x0101, false),
+            ("V4-32 offset  cl=2 wl=1 skip", 0x6C, 1, 0x0102, false),
+            ("V3-32 offset  cl=1 wl=1", 0x68, 1, 0x0101, false),
+            ("V2-32 diff    cl=1 wl=1", 0x64, 2, 0x0101, false),
+            ("S-32  offset  cl=1 wl=1", 0x60, 1, 0x0101, false),
+            ("V3-16 diff    cl=1 wl=1", 0x69, 2, 0x0101, false),
+        ];
+        let chunks = 512u32;
+        let n = 256.0 * chunks as f64;
+        println!("{:34} {:>9} {:>11}  checksum", "case", "ms", "ns/vector");
+        for (label, cmd, mode, cycle, usn) in cases {
+            let s = stream(cmd, mode, cycle, usn, chunks);
+            let mut best = f64::MAX;
+            let mut sum = 0u32;
+            for _ in 0..3 {
+                let mut vu = Vu::new(1);
+                let mut vif = Vif::new(1);
+                let t = Instant::now();
+                drive(&mut vif, &mut vu, &s, usize::MAX);
+                best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                sum = vu
+                    .data
+                    .iter()
+                    .fold(0u32, |a, &b| a.wrapping_mul(31).wrapping_add(b as u32));
+            }
+            println!(
+                "{label:34} {best:9.3} {:11.2}  {sum:08x}",
+                best * 1e6 / n
+            );
+        }
+    }
 }

@@ -238,6 +238,7 @@ fn soft_f64_rounds_like_the_host() {
             e(4, &small_ro),
             e(5, &inb),
             e(6, &outb),
+            e(8, &small_ro),
             wgpu::BindGroupEntry {
                 binding: 7,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -999,7 +1000,10 @@ fn upscaled_picture_has_real_edge_detail() {
         let mut native = Vec::new();
         assert_eq!(p.gs.output(&mut native), (64, 64));
         // Sample (0, 0) of each k x k block is the native sample; blocks
-        // on the slanted edges are split (k x detail, not replicas).
+        // on the slanted edges are split (k x detail, not replicas). A
+        // pixel the 1x pass draws keeps all its samples (the union rule:
+        // no sample of a drawn pixel is left behind), so what is split here
+        // is the fine grid's own coverage past the native one.
         let (mut split, mut agree) = (0, 0);
         for by in 0..64u32 {
             for bx in 0..64u32 {
@@ -1016,9 +1020,305 @@ fn upscaled_picture_has_real_edge_detail() {
                 }
             }
         }
-        assert!(split > 60, "k {k}: only {split} split edge blocks");
+        eprintln!("k {k}: split {split} agree {agree}");
+        assert!(split > 20, "k {k}: only {split} split edge blocks");
         assert!(agree > 3000);
     }
+}
+
+/// The samples of a native pixel (x, y) in the k x planes.
+fn plane_block(planes: &[u32], k: u32, fbw: u32, x: u32, y: u32) -> &[u32] {
+    let kk = (k * k) as usize;
+    let a = crate::gs::swizzle::addr_psmct32(0, fbw, x, y) * kk;
+    &planes[a..a + kk]
+}
+
+#[test]
+fn sloped_quad_keeps_its_equal_depth_overlay() {
+    for k in [2, 4] {
+        let Some(mut p) = Pair::new(1, false) else { return };
+        p.gpu.set_scale(k);
+        let g = &mut p.gs;
+        g.write_reg(FRAME_1, 1 << 16);
+        g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+        g.write_reg(TEST_1, 1 << 16 | 2 << 17); // ZGEQUAL
+        g.write_reg(ALPHA_1, 2 << 2 | 1 << 6);
+        for layer in 0..2 {
+            g.write_reg(ZBUF_1, 96 | layer << 32);
+            g.write_reg(RGBAQ, 0x80202020);
+            g.write_reg(PRIM, PRIM_TRIANGLE as u64 | layer << 6);
+            // The shared edge cuts through the interior of a native
+            // pixel. Depth decreases toward the far corner.
+            for (x,y) in [(0u64,0u64),(504,0),(0,504),(504,0),(504,504),(0,504)] {
+                g.write_reg(XYZ2, x | y << 16 | (2048 - x - y) << 32);
+            }
+        }
+        p.check("sloping quad with overlay");
+        let planes = p.gpu.read_planes();
+        for x in 2..30 {
+            for &v in plane_block(&planes, k, 1, x, 31-x) {
+                assert_eq!(v & 0xffffff, 0x404040, "k={k}, x={x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_magnification_preserves_native_and_cutout_samples() {
+    let Some(mut p) = Pair::new(1, false) else { return };
+    p.gpu.set_scale(2);
+    for edge in [false, true] {
+        let g = &mut p.gs;
+        g.write_reg(BITBLTBUF, 0x800u64 << 32 | 1 << 48);
+        g.write_reg(TRXPOS, 0);
+        g.write_reg(TRXREG, 2 | 2 << 32);
+        g.write_reg(TRXDIR, 0);
+        for _ in 0..2 {
+            g.write_reg(HWREG, if edge { 0x00ffffff80000000 } else { 0x80ffffff80000000 });
+        }
+        g.write_reg(FRAME_1, 1 << 16);
+        g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+        g.write_reg(TEX0_1, 0x800 | 1 << 14 | 1 << 26 | 1 << 30 | 1 << 34 | 1 << 35);
+        g.write_reg(TEX1_1, 1 << 5); // MMAG linear, MMIN nearest, Q-based LOD
+        g.write_reg(TEST_1, 1 | (6 << 1));
+        g.write_reg(PRIM, PRIM_TRIANGLE as u64 | 1 << 4);
+        for (x,y) in [(0u64,0u64),(32,0),(0,32)] {
+            let q: f32 = if y == 0 { 0.125 } else { 0.12 };
+            g.write_reg(RGBAQ, 0x80808080 | (q.to_bits() as u64) << 32);
+            g.write_reg(ST, (x as f32 * q / 32.).to_bits() as u64
+                | ((y as f32 * q / 32.).to_bits() as u64) << 32);
+            g.write_reg(XYZ2, x * 16 | (y * 16) << 16 | x << 32);
+        }
+        p.check("projected magnification keeps native texels");
+        let channel = plane_block(&p.gpu.read_planes(), 2, 1, 14, 4)[0] & 255;
+        if edge { assert_eq!(channel, 0); }
+        else { assert!(channel > 0 && channel < 255, "no interpolation: {channel}"); }
+    }
+}
+
+#[test]
+fn smoothing_only_changes_upscaled_3d_samples() {
+    let Some(mut p) = Pair::new(1, false) else { return };
+    p.gpu.set_scale(2);
+    let g = &mut p.gs;
+    g.write_reg(BITBLTBUF, 0x800u64 << 32 | 1 << 48);
+    g.write_reg(TRXPOS, 0);
+    g.write_reg(TRXREG, 2 | 2 << 32);
+    g.write_reg(TRXDIR, 0);
+    for _ in 0..2 { g.write_reg(HWREG, 0x80ffffff80000000); }
+    g.write_reg(FRAME_1, 1 << 16);
+    g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+    g.write_reg(TEX0_1, 0x800 | 1 << 14 | 1 << 26 | 1 << 30 | 1 << 35);
+    g.write_reg(TEX1_1, 1);
+    for (smooth, sloped) in [(false, true), (true, true), (true, false)] {
+        p.gpu.set_smooth_textures(smooth);
+        let g = &mut p.gs;
+        g.write_reg(PRIM, PRIM_TRIANGLE as u64 | 1 << 4 | 1 << 8);
+        for (x,y) in [(0u64,0u64),(32,0),(0,32)] {
+            g.write_reg(UV, x | y << 16);
+            g.write_reg(XYZ2, x * 16 | (y * 16) << 16 | (x * sloped as u64) << 32);
+        }
+        p.check("optional texture smoothing preserves native memory");
+        let planes = p.gpu.read_planes();
+        let channel = plane_block(&planes, 2, 1, 14, 4)[0] & 255;
+        if smooth && sloped {
+            assert!(channel > 0 && channel < 255, "no interpolation: {channel}");
+        } else {
+            assert_eq!(channel, 0);
+        }
+    }
+}
+
+#[test]
+fn upscaled_blended_quad_shades_its_diagonal_once() {
+    let Some(mut p) = Pair::new(1, false) else { return };
+    p.gpu.set_scale(4);
+    p.gs.write_reg(FRAME_1, 1 << 16);
+    p.gs.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+    // Source plus destination. A shared diagonal cannot add twice.
+    p.gs.write_reg(ALPHA_1, 2 << 2 | 1 << 6);
+    p.gs.write_reg(RGBAQ, 0x80202020);
+    p.gs.write_reg(PRIM, PRIM_TRIANGLE as u64 | 1 << 6);
+    for (x,y) in [(0u64,0u64),(512,0),(0,512),(512,0),(512,512),(0,512)] {
+        p.gs.write_reg(XYZ2, x | y << 16);
+    }
+    p.check("blended quad");
+    let planes = p.gpu.read_planes();
+    for y in 1..31 {
+        for x in 1..31 {
+            for &sample in plane_block(&planes, 4, 1, x, y).iter() {
+                let rgb = sample & 0xffffff;
+                assert_eq!(rgb, 0x202020, "pixel {x},{y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_screen_quad_does_not_wrap_the_last_filter_tap() {
+    let Some(mut p) = Pair::new(1, false) else { return };
+    p.gpu.set_scale(4);
+    let g = &mut p.gs;
+    g.write_reg(BITBLTBUF, 0x800u64 << 32 | 1 << 48);
+    g.write_reg(TRXPOS, 0);
+    g.write_reg(TRXREG, 16 | 16 << 32);
+    g.write_reg(TRXDIR, 0);
+    for _ in 0..16 {
+        g.write_reg(HWREG, 0x80000000_80ffffff);
+        for _ in 0..7 {
+            g.write_reg(HWREG, 0x80000000_80000000);
+        }
+    }
+    g.write_reg(FRAME_1, 1 << 16);
+    g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+    g.write_reg(TEX0_1, 0x800 | 1 << 14 | 4 << 26 | 4 << 30 | 1 << 34 | 1 << 35);
+    g.write_reg(TEX1_1, 1 | 1 << 5);
+    g.write_reg(PRIM, PRIM_TRIANGLE_STRIP as u64 | 1 << 4);
+    for (x,y) in [(0u64,0u64),(248,0),(0,256),(248,256)] {
+        let s = (x as f32 - 248.0) / 256.0;
+        g.write_reg(ST, s.to_bits() as u64 | ((y as f32 / 256.0).to_bits() as u64) << 32);
+        g.write_reg(RGBAQ, 0x3f800000_80808080);
+        g.write_reg(XYZ2, x | y << 16);
+    }
+    p.check("screen quad");
+    let planes = p.gpu.read_planes();
+    let last = plane_block(&planes, 4, 1, 15, 8);
+    assert_eq!(last[0], 0x80000000);
+    assert!(last.iter().all(|&x| x == last[0]), "{last:x?}");
+}
+
+/// Geometry whose edge ends half a native pixel past the grid (63.5,
+/// 447.5: a full-screen quad or sprite rounded up by the 1x pass) still
+/// draws the whole native pixel at 1x. At k x every sample of such a pixel
+/// must be written: samples the scaled geometry does not reach take the
+/// native sample's value, never an older frame's content (Contra's train
+/// level kept the previous picture in the last hi-res columns / rows).
+#[test]
+fn upscaled_geometry_fills_every_sample_of_a_covered_pixel() {
+    const OLD: u32 = 0x80FF_FFFF;
+    const NEW: u32 = 0x8040_3020;
+    let edge = 63 * 16 + 8; // 63.5 native pixels, in 12.4
+    for k in [2u32, 3, 4] {
+        for shape in ["sprite", "line", "triangles"] {
+            let Some(mut p) = Pair::new(1, false) else {
+                return;
+            };
+            p.gpu.set_scale(k);
+            p.gs.write_reg(FRAME_1, 1 << 16);
+            p.gs.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+            p.gs.write_reg(PRIM, PRIM_SPRITE as u64);
+            p.gs.write_reg(RGBAQ, OLD as u64);
+            p.gs.write_reg(XYZ2, 0);
+            p.gs.write_reg(XYZ2, 1024 | 1024 << 16);
+            p.flush();
+            p.gs.write_reg(RGBAQ, NEW as u64);
+            match shape {
+                "sprite" => {
+                    p.gs.write_reg(PRIM, PRIM_SPRITE as u64);
+                    p.gs.write_reg(XYZ2, 0);
+                    p.gs.write_reg(XYZ2, edge as u64 | (edge as u64) << 16);
+                }
+                "line" => {
+                    // Row 63, ending half a native pixel past column 63.
+                    p.gs.write_reg(PRIM, PRIM_LINE as u64);
+                    p.gs.write_reg(XYZ2, (63u64 * 16) | ((63u64 * 16) << 16));
+                    p.gs.write_reg(XYZ2, edge as u64 | ((63u64 * 16) << 16));
+                }
+                _ => {
+                    p.gs.write_reg(PRIM, PRIM_TRIANGLE as u64);
+                    for (x, y) in [(0, 0), (edge, 0), (0, edge)] {
+                        p.gs.write_reg(XYZ2, x as u64 | (y as u64) << 16);
+                    }
+                    p.gs.write_reg(PRIM, PRIM_TRIANGLE as u64);
+                    for (x, y) in [(edge, 0), (edge, edge), (0, edge)] {
+                        p.gs.write_reg(XYZ2, x as u64 | (y as u64) << 16);
+                    }
+                }
+            }
+            p.check(shape);
+            let planes = p.gpu.read_planes();
+            let mut ones = Vec::new();
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    let want = if shape == "line" && !(x == 63 && y == 63) { OLD } else { NEW };
+                    let b = plane_block(&planes, k, 1, x, y);
+                    if b.iter().any(|&v| v != want) {
+                        ones.push((x, y, b.to_vec()));
+                    }
+                }
+            }
+            assert!(
+                ones.is_empty(),
+                "k {k} {shape}: {} pixels with a stale sample, first {:?}",
+                ones.len(),
+                ones.first().map(|(x, y, b)| (x, y, b[0], b[b.len() - 1]))
+            );
+        }
+    }
+}
+
+/// The same rule through the hardware triangle pass (k = 4, a batch of
+/// disjoint triangles big enough to take it): a quad ending at 255.5
+/// native pixels fills every sample of column and row 255.
+#[test]
+fn hardware_triangle_pass_fills_every_sample_of_a_covered_pixel() {
+    let Some(mut p) = Pair::new(1, false) else {
+        return;
+    };
+    const OLD: u32 = 0x80FF_FFFF;
+    const NEW: u32 = 0x8040_3020;
+    let k = 4u32;
+    let edge = 255 * 16 + 8; // 255.5 native pixels, in 12.4
+    p.gpu.set_scale(k);
+    p.gs.write_reg(FRAME_1, 4 << 16); // FBW 4: 256 pixels per line
+    p.gs.write_reg(SCISSOR_1, 255 << 16 | 255 << 48);
+    p.gs.write_reg(PRIM, PRIM_SPRITE as u64);
+    p.gs.write_reg(RGBAQ, OLD as u64);
+    p.gs.write_reg(XYZ2, 0);
+    p.gs.write_reg(XYZ2, 4096 | 4096 << 16);
+    p.flush();
+    p.gs.write_reg(RGBAQ, NEW as u64);
+    p.gs.write_reg(PRIM, PRIM_TRIANGLE as u64);
+    for (x, y) in [(0, 0), (edge, 0), (0, edge)] {
+        p.gs.write_reg(XYZ2, x as u64 | (y as u64) << 16);
+    }
+    p.gs.write_reg(PRIM, PRIM_TRIANGLE as u64);
+    for (x, y) in [(edge, 0), (edge, edge), (0, edge)] {
+        p.gs.write_reg(XYZ2, x as u64 | (y as u64) << 16);
+    }
+    p.check("hardware triangles");
+    assert!(
+        p.gpu.rec.ops.iter().any(|op| op.kernel == Kernel::Triangles && op.p[1] == k),
+        "the batch did not take the hardware triangle pass"
+    );
+    let planes = p.gpu.read_planes();
+    let mut ones = Vec::new();
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let b = plane_block(&planes, k, 4, x, y);
+            if b.iter().any(|&v| v != NEW) {
+                ones.push((x, y, b.to_vec()));
+            }
+        }
+    }
+    assert!(
+        ones.is_empty(),
+        "{} pixels with a stale sample, first {:?}",
+        ones.len(),
+        ones.first().map(|(x, y, b)| (x, y, b[0], b[b.len() - 1]))
+    );
+}
+
+#[test]
+fn pcrtc_uses_the_highest_supported_scale() {
+    let Some(mut p) = Pair::new(1, false) else { return };
+    p.gpu.set_scale(8);
+    let k = p.gpu.scale();
+    assert!((4..=8).contains(&k));
+    assert!(p.gpu.present(&crtc_64(), &PresentOpts::default()));
+    let pic = p.gpu.finish().unwrap();
+    assert_eq!((pic.w, pic.h), (64 * k as usize, 64 * k as usize));
+    assert_eq!(pic.k, k);
 }
 
 #[test]
@@ -1054,6 +1354,36 @@ fn hi_res_pcrtc_matches_the_cpu_reference() {
         let (want, w, h) = present::pcrtc(c, 2, &|wi, j| planes[wi * 4 + j as usize]);
         assert_eq!((pic.w, pic.h), (w, h));
         assert!(*pic.pixels == want, "hi-res PCRTC differs");
+    }
+}
+
+#[test]
+fn hi_res_pcrtc_clips_the_union_to_the_video_raster() {
+    // The GPU PCRTC's CPU twin follows the same raster limit as
+    // `Gs::output`: two circuits one line apart stop at the NTSC frame.
+    let mut g = Gs::new();
+    // DISPFB: FBW 10, CT32; DISPLAY: circuit 1 one line below circuit 2.
+    // All 448 buffer rows white: the blend stays white; the clipped
+    // 449th row would have been half dark over BGCOLOR.
+    let fb = 10u64 << 9;
+    for y in 0..448u32 {
+        crate::gs::write_pixel(&mut g.mem, PSMCT32, 0, 10, 0, y, 0x80FF_FFFF);
+    }
+    g.priv_write(P_DISPFB1, fb);
+    g.priv_write(P_DISPFB2, fb);
+    g.priv_write(P_DISPLAY1, 1u64 << 12 | 447u64 << 44);
+    g.priv_write(P_DISPLAY2, 447u64 << 44);
+    g.priv_write(P_PMODE, 3 | 1 << 5 | 0x7F << 8);
+    g.priv_write(P_SMODE2, 1);
+    let c = Crtc::from_gs(&g);
+    let m = g.mem.clone();
+    let word = move |w: usize, _j: u32| {
+        u32::from_le_bytes([m[w * 4], m[w * 4 + 1], m[w * 4 + 2], m[w * 4 + 3]])
+    };
+    for k in [1u32, 2] {
+        let (px, w, h) = present::pcrtc(&c, k, &word);
+        assert_eq!((w, h), (k as usize, 448 * k as usize));
+        assert!(px.iter().all(|&p| p == 0xFF_FFFF));
     }
 }
 
@@ -1461,4 +1791,143 @@ fn gpu_bench() {
             p.gpu.stats
         );
     }
+}
+
+/// Intensity centroid (native texel units) of the 64 x 64 CT32 buffer at
+/// block `bp`: native memory, and every sample plane at its own position.
+fn centroids(nat: &[u8], planes: &[u32], k: u32, bp: u32) -> ((f64, f64), (f64, f64)) {
+    let kk = (k * k) as usize;
+    let (mut n, mut nx, mut ny, mut h, mut hx, mut hy) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let a = crate::gs::swizzle::addr_psmct32(bp, 1, x, y);
+            let v = (u32::from_le_bytes(nat[a * 4..a * 4 + 4].try_into().unwrap()) & 0xFF) as f64;
+            n += v;
+            nx += v * x as f64;
+            ny += v * y as f64;
+            for j in 0..kk {
+                let (sx, sy) = ((j as u32 % k) as f64 / k as f64, (j as u32 / k) as f64 / k as f64);
+                let v = (planes[a * kk + j] & 0xFF) as f64;
+                h += v;
+                hx += v * (x as f64 + sx);
+                hy += v * (y as f64 + sy);
+            }
+        }
+    }
+    ((nx / n, ny / n), (hx / h, hy / h))
+}
+
+/// God of War II's glow: bilinear passes over a frame buffer drawn at k x
+/// with UV on texel corners: 1:1 ping-pong between two buffers (UV +0,
+/// then +1 texel: each pair cancels at 1x), and a 2:1 / 1:2 pair. At k x
+/// the content must stay where the native picture has it (sampling half a
+/// hi-res texel instead of half a native texel drifted (k - 1) / 2k texel
+/// per pass, up and left: a shifted ghost of the glow).
+#[test]
+fn bilinear_passes_at_k_x_stay_aligned_with_native() {
+    for k in [2u32, 3, 4] {
+        for case in ["1:1 ping-pong", "2:1 and 1:2"] {
+            let Some(mut p) = Pair::new(1, false) else {
+                return;
+            };
+            p.gpu.set_scale(k);
+            tri_scene(&mut p.gs);
+            // The scene's own offset (k x coverage, sample positions).
+            p.check("scene");
+            let ((bx, by), (bhx, bhy)) = centroids(&p.gpu.read_back(), &p.gpu.read_planes(), k, 0);
+            let g = &mut p.gs;
+            g.write_reg(TEX1_1, 1 | 1 << 5);
+            let pass = |g: &mut Gs, src: u64, fbp: u64, x1: u64, uv0: u64, uv1: u64| {
+                g.write_reg(FRAME_1, fbp | 1 << 16);
+                g.write_reg(TEX0_1, src | 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35);
+                g.write_reg(PRIM, PRIM_SPRITE as u64 | 1 << 4 | 1 << 8);
+                g.write_reg(UV, uv0 | uv0 << 16);
+                g.write_reg(XYZ2, 0);
+                g.write_reg(UV, uv1 | uv1 << 16);
+                g.write_reg(XYZ2, (x1 * 16) | (x1 * 16) << 16);
+            };
+            if case == "1:1 ping-pong" {
+                for _ in 0..4 {
+                    pass(g, 0, 0x40, 64, 0, 64 * 16);
+                    pass(g, 0x800, 0, 64, 16, 65 * 16);
+                }
+            } else {
+                // Down to 32 x 32 at block 0x800 (UV +1 texel), back up.
+                pass(g, 0, 0x40, 32, 16, 65 * 16);
+                g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+                pass(g, 0x800, 0, 64, 0, 32 * 16);
+            }
+            p.check(case);
+            let planes = p.gpu.read_planes();
+            let nat = p.gpu.read_back();
+            let ((nx, ny), (hx, hy)) = centroids(&nat, &planes, k, 0);
+            let (dx, dy) = ((hx - nx) - (bhx - bx), (hy - ny) - (bhy - by));
+            eprintln!("k {k} {case}: scene offset ({:+.3}, {:+.3}) after passes ({:+.3}, {:+.3}) drift ({dx:+.3}, {dy:+.3})", bhx - bx, bhy - by, hx - nx, hy - ny);
+            assert!(
+                dx.abs() < 0.25 && dy.abs() < 0.25,
+                "k {k} {case}: k x content drifted ({dx:+.2}, {dy:+.2}) native texels"
+            );
+        }
+    }
+}
+
+// A distortion mesh reads a clamped, read-only view of its target. The
+// native and scaled passes use distinct snapshots. A later draw must see
+// a fresh image, even with the same base address.
+#[test]
+fn feedback_mesh_preserves_subpixels_and_refreshes_the_snapshot() {
+    use crate::gs::prim::{Prim, Vertex};
+    let Some(mut g) = gpu() else { return };
+    g.set_scale(4);
+    g.rec.relaxed = true;
+    let mut c = DrawCtx::default();
+    c.attr.abe = true;
+    c.attr.tme = true;
+    c.attr.fst = true;
+    c.tex0.tw = 6;
+    c.tex0.th = 5;
+    c.tex0.tfx = 1;
+    c.tex0.tbw = 1;
+    c.mip[0] = (0, 1);
+    c.clamp.wms = 2;
+    c.clamp.wmt = 2;
+    c.clamp.maxu = 63;
+    c.clamp.maxv = 31;
+    c.zbuf.zmsk = true;
+    c.frame.fbw = 1;
+    c.scissor.x1 = 63;
+    c.scissor.y1 = 31;
+    let fan = |x: i32, ctx: DrawCtx| {
+        let v = |dx, dy| Vertex { x: (x+dx)*16, y: dy*16, rgba:[128;4], ..Vertex::default() };
+        GsEvent::Prim(Prim { kind: PRIM_TRIANGLE_FAN, v:[v(0,0),v(8,0),v(0,8)], nv:3, ctx })
+    };
+    for color in [0x80112233u32, 0x80aabbcc] {
+        let mut gs = Gs::new();
+        gs.mem[..4].copy_from_slice(&color.to_le_bytes());
+        g.upload_all(&gs);
+        g.submit(&[fan(8,c),fan(16,c)]);
+        assert_eq!(g.stats.0,1);
+        assert!(g.rec.ops.iter().all(|op|op.p[8] == 2048));
+        let mem = g.read_back();
+        let data = g.read_planes();
+        for x in [9,17] {
+            let at = crate::gs::swizzle::addr_psmct32(0,1,x,1)*4;
+            assert_eq!(mem[at..at+4],color.to_le_bytes());
+            assert_eq!(plane_block(&data,4,1,x,1), &[color;16]);
+        }
+    }
+    // A copy, an unclamped source or a depth writer cannot join a mesh.
+    for i in 0..3 {
+        let mut other = c;
+        match i {
+            0 => other.attr.abe = false,
+            1 => other.clamp.wms = 0,
+            _ => other.zbuf.zmsk = false,
+        }
+        g.submit(&[fan(8,c),fan(16,other)]);
+        assert_eq!(g.stats.0,2);
+    }
+    g.rec.relaxed = false;
+    g.submit(&[fan(8,c),fan(16,c)]);
+    assert_eq!(g.stats.0,2);
 }

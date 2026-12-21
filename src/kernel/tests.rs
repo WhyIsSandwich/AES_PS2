@@ -299,6 +299,42 @@ fn threads_run_in_priority_order() {
 }
 
 #[test]
+fn semaphore_service_uses_the_ee_clock_once_and_respects_user_handlers() {
+    let mut bus = Bus::new();
+    let mut kernel = Kernel::new();
+    kernel.semas[1] = Some(Sema { count: 1, max: 1, ..Default::default() });
+    bus.hle = Some(Box::new(kernel));
+    let mut ee = Ee::new();
+    let call = |ee: &mut Ee, bus: &mut Bus, num: i32, id: u32, cost: u32| {
+        ee.jump(K_VEC_COMMON);
+        ee.set_gpr32(3, num as u32);
+        ee.set_gpr32(4, id);
+        ee.cop0[reg::EPC] = BASE;
+        ee.cop0[reg::CAUSE] = cause::SYS << 2;
+        ee.cop0[reg::STATUS] = STATUS_GAME | status::EXL;
+        ee.cop0[reg::COUNT] = u32::MAX - 64;
+        ee.cop0[reg::COMPARE] = 4;
+        let before = ee.cycles;
+        assert_eq!(ee.step(bus), cost, "call {num:#x}");
+        assert_eq!(ee.cycles - before, cost as u64);
+        assert_eq!(ee.cop0[reg::COUNT], (u32::MAX - 64).wrapping_add(cost));
+        assert_eq!(ee.cop0[reg::CAUSE] & cause::IP7 != 0, cost >= 69);
+        ee.gpr32(2) as i32
+    };
+    assert_eq!(call(&mut ee, &mut bus, 0x44, 1, 129), 1);
+    assert_eq!(call(&mut ee, &mut bus, -0x46, 1, 129), -1);
+    assert_eq!(call(&mut ee, &mut bus, 0x42, 1, 129), 1);
+    assert_eq!(call(&mut ee, &mut bus, 0x45, 1, 129), 1);
+    assert_eq!(call(&mut ee, &mut bus, 0x45, 1, 129), -1);
+    assert_eq!(call(&mut ee, &mut bus, -0x43, 1, 129), 1);
+    assert_eq!(call(&mut ee, &mut bus, 0x44, 99999, 1), -1);
+    assert_eq!(call(&mut ee, &mut bus, 0x01, 1, 1), 0);
+    bus.write32(K_SYSTAB + 4 * 0x44, BASE + 0x100);
+    call(&mut ee, &mut bus, 0x44, 1, 1);
+    assert_eq!(ee.pc, BASE + 0x100);
+}
+
+#[test]
 fn semaphores_block_and_wake_with_preemption() {
     // Thread T (priority 10): log 2, SignalSema, log 4, exit.
     let mut t = Asm::new();

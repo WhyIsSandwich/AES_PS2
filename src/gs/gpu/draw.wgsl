@@ -21,6 +21,7 @@ struct Op {
 @group(0) @binding(5) var<storage, read> bins: array<u32>;
 @group(0) @binding(6) var<storage, read_write> cluts: array<u32>;
 @group(0) @binding(7) var<uniform> op: Op;
+@group(0) @binding(8) var<storage, read> backdrop: array<u32>;
 
 const PW: u32 = 40u;
 const CW: u32 = 56u;
@@ -32,6 +33,7 @@ fn opw(i: u32) -> u32 {
 var<private> g_hi: bool;
 var<private> g_k: u32;
 var<private> g_kk: u32;
+var<private> g_snapshot: bool;
 
 fn ld(w: u32, j: u32) -> u32 {
     if g_hi {
@@ -217,6 +219,10 @@ fn clut_lookup(idx: u32) -> u32 {
 
 fn fetch(bp: u32, bw: u32, x: u32, y: u32, j: u32) -> u32 {
     let psm = cw(3u);
+    if g_snapshot {
+        let w = addr32(bp, bw, x, y, 0u) - opw(7u);
+        return backdrop[w * g_kk + j];
+    }
     let raw = read_pixel(psm, bp, bw, x, y, j);
     switch psm {
         case 0x01u, 0x31u: {
@@ -285,8 +291,10 @@ fn filtered(lvl: u32, u0: i32, v0: i32, linear: bool) -> u32 {
     // A texture of native texels holds k x k identical copies of each
     // texel: blend native neighbours (step k), weights from the native
     // position, so plane 0 matches the native picture. Upscaled render
-    // targets blend their own samples (step 1).
+    // targets blend their own samples, from the same native position.
     var step = 1;
+    var stepx = 1;
+    var stepy = 1;
     var uu = u - 8;
     var vv = v - 8;
     var fu = uu & 15;
@@ -316,11 +324,54 @@ fn filtered(lvl: u32, u0: i32, v0: i32, linear: bool) -> u32 {
         fv = (vv - ny * s) / step;
         x = nx * step;
         y = ny * step;
+    } else if g_hi {
+        // A render target drawn at k x. The bilinear footprint starts half
+        // a NATIVE texel before the position (8k in k x sixteenths), as at
+        // 1x; half a k x texel moved every pass (k-1)/2k texel right and
+        // down, and chains of blur passes added that up into a shifted copy.
+        let k = i32(g_k);
+        uu = u - 8 * k;
+        vv = v - 8 * k;
+        fu = uu & 15;
+        fv = vv & 15;
+        x = uu >> 4u;
+        y = vv >> 4u;
+        // A 1:1 anchored axis carries texel * 16k + plane * 16 + native
+        // fraction: each sample plane runs the native filter, taps one
+        // native texel (k samples) apart with the native weight, so a
+        // half-texel blur pass keeps the native blur radius and position.
+        if (fl & 1u) != 0u {
+            let nt = divf32(u, 16 * k);
+            let rem = u - nt * 16 * k;
+            let m = nt * 16 + (rem & 15) - 8;
+            x = k * (m >> 4u) + (rem >> 4u);
+            fu = m & 15;
+            stepx = k;
+        }
+        if (fl & 2u) != 0u {
+            let nt = divf32(v, 16 * k);
+            let rem = v - nt * 16 * k;
+            let m = nt * 16 + (rem & 15) - 8;
+            y = k * (m >> 4u) + (rem >> 4u);
+            fv = m & 15;
+            stepy = k;
+        }
+    }
+    if step != 1 {
+        stepx = step;
+        stepy = step;
     }
     let c00 = unpack(texel_at(lvl, x, y));
-    let c10 = unpack(texel_at(lvl, x + step, y));
-    let c01 = unpack(texel_at(lvl, x, y + step));
-    let c11 = unpack(texel_at(lvl, x + step, y + step));
+    let c10 = unpack(texel_at(lvl, x + stepx, y));
+    let c01 = unpack(texel_at(lvl, x, y + stepy));
+    let c11 = unpack(texel_at(lvl, x + stepx, y + stepy));
+    // A hard alpha boundary must keep the original coverage. Using the
+    // nearest tap there also avoids a fringe from invisible texels.
+    if g_hi && (fl & 256u) != 0u && cw(6u) != 0u &&
+        (c00.w != c01.w || c00.w != c10.w || c00.w != c11.w) {
+        let near = select(select(c00, c10, fu >= 8), select(c01, c11, fu >= 8), fv >= 8);
+        return pack(vec4<u32>(near));
+    }
     let s = c00 * (16 - fu) * (16 - fv) + c10 * fu * (16 - fv) + c01 * (16 - fu) * fv + c11 * fu * fv;
     return pack(vec4<u32>(s >> vec4<u32>(8u)));
 }
@@ -329,11 +380,14 @@ fn sample(u: i32, v: i32, lod: i32) -> u32 {
     let mxl = i32(min(cw(17u), 6u));
     let mmin = cw(19u);
     if lod <= 0 {
-        return filtered(0u, u, v, cw(18u) != 0u);
+        // The extra filter is confined to the scaled planes. Keep
+        // readback, GS memory and native texture fetches exact.
+        let smooth_3d = g_hi && (pw(3u) & 64u) != 0u;
+        return filtered(0u, u, v, cw(18u) != 0u || smooth_3d);
     }
     switch mmin {
         case 0u, 6u: {
-            return filtered(0u, u, v, false);
+            return filtered(0u, u, v, g_hi && (pw(3u) & 256u) != 0u);
         }
         case 1u, 7u: {
             return filtered(0u, u, v, true);
@@ -672,7 +726,7 @@ fn lin_attr(num: i64, den: i64) -> Attr {
 
 // Lines at k x: the major axis steps over hi-res samples; the minor axis
 // rounds to the native row / column, which is then k samples thick.
-fn line(k: i32, X: i32, Y: i32) -> Hit {
+fn line_test(k: i32, X: i32, Y: i32) -> Hit {
     var h: Hit;
     let x0 = vx(0u) * k;
     let y0 = vy(0u) * k;
@@ -721,6 +775,20 @@ fn line(k: i32, X: i32, Y: i32) -> Hit {
         }
         h.ok = true;
         h.a = lin_attr(num, den);
+    }
+    return h;
+}
+
+// Coverage at k x is the union of the sample's own hi-res position and the
+// native pixel it belongs to (the 1x grid): the native pass writes every
+// sample of a pixel it covers, so no plane keeps an older frame's content
+// (stray pixels along geometry that ends inside a native pixel). A sample
+// outside the primitive's own scaled extent takes the native sample's
+// attributes -- the exact values the 1x pass writes for that pixel.
+fn line(k: i32, X: i32, Y: i32, native: vec2<u32>, fill: bool) -> Hit {
+    var h = line_test(k, X, Y);
+    if !h.ok && fill && k > 1 {
+        h = line_test(k, i32(native.x) * k, i32(native.y) * k);
     }
     return h;
 }
@@ -776,7 +844,7 @@ fn sprite_attr(k: i32, X: i32, Y: i32) -> Attr {
     return a;
 }
 
-fn sprite(k: i32, X: i32, Y: i32) -> Hit {
+fn sprite(k: i32, X: i32, Y: i32, native: vec2<u32>, fill: bool) -> Hit {
     var h: Hit;
     let x0 = vx(0u) * k;
     let y0 = vy(0u) * k;
@@ -786,6 +854,19 @@ fn sprite(k: i32, X: i32, Y: i32) -> Hit {
         && Y <= ceil16(max(y0, y1)) - 1;
     if h.ok {
         h.a = sprite_attr(k, X, Y);
+        return h;
+    }
+    if fill && k > 1 {
+        // Outside the sprite's own scaled rect: the native pixel the 1x
+        // pass fills (ceil16 of the unscaled rect) carries the native
+        // sample's attributes into every one of its samples.
+        let nx = i32(native.x);
+        let ny = i32(native.y);
+        h.ok = nx >= ceil16(min(vx(0u), vx(1u))) && nx <= ceil16(max(vx(0u), vx(1u))) - 1
+            && ny >= ceil16(min(vy(0u), vy(1u))) && ny <= ceil16(max(vy(0u), vy(1u))) - 1;
+        if h.ok {
+            h.a = sprite_attr(k, nx * k, ny * k);
+        }
     }
     return h;
 }
@@ -802,6 +883,18 @@ fn edge(ax: i64, ay: i64, bx: i64, by: i64, px: i64, py: i64) -> i64 {
 }
 
 fn tri_w(k: i32, X: i32, Y: i32) -> W3 {
+    // The recorder bounds all three determinants, including scissor
+    // rounding. Their sum is the area, so only two need evaluating.
+    if (pw(37u) & 16u) != 0u {
+        let a = vec2<i32>(vx(0u),vy(0u)) * k;
+        let b = vec2<i32>(vx(1u),vy(1u)) * k;
+        let c = vec2<i32>(vx(2u),vy(2u)) * k;
+        let p = vec2<i32>(X,Y) * 16;
+        let w0 = (c.x-b.x)*(p.y-b.y) - (c.y-b.y)*(p.x-b.x);
+        let w1 = (a.x-c.x)*(p.y-c.y) - (a.y-c.y)*(p.x-c.x);
+        let area = i32(pw(34u))*k*k;
+        return W3(i64(w0), i64(w1), i64(area-w0-w1), i64(area));
+    }
     let kk = i64(k);
     let ax = i64(vx(0u)) * kk;
     let ay = i64(vy(0u)) * kk;
@@ -812,7 +905,9 @@ fn tri_w(k: i32, X: i32, Y: i32) -> W3 {
     let px = i64(X) * 16li;
     let py = i64(Y) * 16li;
     let area = (u2i(pw(34u)) | (u2i(pw(35u)) << 32u)) * kk * kk;
-    return W3(edge(bx, by, cx, cy, px, py), edge(cx, cy, ax, ay, px, py), edge(ax, ay, bx, by, px, py), area);
+    let w0 = edge(bx, by, cx, cy, px, py);
+    let w1 = edge(cx, cy, ax, ay, px, py);
+    return W3(w0, w1, area-w0-w1, area);
 }
 
 fn sum3(w: W3, a: i64, b: i64, c: i64) -> i64 {
@@ -896,6 +991,21 @@ fn tri_in(w: i64, e: u32) -> bool {
     return w > 0li || (w == 0li && ((pw(37u) >> e) & 1u) != 0u);
 }
 
+// Barycentric clamp: a sample outside the triangle that belongs to a native
+// pixel the 1x pass draws takes the triangle's attributes at the nearest
+// point of its edges -- the edge colour / texel / depth, never an
+// extrapolation (a texture's uv stays inside the primitive's own range).
+fn tri_near(w: W3) -> W3 {
+    let a = max(w.w0, 0li);
+    let b = max(w.w1, 0li);
+    let c = max(w.w2, 0li);
+    let s = a + b + c;
+    if s == 0li {
+        return W3(w.area, 0li, 0li, w.area);
+    }
+    return W3(a, b, c, s);
+}
+
 // Brings a coordinate (12.4 texels, up to +-2^30) into +-2^25 so it can
 // be scaled by k: every wrap mode sees the same texel (the low 20 bits
 // and the side of the texture are kept; textures are at most 1024 wide).
@@ -922,6 +1032,11 @@ fn tex_uv(kind: u32, k: i32, X: i32, Y: i32, a: Attr) -> vec3<i32> {
     t.x = fold(t.x) * k;
     t.y = fold(t.y) * k;
     let fl = pw(3u);
+    // Flat STQ panels can end exactly at the repeat seam. Extra
+    // subpixels must not fetch the opposite edge of the source.
+    if (fl & 32u) != 0u && X % k != 0 {
+        t.x = min(t.x, -8 * k);
+    }
     if (fl & 3u) == 0u {
         return t;
     }
@@ -969,7 +1084,11 @@ fn rect_axis(pos:i32, k:i32, origin:i32, end:i32, uv:i32, limit:i32, anchor:bool
     return select(fold(value) * k, value, k == 1);
 }
 
-fn raster(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool) {
+// `fill`: the native-pixel fallback (a sample outside the primitive's own
+// scaled extent keeps the native sample's attributes when the 1x pass covers
+// its native pixel). The compute kernels fill; the hardware pass draws the
+// native geometry as its own pass instead (see `native_fill`).
+fn raster(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) {
     P = pi * PW;
     let lo = pw(38u);
     let hi = pw(39u);
@@ -983,8 +1102,18 @@ fn raster(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool) {
     let x = i32(X);
     let y = i32(Y);
     if rect {
+        var pos = vec2<i32>(x, y);
         if x < ceil16(min(vx(0u),vx(1u))*k) || x >= ceil16(max(vx(0u),vx(1u))*k) ||
-           y < ceil16(min(vy(0u),vy(1u))*k) || y >= ceil16(max(vy(0u),vy(1u))*k) { return; }
+           y < ceil16(min(vy(0u),vy(1u))*k) || y >= ceil16(max(vy(0u),vy(1u))*k) {
+            // The sample is outside the rect's own scaled extent: it still
+            // draws with the native sample's uv when the 1x pass covers the
+            // native pixel (the rect rounded to the native grid).
+            let nx = i32(native.x);
+            let ny = i32(native.y);
+            if !fill || k == 1 || nx < ceil16(min(vx(0u),vx(1u))) || nx >= ceil16(max(vx(0u),vx(1u)))
+                || ny < ceil16(min(vy(0u),vy(1u))) || ny >= ceil16(max(vy(0u),vy(1u))) { return; }
+            pos = vec2<i32>(nx * k, ny * k);
+        }
         var a: Attr;
         a.z = vz(1u);
         a.c = vcol(1u);
@@ -992,8 +1121,8 @@ fn raster(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool) {
         var uv = vec3<i32>(0);
         if (cw(0u) & 2u) != 0u {
             let fl = pw(3u);
-            uv.x = rect_axis(x,k,vx(0u),vx(1u),vu(0u),vu(1u),(fl&1u)!=0u,(fl&4u)!=0u);
-            uv.y = rect_axis(y,k,vy(0u),vy(1u),vv(0u),vv(1u),(fl&2u)!=0u,(fl&8u)!=0u);
+            uv.x = rect_axis(pos.x,k,vx(0u),vx(1u),vu(0u),vu(1u),(fl&1u)!=0u,(fl&4u)!=0u);
+            uv.y = rect_axis(pos.y,k,vy(0u),vy(1u),vv(0u),vv(1u),(fl&2u)!=0u,(fl&8u)!=0u);
             uv.z = lod_of(0x3F800000u);
         }
         if !visible(native.x,native.y,(Y%g_k)*g_k+X%g_k,a.z) { return; }
@@ -1006,15 +1135,32 @@ fn raster(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool) {
             h = point(k, x, y);
         }
         case 1u, 2u: {
-            h = line(k, x, y);
+            h = line(k, x, y, native, fill);
         }
         case 6u: {
-            h = sprite(k, x, y);
+            h = sprite(k, x, y, native, fill);
         }
         default: {
-            let w = tri_w(k, x, y);
-            if !(tri_in(w.w0, 0u) && tri_in(w.w1, 1u) && tri_in(w.w2, 2u)) { return; }
-            let z = tri_z(w);
+            var w = tri_w(k, x, y);
+            if !(tri_in(w.w0, 0u) && tri_in(w.w1, 1u) && tri_in(w.w2, 2u)) {
+                // F_SAMPLE_ONLY: stretching depth across a shared edge
+                // hides equal-depth overlays or applies a blend twice.
+                if !fill || k == 1 || (pw(3u) & 128u) != 0u { return; }
+                // Outside the triangle at the sample position: the native
+                // pixel's own sample point is the 1x test point, and a pixel
+                // the 1x pass draws keeps all of its samples (clamped to the
+                // triangle's edges).
+                let wp = tri_w(k, i32(native.x) * k, i32(native.y) * k);
+                if !(tri_in(wp.w0, 0u) && tri_in(wp.w1, 1u) && tri_in(wp.w2, 2u)) { return; }
+                w = tri_near(w);
+            }
+            let te = cw(34u);
+            var z = 0u;
+            // Depth has no consumer when disabled, or when the test
+            // always passes and the depth buffer is write-masked.
+            if (te & 0x10000u) != 0u && ((te & 0x60000u) != 0x20000u || cw(42u) == 0u) {
+                z = tri_z(w);
+            }
             if !visible(native.x,native.y,(Y%g_k)*g_k+X%g_k,z) { return; }
             h.ok = true;
             h.a = tri_attr(w);
@@ -1035,18 +1181,80 @@ fn raster(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool) {
 // Hardware coverage for batches with proven exclusive pixel ownership.
 // Translate GS integer sample positions to host pixel centers. The
 // viewport is power-of-two so all 12.4 inputs are exactly representable.
+// At k > 1 each triangle is drawn twice: through its scaled vertices (the
+// hi-res samples the geometry covers) and through its native vertices (the
+// native pixels the 1x pass covers, `native_fill`). The two passes touch
+// disjoint pixels, so neither order nor overlap matters.
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(flat) id: u32,
+    @location(1) @interpolate(flat) mode: u32,
 }
 @vertex
 fn triangle_vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> VertexOut {
     let pi = opw(0u) + i;
-    let base = pi * PW + 4u + v * 10u;
+    let mode = v / 3u;
+    let base = pi * PW + 4u + (v % 3u) * 10u;
     let coord = vec2<f32>(f32(prims[base]), f32(prims[base+1u]));
-    let xy = coord * (f32(opw(1u)) / 16.0) + vec2<f32>(0.5);
+    let s = select(1.0, f32(opw(1u)), mode == 0u);
+    let xy = coord * (s / 16.0) + vec2<f32>(0.5);
     let clip = xy * vec2<f32>(1.0/1024.0, -1.0/1024.0) + vec2<f32>(-1.0, 1.0);
-    return VertexOut(vec4<f32>(clip, 0.0, 1.0), pi);
+    return VertexOut(vec4<f32>(clip, 0.0, 1.0), pi, mode);
+}
+
+fn tri_inside(k: i32, x: i32, y: i32) -> bool {
+    let w = tri_w(k, x, y);
+    return tri_in(w.w0, 0u) && tri_in(w.w1, 1u) && tri_in(w.w2, 2u);
+}
+
+// The native-geometry pass: the samples of a native pixel the 1x pass draws
+// that the scaled triangle did not reach, clamped to the triangle's edges
+// (the same values `raster` fills with).
+fn native_fill(pi: u32, nx: u32, ny: u32) {
+    P = pi * PW;
+    if (pw(3u) & 128u) != 0u { return; }
+    let lo = pw(38u);
+    let hi = pw(39u);
+    if nx < (lo & 65535u) || ny < (lo >> 16u) || nx > (hi & 65535u) || ny > (hi >> 16u) {
+        return;
+    }
+    let kind = pw(0u);
+    if kind < 3u || kind > 5u {
+        return;
+    }
+    C = pw(1u) * CW;
+    let k = i32(g_k);
+    let bx = i32(nx) * k;
+    let by = i32(ny) * k;
+    // Four corners inside the scaled triangle: the whole block is (both are
+    // convex), and the hi-res pass wrote it.
+    if tri_inside(k, bx, by) && tri_inside(k, bx + k - 1, by)
+        && tri_inside(k, bx, by + k - 1) && tri_inside(k, bx + k - 1, by + k - 1) {
+        return;
+    }
+    for (var sy = 0u; sy < g_k; sy++) {
+        for (var sx = 0u; sx < g_k; sx++) {
+            let X = bx + i32(sx);
+            let Y = by + i32(sy);
+            var w = tri_w(k, X, Y);
+            if tri_in(w.w0, 0u) && tri_in(w.w1, 1u) && tri_in(w.w2, 2u) { continue; }
+            w = tri_near(w);
+            let te = cw(34u);
+            var z = 0u;
+            if (te & 0x10000u) != 0u && ((te & 0x60000u) != 0x20000u || cw(42u) == 0u) {
+                z = tri_z(w);
+            }
+            let j = sy * g_k + sx;
+            if !visible(nx, ny, j, z) { continue; }
+            var a = tri_attr(w);
+            a.z = z;
+            var uvl = vec3<i32>(0);
+            if (cw(0u) & 2u) != 0u {
+                uvl = tex_uv(kind, k, X, Y, a);
+            }
+            shade(i32(nx), i32(ny), u32(X), u32(Y), j, a, uvl);
+        }
+    }
 }
 
 @fragment
@@ -1054,7 +1262,11 @@ fn triangle_fragment(f: VertexOut) -> @location(0) f32 {
     let k = opw(1u);
     setup(k > 1u, k);
     let xy = vec2<u32>(f.clip.xy);
-    raster(f.id, xy.x, xy.y, xy / k, false);
+    if f.mode != 0u {
+        native_fill(f.id, xy.x, xy.y);
+    } else {
+        raster(f.id, xy.x, xy.y, xy / k, false, false);
+    }
     return 0.0;
 }
 
@@ -1071,16 +1283,24 @@ fn setup(hi: bool, k: u32) {
 @compute @workgroup_size(64)
 fn draw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
     @builtin(local_invocation_index) li: u32) {
-    draw_group(wg.x + wg.y * nw.x, li, false);
+    draw_group(wg.x + wg.y * nw.x, li, false, 0u);
+}
+
+// Keep the extra texture source and particle resolve out of normal draws.
+@compute @workgroup_size(64)
+fn effect(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
+    @builtin(local_invocation_index) li: u32) {
+    g_snapshot = opw(8u) != 0u;
+    draw_group(wg.x + wg.y * nw.x, li, false, opw(9u));
 }
 
 @compute @workgroup_size(64)
 fn rectangles(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
     @builtin(local_invocation_index) li: u32) {
-    draw_group(wg.x + wg.y * nw.x, li, true);
+    draw_group(wg.x + wg.y * nw.x, li, true, 0u);
 }
 
-fn draw_group(group:u32, li:u32, rect:bool) {
+fn draw_group(group:u32, li:u32, rect:bool, planes:u32) {
     let k = opw(1u);
     let t = group / (k * k);
     if t >= opw(3u) {
@@ -1118,8 +1338,27 @@ fn draw_group(group:u32, li:u32, rect:bool) {
         y = oy + (sub / k) * 8u + li / 8u;
         pixel = vec2<u32>(x, y) / k;
     }
+    var word = 0u;
+    var before = 0u;
+    if planes != 0u && ln != 0u {
+        P = bins[ls] * PW;
+        C = pw(1u) * CW;
+        word = addr32(cw(36u) * 32u, cw(37u), x, y, 0u);
+        before = atomicLoad(&nat[word]);
+    }
     for (var i = 0u; i < ln; i++) {
-        raster(bins[ls + i], x, y, pixel, rect);
+        raster(bins[ls + i], x, y, pixel, rect, true);
+    }
+    if planes != 0u && ln != 0u {
+        let after = atomicLoad(&nat[word]);
+        if before == after { return; }
+        let delta = unpack(after) - unpack(before);
+        for (var i = 0u; i < planes; i++) {
+            let dst = word * planes + i;
+            let old = unpack(atomicLoad(&him[dst]));
+            let lit = clamp(old + delta, vec4<i32>(0), vec4<i32>(255));
+            atomicStore(&him[dst], pack(vec4<u32>(lit)));
+        }
     }
 }
 

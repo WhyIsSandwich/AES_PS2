@@ -835,9 +835,15 @@ impl IopHw {
         let bs = (self.dma.ch[IOP_CH_SIO2_OUT].bcr & 0xFFFF).max(1);
         while self.dma.ch[IOP_CH_SIO2_OUT].words_left > 0 {
             let n = bs.min(self.dma.ch[IOP_CH_SIO2_OUT].words_left);
-            let Some(bytes) = self.sio2.dma_out(4 * n as usize) else {
-                return false;
-            };
+            // The serial transfer is complete before its bytes enter the
+            // FIFO. A short response still occupies one DMA block (observed
+            // five-byte probes with 36-word blocks). Assume zero padding.
+            // Never fabricate a reply for a block still awaiting its command.
+            if self.sio2.fifo_out.is_empty() { return false; }
+            let size = 4 * n as usize;
+            let take = self.sio2.fifo_out.len().min(size);
+            let mut bytes = self.sio2.dma_out(take).unwrap();
+            bytes.resize(size, 0);
             for c in bytes.chunks_exact(4) {
                 let a = self.dma.ch[IOP_CH_SIO2_OUT].madr;
                 self.ram_put(a, u32::from_le_bytes(c.try_into().unwrap()));
@@ -1639,6 +1645,41 @@ mod device_tests {
         r.with(|v| v.write8(CDVD_BASE + cdvd::R_NCMD, cdvd::N_NOP));
         r.advance(2 * cdvd::QUICK_CYCLES, 0);
         assert_ne!(r.hw.intc.stat & 1 << IOP_INT_CDVD, 0);
+    }
+
+    #[test]
+    fn sio2_short_reply_completes_one_dma_block_only() {
+        let mut r = Rig::new();
+        // Five response bytes, two pending 36-word DMA blocks. The
+        // second block must wait for the next serial transfer.
+        put(&mut r.hw.ram, 0x408c, 0x12345678);
+        put(&mut r.hw.ram, 0x4090, 0x11223344);
+        r.with(|v| {
+            v.write32(SIO2_BASE + sio2::R_CTRL, 0x3bc);
+            v.write32(SIO2_BASE + sio2::R_SEND3, 5 << 8 | 5 << 18);
+            v.write32(SIO2_BASE + sio2::R_SEND3 + 4, 0);
+            v.write32(0x1f80_1550, 0x4000);
+            v.write32(0x1f80_1554, 0x0002_0024);
+            v.write32(0x1f80_1558, IOP_CHCR_START | 0x200);
+        });
+        r.run_dma();
+        assert_eq!(get(&r.hw.ram, 0x4000), 0);
+        for i in 0..2 {
+            r.with(|v| {
+                v.write32(SIO2_BASE + sio2::R_CTRL, 0x3bc);
+                for byte in [1, 0x42, 0, 0, 0] {
+                    v.write32(SIO2_BASE + sio2::R_FIFOIN, byte);
+                }
+                v.write32(SIO2_BASE + sio2::R_CTRL, 0x3bd);
+            });
+            r.run_dma();
+            let a = 0x4000 + i * 144;
+            assert_eq!(get(&r.hw.ram, a).to_le_bytes(), [0xff, 0x41, 0x5a, 0xff]);
+            assert_eq!(get(&r.hw.ram, a + 4), 0xff);
+            assert_eq!(get(&r.hw.ram, a + 140), 0);
+            if i == 0 { assert_eq!(get(&r.hw.ram, 0x4090), 0x11223344); }
+            assert_eq!(r.hw.dma.ch[IOP_CH_SIO2_OUT].chcr & IOP_CHCR_START != 0, i == 0);
+        }
     }
 
     #[test]

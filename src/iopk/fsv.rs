@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::iop_hle::{
-    SID_CD_INIT, SID_CD_NCMD, SID_CD_READY, SID_CD_SCMD, SID_CD_SEARCH, SID_FILEIO,
+    SID_CD_INIT, SID_CD_NCMD, SID_CD_READY, SID_CD_READY2, SID_CD_SCMD, SID_CD_SEARCH, SID_FILEIO,
 };
 
 /// Largest read one cdvdfsv N command asks for (sectors).
@@ -54,7 +54,7 @@ impl IopKernel {
         let w = |i: usize| le(send, i);
         match sid {
             SID_CD_INIT => self.answer(sid, &h, &[1, 0x0223, 0x0223, 0], Vec::new()),
-            SID_CD_READY => {
+            SID_CD_READY | SID_CD_READY2 => {
                 let t = self.cd_disc_type(ctx);
                 let r = if t == crate::cdvd::DISC_NONE || self.k.cd.read.is_some() {
                     devs::CD_NOT_READY
@@ -324,14 +324,28 @@ impl IopKernel {
     fn fileio_call(&mut self, h: &[u32], send: &[u8], ctx: &mut IopCtx) {
         let sid = SID_FILEIO;
         let fno = h[4];
+        let (completion, send) = crate::iop_hle::fileio_request(fno, send);
+        let answer = |io: &mut Self, result, mut extra| {
+            let ack = if let Some(c) = completion {
+                c.append(result, &mut extra);
+                1
+            } else {
+                result
+            };
+            io.answer(sid, h, &[ack], extra);
+        };
         let w = |i: usize| le(send, i);
         let neg = |e: i32| e as u32;
         match fno {
+            0xff => {
+                let version = u32::from_le_bytes(self.module_version());
+                answer(self, version, Vec::new());
+            }
             0 => {
                 let name = cstr_at(send, 4, 256);
                 if !name.to_ascii_lowercase().starts_with("cdrom") {
                     self.note(format!("fileio open {name}: no device"));
-                    self.answer(sid, h, &[neg(-19)], Vec::new());
+                    answer(self, neg(-19), Vec::new());
                     return;
                 }
                 let f = ctx
@@ -347,11 +361,11 @@ impl IopKernel {
                             pos: 0,
                             dev: 0,
                         });
-                        self.answer(sid, h, &[fd], Vec::new());
+                        answer(self, fd, Vec::new());
                     }
                     None => {
                         self.note(format!("fileio open {name}: not found"));
-                        self.answer(sid, h, &[neg(-2)], Vec::new());
+                        answer(self, neg(-2), Vec::new());
                     }
                 }
             }
@@ -364,7 +378,7 @@ impl IopKernel {
                     }
                     _ => neg(-9),
                 };
-                self.answer(sid, h, &[r], Vec::new());
+                answer(self, r, Vec::new());
             }
             2 => {
                 // fd, EE buffer, size, remainder area.
@@ -377,7 +391,7 @@ impl IopKernel {
                     .cloned()
                     .filter(|f| f.as_ref().is_some_and(|f| f.dev == 0))
                 else {
-                    self.answer(sid, h, &[neg(-9)], Vec::new());
+                    answer(self, neg(-9), Vec::new());
                     return;
                 };
                 let n = size.min(f.size.saturating_sub(f.pos));
@@ -390,13 +404,16 @@ impl IopKernel {
                     } else {
                         Vec::new()
                     };
-                    self.answer(sid, h, &[0], extra);
+                    answer(self, 0, extra);
                     return;
                 }
                 let mut job = Self::file_job(&f, n, ptr, true);
                 job.sid = sid;
                 job.h = h.to_vec();
                 job.result = vec![n];
+                if let Some(c) = completion {
+                    job.result.extend([c.sema, c.addr]);
+                }
                 job.rem = rd;
                 self.cd_queue(job, ctx);
             }
@@ -414,7 +431,7 @@ impl IopKernel {
                     }
                     _ => neg(-9),
                 };
-                self.answer(sid, h, &[r], Vec::new());
+                answer(self, r, Vec::new());
             }
             12 => {
                 // getstat: EE stat buffer, path.
@@ -429,17 +446,25 @@ impl IopKernel {
                         let mode: u32 = if f.is_dir { 0x1000 } else { 0x2000 };
                         st[..4].copy_from_slice(&mode.to_le_bytes());
                         st[8..12].copy_from_slice(&(f.size as u32).to_le_bytes());
-                        self.answer(sid, h, &[0], vec![(buf, st)]);
+                        answer(self, 0, vec![(buf, st)]);
                     }
-                    None => self.answer(sid, h, &[neg(-2)], Vec::new()),
+                    None => answer(self, neg(-2), Vec::new()),
                 }
+            }
+            23 => {
+                // devctl: device control (the iomanX call). No optional
+                // unit (FFX probes "hdd0:") is installed here, so the
+                // device is unknown, as on a console without one.
+                let path = cstr_at(send, 0, 256);
+                self.note(format!("fileio devctl {path} no device"));
+                answer(self, neg(-1), Vec::new());
             }
             _ => {
                 if !self.missing.contains_key(&("fileio".into(), fno)) {
                     self.note(format!("fileio function {fno} answered -1"));
                 }
                 *self.missing.entry(("fileio".into(), fno)).or_insert(0) += 1;
-                self.answer(sid, h, &[neg(-1)], Vec::new());
+                answer(self, neg(-1), Vec::new());
             }
         }
     }

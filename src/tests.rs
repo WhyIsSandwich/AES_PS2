@@ -103,7 +103,7 @@ fn vu1_with_end_program() -> Vu {
 struct VifRig {
     vif: Vif,
     vu: Vu,
-    p2: std::collections::VecDeque<[u32; 4]>,
+    p2: Qw,
     p12_busy: bool,
     gif_busy: bool,
     p3_image: bool,
@@ -819,6 +819,37 @@ fn mfifo_ring_fills_from_spr_and_drains_through_gif() {
 }
 
 #[test]
+fn mfifo_gif_waits_for_a_wrapped_payload_but_not_for_external_data() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    b.dmac.write(D_CTRL, CTRL_DMAE | 3 << 2);
+    b.dmac.write(D_RBOR, 0x10000);
+    b.dmac.write(D_RBSR, 0x70);
+    // The header and first quadword are ready. The second is at the
+    // producer pointer after wrap, and still holds last lap's data.
+    put_qw(&mut b.ram, 0x10060, tag(TAG_CNT, 2, 0, false, [0; 2]));
+    put_qw(&mut b.ram, 0x10070, data(1));
+    put_qw(&mut b.ram, 0x10000, data(99));
+    b.dmac.write(CH_BASE[CH_GIF] + TADR, 0x10060);
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x10000);
+    start(&mut b, CH_GIF, MOD_CHAIN << 2 | CHCR_DIR);
+    run_dma(&mut b, &mut s);
+    assert_eq!(b.dmac.ch[CH_GIF].qwc, 1);
+    assert_eq!(b.dmac.ch[CH_GIF].madr, 0x10000);
+    assert_ne!(b.dmac.stat & STAT_MEIS, 0);
+    assert_eq!(b.gif.p3.len(), 1);
+    // The external address aliases the fill pointer under the ring
+    // mask. A reference tag must still take that data from main RAM.
+    put_qw(&mut b.ram, 0x10000, data(2));
+    put_qw(&mut b.ram, 0x10010, tag(TAG_REFE, 1, 0x20020, false, [0; 2]));
+    put_qw(&mut b.ram, 0x20020, data(3));
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x10020);
+    run_dma(&mut b, &mut s);
+    assert!(!b.dmac.ch[CH_GIF].running());
+    assert_eq!(b.gif.p3.iter().copied().collect::<Vec<_>>(), vec![data(1), data(2), data(3)]);
+}
+
+#[test]
 fn mfifo_source_wraps_in_the_ring() {
     let mut b = dma_bus();
     let mut s = spr();
@@ -1217,7 +1248,7 @@ fn packed_unpacks_match_the_bit_stream_in_any_delivery() {
             if vl == 3 && vn != 3 { continue; }
             for cycle in [0x0101u32, 0x0103, 0x0307] {
                 for usn in [false, true] {
-                    for chunk in [1usize, 7, 64] {
+                    for chunk in [1usize, 3, 4, 5, 7, 64] {
                         let n = 37u32;
                         let bits = vector_bits(vn, vl);
                         let data: Vec<u32> = (0..(bits * n).div_ceil(32))
@@ -1241,6 +1272,20 @@ fn packed_unpacks_match_the_bit_stream_in_any_delivery() {
             }
         }
     }
+}
+
+#[test]
+fn partial_direct_and_unpack_sleep_only_until_new_data() {
+    let mut r = VifRig::new(1);
+    r.feed(&[vcode(CMD_DIRECT, 0, 1), 1, 2]);
+    assert!(r.vif.no_work());
+    r.vif.fifo.extend([3, 4]);
+    assert!(!r.vif.no_work());
+    r.feed(&[vcode(CMD_STCYCL, 0, 0x0101), vcode(0x6C, 1, 0), 5, 6]);
+    assert_eq!(r.p2.iter().copied().collect::<Vec<_>>(), [[1, 2, 3, 4]]);
+    assert!(r.vif.no_work());
+    r.feed(&[7, 8]);
+    assert_eq!(r.vif.read(R_NUM), 0);
 }
 
 #[test]
@@ -1422,6 +1467,27 @@ fn incomplete_vif_payload_sleeps_until_data_arrives() {
     r.run();
     assert!(r.vif.idle());
     assert_eq!(r.vu.micro[..8], 0x5566778811223344u64.to_le_bytes());
+}
+
+#[test]
+fn mpg_bursts_match_single_words_across_micro_wrap_and_command_end() {
+    for unit in 0..=1 {
+        let mut fast = VifRig::new(unit);
+        let mut slow = VifRig::new(unit);
+        let last = fast.vu.micro.len() as u32 / 8 - 1;
+        let mut stream = vec![vcode(CMD_MPG, 17, last)];
+        stream.extend((0..34).map(|i| 0x1234_5678 ^ i * 0x10201));
+        stream.push(vcode(CMD_STCYCL, 0, 0x0402));
+        for part in stream.chunks(8) {
+            fast.feed(part);
+            for &w in part { slow.feed(&[w]); }
+            assert_eq!(fast.vif, slow.vif);
+            assert_eq!(fast.vu.micro, slow.vu.micro);
+        }
+        assert!(fast.vif.idle());
+        assert_eq!(fast.vif.cycle, 0x0402);
+        assert_eq!(&fast.vu.micro[..4], &stream[3].to_le_bytes());
+    }
 }
 
 #[test]
@@ -2032,7 +2098,8 @@ fn sleeping_sif0_preserves_state_during_vector_iop_overlap() {
     fn run(threaded: bool) -> Vec<u8> {
         let mut p = Ps2::new();
         p.set_recompilers(true);
-        p.vu_worker = threaded.then(|| crate::vujit::Worker::open().unwrap());
+        p.vu_iop_overlap = threaded;
+        p.vu_overlap = false;
         for (i, pair) in p.bus.vu1.micro.chunks_exact_mut(8).take(260).enumerate() {
             let upper = if i == 256 { NOPU | E_BIT } else { NOPU };
             pair[..4].copy_from_slice(&NOPL.to_le_bytes());
@@ -2042,12 +2109,76 @@ fn sleeping_sif0_preserves_state_during_vector_iop_overlap() {
         p.bus.dmac.write(D_CTRL, CTRL_DMAE);
         start(&mut p.bus, CH_SIF0, MOD_CHAIN << 2);
         p.ee.jump(0x8000_0000 | PROG);
-        p.run_cycles(512);
+        p.run_cycles(1024);
         assert!(p.bus.dmac.ch[CH_SIF0].running());
         assert!(!p.bus.vu1.running());
         p.save_state()
     }
     assert!(run(true) == run(false));
+}
+
+/// VU1 runs beside the EE on the worker thread while the EE polls VPU-STAT
+/// (`cfc2 $2, 29`, the way games wait for a microprogram): the poll still
+/// ends when VU1 completes and the stop is retired, and the emulated state
+/// depends on emulated inputs only (two machines run the same bytes).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn interlocked_read_resumes_at_vu0_end_inside_the_service_interval() {
+    for compiled in [false, true] {
+        let mut p = Ps2::new();
+        p.set_recompilers(compiled);
+        for (i, pair) in p.bus.vu0.micro.chunks_exact_mut(8).take(7).enumerate() {
+            pair[..4].copy_from_slice(&NOPL.to_le_bytes());
+            let upper = if i == 5 { NOPU | E_BIT } else { NOPU };
+            pair[4..].copy_from_slice(&upper.to_le_bytes());
+        }
+        p.bus.vu0.start(0);
+        p.bus.write32(PROG, 0x4842_E801); // CFC2.I VPU_STAT
+        p.bus.write32(PROG + 4, 0x2404_0001);
+        p.ee.cop0[aruanps2_ee::reg::STATUS] = crate::kernel::STATUS_GAME;
+        p.ee.jump(0x8000_0000 | PROG);
+        p.run_cycles(9);
+        assert_eq!(p.ee.gpr[4], 1);
+        assert_eq!(p.ee.gpr[2] & 1, 0);
+        assert_eq!(p.ee.pc, 0x8000_0000 | (PROG + 8));
+    }
+}
+
+#[test]
+fn vu1_runs_beside_the_ee_while_the_ee_polls() {
+    fn run(threaded: bool) -> (Vec<u8>, bool, u32, u32, u64) {
+        let mut p = Ps2::new();
+        p.vu_overlap = threaded;
+        p.vu_iop_overlap = false;
+        const PAIRS: usize = 1500;
+        assert!((PAIRS + 1) * 8 <= p.bus.vu1.micro.len());
+        for (i, pair) in p.bus.vu1.micro.chunks_exact_mut(8).take(PAIRS).enumerate() {
+            let upper = if i + 1 == PAIRS { NOPU | E_BIT } else { NOPU };
+            pair[..4].copy_from_slice(&NOPL.to_le_bytes());
+            pair[4..].copy_from_slice(&upper.to_le_bytes());
+        }
+        p.bus.vu1.start(0);
+        // PROG: cfc2 $2, VPU_STAT ; andi $2, $2, 0x100 ; bne $2, $0, -3 ; nop
+        //       addiu $4, $0, 1 (after the poll: VU1 is finished)
+        p.bus.write32(PROG, 0x4842_E800);
+        p.bus.write32(PROG + 4, 0x3042_0100);
+        p.bus.write32(PROG + 8, 0x1440_FFFD);
+        p.bus.write32(PROG + 12, 0x0000_0000);
+        p.bus.write32(PROG + 16, 0x2404_0001);
+        // COP2 usable from the EE.
+        p.ee.cop0[aruanps2_ee::reg::STATUS] = crate::kernel::STATUS_GAME;
+        p.ee.jump(0x8000_0000 | PROG);
+        p.run_cycles(4000);
+        let done = p.ee.gpr[4] == 1 && !p.bus.vu1.running();
+        (p.save_state(), done, p.ee.pc, p.ee.gpr[2] as u32, p.bus.vu1.cycle)
+    }
+    let (a, ok_a, pc_a, stat_a, cyc_a) = run(true);
+    let (b, ok_b, ..) = run(false);
+    assert!(
+        ok_a && ok_b,
+        "the VPU-STAT poll did not finish after VU1 ended: pc {pc_a:#x} stat {stat_a:#x} vu1 {cyc_a}"
+    );
+    assert!(a == b, "VU1 beside the EE changed the emulated state between runs");
 }
 
 #[test]
@@ -2189,6 +2320,39 @@ fn memory_map_routes_every_window() {
 
 // ---- the machine -----------------------------------------------------------
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn ee_chains_computed_address_into_the_next_load() {
+    // A computed pointer cannot be preflighted until the add has issued.
+    // Once warm, both sides of that boundary must run in one native window.
+    let mut b = Bus::new();
+    let mut cpu = aruanps2_ee::Ee::new();
+    let mut cache = crate::jit::Cache::new();
+    cache.set_enabled(true);
+    let pc = 0x8000_4000;
+    b.write32(0x4000, 0x0022_1821); // addu r3,r1,r2
+    b.write32(0x4004, 0x8c64_0000); // lw r4,0(r3)
+    b.write32(0x4008, 0x2485_0001); // addiu r5,r4,1
+    b.write32(0x400c, 0x0000_000c); // syscall
+    b.write32(0x5000, 11);
+    b.write32(0x5004, 41);
+    cpu.r.gpr[1] = 0x8000_5000;
+    for n in 0..96 {
+        cpu.jump(pc);
+        cpu.r.gpr[2] = (n & 1) * 4;
+        let end = cpu.cycles + 3;
+        while cpu.cycles < end {
+            if !cache.run_slice(&mut cpu, &mut b, end) {
+                assert!(n < 95, "hot address calculation fell back to the interpreter");
+                cpu.step(&mut b);
+            }
+        }
+        assert_eq!(cpu.pc, pc + 12);
+        assert_eq!(cpu.cycles, end);
+        assert_eq!(cpu.gpr32(5), if n & 1 == 0 { 12 } else { 42 });
+    }
+}
+
 #[test]
 fn video_timing_follows_the_standard() {
     let mut p = Ps2::new();
@@ -2293,6 +2457,30 @@ fn savestate_round_trip_continues_frame_for_frame() {
 }
 
 #[test]
+fn state_preserves_a_pending_sif_reply_and_reads_legacy_states() {
+    let mut p = Ps2::new();
+    let legacy = p.save_state();
+    assert_eq!(&legacy[8..12], &4u32.to_le_bytes());
+    let line = 0x9000;
+    let b = &mut p.bus;
+    b.dcache.cache_op(0x18, line, &mut b.ram);
+    b.ram.write_span(line as usize, 16).fill(0x11);
+    assert!(b.dcache.sif0(line, &[0x22; 16], &b.ram));
+    let state = p.save_state();
+    assert_eq!(&state[8..12], &5u32.to_le_bytes());
+    let mut restored = Ps2::new();
+    assert!(restored.load_state(&state[..state.len() - 1]).is_err());
+    restored.load_state(&state).unwrap();
+    let b = &mut restored.bus;
+    assert_eq!(b.ram[line as usize], 0x11);
+    b.dcache.cache_op(0x1a, line, &mut b.ram);
+    assert_eq!(b.ram[line as usize], 0x22);
+    restored.load_state(&legacy).unwrap();
+    assert_eq!(restored.bus.dcache.len(), 0);
+    assert!(legacy == restored.save_state());
+}
+
+#[test]
 fn bad_states_are_refused_and_change_nothing() {
     let mut a = sprite_machine(true);
     a.run_frame();
@@ -2377,7 +2565,8 @@ fn front_end_api_defaults() {
     let mut p = Ps2::new();
     assert_eq!(p.framebuffer().1, BLANK_PICTURE.0);
     p.set_scale(9);
-    assert_eq!(p.scale(), 4);
+    assert_eq!(p.scale(), 8);
+    assert_eq!(p.active_scale(), 1);
     p.set_scale(0);
     assert_eq!(p.scale(), 1);
     p.set_renderer_gpu(true);
@@ -2409,6 +2598,45 @@ fn front_end_api_defaults() {
         "INTC",
     ] {
         assert!(r.contains(want), "{want}");
+    }
+}
+
+#[test]
+fn scaled_renderer_queues_work_early_and_keeps_transfer_order() {
+    use std::sync::{Arc, Mutex};
+    struct Probe(Arc<Mutex<Vec<usize>>>);
+    impl Renderer for Probe {
+        fn name(&self) -> &str { "probe" }
+        fn is_gpu(&self) -> bool { true }
+        fn queue_batch(&mut self, events: &mut Vec<gs::GsEvent>) -> bool {
+            let mut seen = self.0.lock().unwrap();
+            let start: usize = seen.iter().sum();
+            for (i, &e) in events.iter().enumerate() {
+                assert_eq!(e, gs::GsEvent::Image((start+i) as u64));
+            }
+            seen.push(events.len());
+            events.clear();
+            true
+        }
+    }
+    for scale in [1, 2, 3, 4] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut p = sprite_machine(false);
+        p.install_renderer(Box::new(Probe(seen.clone())));
+        p.set_renderer_gpu(true);
+        p.set_scale(scale);
+        for n in 0..2 {
+            let from = n*8192;
+            p.bus.gs.events.as_mut().unwrap().extend((from..from+8192).map(gs::GsEvent::Image));
+            p.run_cycles(1);
+        }
+        let sizes = seen.lock().unwrap();
+        if scale >= 3 {
+            assert_eq!(&sizes[..], &[8192,8192]);
+        } else {
+            assert!(sizes.is_empty());
+            assert_eq!(p.bus.gs.events.as_ref().unwrap().len(), 16384);
+        }
     }
 }
 
@@ -3000,4 +3228,180 @@ fn a_real_bios_machine_keeps_the_short_service_interval() {
     p.bios_stem = Some("bios".into());
     assert_eq!(p.quantum(), BIOS_QUANTUM);
     assert!(BIOS_QUANTUM < QUANTUM);
+}
+
+/// VU1 microprogram words for the VU1 thread tests: (upper, lower) pairs.
+#[cfg(target_arch = "x86_64")]
+fn load_vu1(p: &mut Ps2, prog: &[(u32, u32)]) {
+    for (i, (u, l)) in prog.iter().enumerate() {
+        p.bus.vu1.micro[i * 8..i * 8 + 4].copy_from_slice(&l.to_le_bytes());
+        p.bus.vu1.micro[i * 8 + 4..i * 8 + 8].copy_from_slice(&u.to_le_bytes());
+    }
+}
+
+/// Puts VIF1 words in RAM at 0x3000 and sends them with a normal DMA.
+#[cfg(target_arch = "x86_64")]
+fn send_vif1(p: &mut Ps2, mut words: Vec<u32>) {
+    while words.len() % 4 != 0 { words.push(0); }
+    for (i, q) in words.chunks_exact(4).enumerate() {
+        put_qw(&mut p.bus.ram, 0x3000 + 16 * i as u32, [q[0], q[1], q[2], q[3]]);
+    }
+    p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+    p.bus.dmac.write(CH_BASE[CH_VIF1] + MADR, 0x3000);
+    p.bus.dmac.write(CH_BASE[CH_VIF1] + QWC, words.len() as u32 / 4);
+    start(&mut p.bus, CH_VIF1, CHCR_DIR);
+    p.ee.jump(0x8000_0000 | PROG);
+}
+
+/// VU1 on its own thread against VU1 on the emulation thread: a
+/// double-buffered VIF1 stream unpacks each next packet while the previous
+/// program still runs (a countdown longer than a service interval; padding
+/// makes the unpack arrive at a later service point, so it reaches the
+/// thread stamped, and the program never reads it), and every program
+/// doubles its data and kicks it to the GS. Both machines end byte for byte
+/// the same, and the thread stays on.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn vu1_thread_matches_the_emulation_thread_on_a_double_buffered_stream() {
+    fn run(thread: bool) -> (Vec<u8>, u64) {
+        let mut p = Ps2::new();
+        p.set_recompilers(true);
+        p.set_vu1_thread(thread);
+        // XTOP vi01; LQ vf01, 1(vi01); IADDIU vi03, vi00, 400;
+        // ISUBIU vi03, vi03, 1; IBNE vi03, vi00, -2; NOP;
+        // ADD vf02 = vf01 + vf01; SQ.xy vf02, 1(vi01); XGKICK vi01 (end).
+        let mut prog = vec![
+            (NOPU, 0x8000_06BC | 1 << 16),
+            (NOPU, 15 << 21 | 1 << 16 | 1 << 11 | 1),
+            (NOPU, 0x08 << 25 | 3 << 16 | 400),
+            (NOPU, 0x09 << 25 | 3 << 16 | 3 << 11 | 1),
+            (NOPU, 0x29 << 25 | 3 << 11 | 0x7FE),
+            (NOPU, NOPL),
+        ];
+        prog.push((15 << 21 | 1 << 16 | 1 << 11 | 2 << 6 | 0x28, NOPL));
+        prog.extend(std::iter::repeat_n((NOPU, NOPL), 4));
+        prog.push((NOPU, 1 << 25 | 12 << 21 | 1 << 16 | 2 << 11 | 1));
+        prog.push((NOPU | E_BIT, 0x8000_06FC | 1 << 11));
+        prog.push((NOPU, NOPL));
+        load_vu1(&mut p, &prog);
+        let mut words = vec![vcode(CMD_STCYCL, 0, 0x0101), vcode(CMD_BASE, 0, 0), vcode(CMD_OFFSET, 0, 0x200)];
+        for i in 0..6u32 {
+            words.push(vcode(0x6C, 2, 1 << 15));
+            words.extend(gif_tag(1, true, 0, 1, 0xE));
+            words.extend([0x3F80_0000 + (i << 16), 0x4000_0000 + i, 0x3D, 0]);
+            words.push(vcode(CMD_MSCAL, 0, 0));
+            words.extend(std::iter::repeat_n(vcode(CMD_NOP, 0, 0), 2400));
+        }
+        send_vif1(&mut p, words);
+        p.run_cycles(120_000);
+        assert!(!p.bus.vu1.running());
+        if thread {
+            let a = p.bus.vu1_ahead.as_ref().unwrap();
+            assert!(a.programs >= 6 && !a.disabled, "{} programs", a.programs);
+        }
+        let fog = p.bus.gs.regs[FOGCOL as usize];
+        (p.save_state(), fog)
+    }
+    let (off, fog) = run(false);
+    assert_ne!(fog, 0);
+    assert!(off == run(true).0);
+}
+
+/// A VU1 program that polls VU memory for data the VIF unpacks while it
+/// runs raced the VIF on the thread (it read the quadword after the stamp of
+/// the write): the write still lands, the program ends, and VU1 goes back to
+/// the emulation thread.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn vu1_thread_falls_back_when_a_program_polls_unpacked_data() {
+    let mut p = Ps2::new();
+    p.set_recompilers(true);
+    p.set_vu1_thread(true);
+    // ILW.x vi02, 0x40(vi00); IBEQ vi02, vi00, -2; NOP; NOP (end); NOP.
+    load_vu1(&mut p, &[
+        (NOPU, 4 << 25 | 8 << 21 | 2 << 16 | 0x40),
+        (NOPU, 0x28 << 25 | 2 << 16 | 0x7FE),
+        (NOPU, NOPL),
+        (NOPU | E_BIT, NOPL),
+        (NOPU, NOPL),
+    ]);
+    let mut words = vec![vcode(CMD_MSCAL, 0, 0)];
+    words.extend(std::iter::repeat_n(0, 64));
+    words.push(vcode(0x6C, 1, 0x40));
+    words.extend([7, 0, 0, 0]);
+    send_vif1(&mut p, words);
+    p.run_cycles(100_000);
+    assert!(!p.bus.vu1.running());
+    let a = p.bus.vu1_ahead.as_ref().unwrap();
+    assert!(a.disabled && !a.out);
+    assert_eq!(p.bus.vu1.vi[2], 7);
+}
+
+/// The machine that takes over at a boot boundary keeps VU1's thread.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn replacing_the_machine_keeps_the_vu1_thread() {
+    let mut p = Ps2::new();
+    p.set_vu1_thread(true);
+    p.replace_machine(Ps2::new());
+    assert!(p.bus.vu1_ahead.is_some());
+    let mut q = Ps2::new();
+    q.replace_machine(Ps2::new());
+    assert!(q.bus.vu1_ahead.is_none());
+}
+
+/// A masked unpack (STMASK write protection on Z and W) while a program runs
+/// on VU1's thread: only the words the VIF wrote reach the thread. The
+/// protected words hold the A+D register address the program's packet uses
+/// (Neo Contra's loading screen froze when whole quadwords were forwarded
+/// with the stand-in memory's stale words in them).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn vu1_thread_forwards_only_the_words_a_masked_unpack_writes() {
+    fn run(thread: bool) -> (Vec<u8>, u64) {
+        let mut p = Ps2::new();
+        p.set_recompilers(true);
+        p.set_vu1_thread(thread);
+        let prog = [
+            (NOPU, 0x8000_06BC | 1 << 16),
+            (NOPU, 15 << 21 | 1 << 16 | 1 << 11 | 1),
+            (NOPU, 0x08 << 25 | 3 << 16 | 400),
+            (NOPU, 0x09 << 25 | 3 << 16 | 3 << 11 | 1),
+            (NOPU, 0x29 << 25 | 3 << 11 | 0x7FE),
+            (NOPU, NOPL),
+            (15 << 21 | 1 << 16 | 1 << 11 | 2 << 6 | 0x28, NOPL),
+            (NOPU, NOPL), (NOPU, NOPL), (NOPU, NOPL), (NOPU, NOPL),
+            (NOPU, 1 << 25 | 12 << 21 | 1 << 16 | 2 << 11 | 1),
+            (NOPU | E_BIT, 0x8000_06FC | 1 << 11),
+            (NOPU, NOPL),
+        ];
+        load_vu1(&mut p, &prog);
+        // Both buffers: the A+D address (FOGCOL) in Z / W of quadword 1.
+        for base in [0usize, 0x200] {
+            let at = (base + 1) * 16 + 8;
+            p.bus.vu1.data[at..at + 4].copy_from_slice(&(FOGCOL as u32).to_le_bytes());
+        }
+        let mut words = vec![vcode(CMD_STCYCL, 0, 0x0101), vcode(CMD_BASE, 0, 0), vcode(CMD_OFFSET, 0, 0x200),
+            vcode(CMD_STMASK, 0, 0), 0xF0F0_F0F0];
+        for i in 0..6u32 {
+            words.push(vcode(0x6C, 1, 1 << 15));
+            words.extend(gif_tag(1, true, 0, 1, 0xE));
+            words.push(vcode(0x7C, 1, 1 | 1 << 15));
+            words.extend([0x3F80_0000 + (i << 16), 0x4000_0000 + i, 0xDEAD, 0xBEEF]);
+            words.push(vcode(CMD_MSCAL, 0, 0));
+            words.extend(std::iter::repeat_n(vcode(CMD_NOP, 0, 0), 2400));
+        }
+        send_vif1(&mut p, words);
+        p.run_cycles(120_000);
+        assert!(!p.bus.vu1.running());
+        if thread {
+            let a = p.bus.vu1_ahead.as_ref().unwrap();
+            assert!(a.programs >= 6 && !a.disabled, "{} programs", a.programs);
+        }
+        let fog = p.bus.gs.regs[FOGCOL as usize];
+        (p.save_state(), fog)
+    }
+    let (off, fog) = run(false);
+    assert_ne!(fog, 0);
+    assert!(off == run(true).0);
 }

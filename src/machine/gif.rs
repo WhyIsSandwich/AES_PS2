@@ -12,8 +12,6 @@
 //! or VIF1 MSKPATH3); a packet already started is finished. CTRL.PSE
 //! pauses the GIF; a held SIGNAL (`Gs::stalled`) stops it too.
 
-use std::collections::VecDeque;
-
 use aruan_snap::{Reader, Writer};
 
 use crate::gs::gif::{FLG_IMAGE, FLG_PACKED, FLG_REGLIST};
@@ -44,15 +42,119 @@ pub const GIF_FIFO_QW: usize = 16;
 /// quadwords (the VIF waits when it is full).
 pub const PATH2_QUEUE_QW: usize = 16;
 
+/// A queue of GIF quadwords: a flat vector with a front index. Packets
+/// are pushed at the back (XGKICK, VIF1 DIRECT, the GIF FIFO) and taken
+/// from the front by [`GifUnit::service`], which consumes whole runs at
+/// a time; the storage is reused once the queue empties.
+#[derive(Default)]
+pub struct Qw {
+    q: Vec<[u32; 4]>,
+    head: usize,
+}
+
+impl Qw {
+    pub fn new() -> Qw {
+        Qw::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.q.len() - self.head
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.head == self.q.len()
+    }
+
+    /// The queued quadwords, oldest first.
+    #[inline]
+    pub fn as_slice(&self) -> &[[u32; 4]] {
+        &self.q[self.head..]
+    }
+
+    #[inline]
+    pub fn push_back(&mut self, v: [u32; 4]) {
+        self.q.push(v);
+    }
+
+    pub fn extend(&mut self, it: impl IntoIterator<Item = [u32; 4]>) {
+        self.q.extend(it);
+    }
+
+    pub fn reserve(&mut self, n: usize) {
+        if self.head > 0 && self.q.len() + n > self.q.capacity() {
+            self.compact();
+        }
+        self.q.reserve(n);
+    }
+
+    #[inline]
+    pub fn pop_front(&mut self) -> Option<[u32; 4]> {
+        if self.head == self.q.len() {
+            return None;
+        }
+        let v = self.q[self.head];
+        self.head += 1;
+        if self.head == self.q.len() {
+            self.q.clear();
+            self.head = 0;
+        }
+        Some(v)
+    }
+
+    /// Drops the oldest `n` quadwords (the GIF service consumed them).
+    #[inline]
+    pub fn drain_front(&mut self, n: usize) {
+        self.head += n;
+        if self.head >= self.q.len() {
+            self.q.clear();
+            self.head = 0;
+        } else if self.head >= 512 {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        self.q.drain(..self.head);
+        self.head = 0;
+    }
+
+    /// Takes everything that is queued, oldest first.
+    pub fn drain_rest(&mut self) -> std::vec::Drain<'_, [u32; 4]> {
+        self.head = 0;
+        self.q.drain(..)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, [u32; 4]> {
+        self.q[self.head..].iter()
+    }
+
+    pub fn clear(&mut self) {
+        self.q.clear();
+        self.head = 0;
+    }
+
+    pub fn from_iter(it: impl IntoIterator<Item = [u32; 4]>) -> Qw {
+        Qw {
+            q: it.into_iter().collect(),
+            head: 0,
+        }
+    }
+}
+
 /// The GIF: arbitration, registers, per-path input queues.
 pub struct GifUnit {
     pub parser: Gif,
     /// PATH1: packets copied out of VU1 data memory by XGKICK.
-    pub p1: VecDeque<[u32; 4]>,
+    pub p1: Qw,
+    /// When set (a VU1 running on its own thread): per XGKICK, the clock its
+    /// pair began issuing at and the PATH1 length before the packet.
+    pub p1_marks: Option<Vec<(u64, usize)>>,
     /// PATH2: VIF1 DIRECT data.
-    pub p2: VecDeque<[u32; 4]>,
+    pub p2: Qw,
     /// PATH3: the GIF FIFO (DMA ch2, 0x1000_6000).
-    pub p3: VecDeque<[u32; 4]>,
+    pub p3: Qw,
     /// Path holding the GIF: 0 none, 1..=3.
     pub owner: u8,
     pub ctrl: u32,
@@ -85,9 +187,10 @@ impl GifUnit {
     pub fn new() -> Self {
         GifUnit {
             parser: Gif::new(),
-            p1: VecDeque::new(),
-            p2: VecDeque::new(),
-            p3: VecDeque::new(),
+            p1: Qw::new(),
+            p1_marks: None,
+            p2: Qw::new(),
+            p3: Qw::new(),
             owner: 0,
             ctrl: 0,
             mode: 0,
@@ -143,7 +246,7 @@ impl GifUnit {
     /// Assumption: the packet is taken at the kick (a VU program that
     /// rewrites the area before the GIF has read it would see the old
     /// data go out); a packet longer than the memory is cut there.
-    pub fn xgkick(&mut self, data: &[u8], qaddr: u16) {
+    pub fn xgkick(&mut self, data: &[u8], qaddr: u16) -> u32 {
         let nq = (data.len() / 16) as u32;
         let rd = |q: u32| -> [u32; 4] {
             let o = ((q % nq) * 16) as usize;
@@ -189,12 +292,12 @@ impl GifUnit {
             }
             total+=count;
             if eop || total >= nq {
-                return;
+                return total;
             }
         }
     }
 
-    fn source(&mut self, path: u8) -> &mut VecDeque<[u32; 4]> {
+    fn source(&mut self, path: u8) -> &mut Qw {
         match path {
             1 => &mut self.p1,
             2 => &mut self.p2,
@@ -231,10 +334,25 @@ impl GifUnit {
             }
             let path = self.owner;
             if path == 1 && !self.expect_tag[0] && self.left[0] >= 9
-                && let Some((n,event)) = self.parser.vertices(self.p1.as_slices().0,gs) {
-                self.p1.drain(..n);
+                && let Some((n,event)) = self.parser.vertices(self.p1.as_slice(),gs) {
+                self.p1.drain_front(n);
                 self.left[0] -= n as u32;
                 self.expect_tag[0] = event != GifEvent::InTag;
+                if event == GifEvent::PacketEnd { self.owner = 0; }
+                progress = true;
+                continue;
+            }
+            let p = (path - 1) as usize;
+            // Keep intermittent PATH3 on the scalar path so it still
+            // yields to competing queues at each slice boundary.
+            if (path == 2 || (path == 3 && self.mode & MODE_IMT == 0))
+                && !self.expect_tag[p] && self.flg[p] == FLG_IMAGE && self.left[p] >= 2
+                && let Some((n, event)) = self.parser.images(p,
+                    if path == 2 { self.p2.as_slice() } else { self.p3.as_slice() }, gs)
+            {
+                self.source(path).drain_front(n);
+                self.left[p] -= n as u32;
+                self.expect_tag[p] = event != GifEvent::InTag;
                 if event == GifEvent::PacketEnd { self.owner = 0; }
                 progress = true;
                 continue;
@@ -243,7 +361,6 @@ impl GifUnit {
                 break;
             };
             progress = true;
-            let p = (path - 1) as usize;
             let was_tag = self.expect_tag[p];
             if was_tag {
                 self.tag = q;
@@ -360,7 +477,7 @@ impl GifUnit {
         self.parser.save(w);
         for q in [&self.p1, &self.p2, &self.p3] {
             w.u32(q.len() as u32);
-            for x in q {
+            for x in q.iter() {
                 w.u32s(x);
             }
         }
@@ -387,14 +504,15 @@ impl GifUnit {
             if n > 1 << 20 {
                 return Err("gif: bad queue length".into());
             }
-            let mut q = VecDeque::with_capacity(n);
+            let mut q = Vec::with_capacity(n);
             for _ in 0..n {
                 let v = r.u32s()?;
                 if v.len() != 4 {
                     return Err("gif: bad queue entry".into());
                 }
-                q.push_back([v[0], v[1], v[2], v[3]]);
+                q.push([v[0], v[1], v[2], v[3]]);
             }
+            let q = Qw::from_iter(q);
             *self.source(i as u8 + 1) = q;
         }
         self.owner = r.u8()?;

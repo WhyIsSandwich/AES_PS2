@@ -10,7 +10,7 @@
 //! - `FIELD_TIMES=1`: log nanoseconds per field including picture refresh.
 //! - `PROF=1`: print timing by unit. `TOTAL_ONLY=1` skips per-slice counters.
 //! - `PREPARE_GPU=1`: time GPU initialization separately, like AES.
-//! - `GPU=1`, `SCALE=1..4`, `LAZY=1`: enable GPU drawing, scaling and
+//! - `GPU=1`, `SCALE=1..8`, `LAZY=1`: enable GPU drawing, scaling and
 //!   asynchronous presentation. `FROM=n` starts periodic snapshots at n.
 //! - `DISPLAY_TRACE=1`: print display and field offsets on every field.
 //! - `FRAMES=<n>`: fields to run (default 300).
@@ -157,7 +157,7 @@ fn run_pass(pass:u64) {
             let device=Ps2::warm_up_gpu().join().unwrap().unwrap();
             println!("GPU preparation {:?} {device}", start.elapsed());
         }
-        p.set_scale(env_u64("SCALE", 1).clamp(1, 4) as u32);
+        p.set_scale(env_u64("SCALE", 1).clamp(1, 8) as u32);
         p.set_renderer_gpu(true);
         p.set_lazy_present(std::env::var_os("LAZY").is_some());
     }

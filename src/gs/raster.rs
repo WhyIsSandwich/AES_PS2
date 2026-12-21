@@ -198,6 +198,47 @@ fn sprite(ctx: &DrawCtx, v0: &Vertex, v1: &Vertex, clut: &ClutBuf, mem: &mut [u8
     let (sy, dy) = if dy < 0 { (-1, -dy) } else { (1, dy) };
     // assumption: a sprite is flat: colour, Z and fog of the second vertex.
     let c = rgba(v1);
+    // Flat fills and pixel-for-texel blits have a constant texture
+    // gradient. Evaluate the original fixed-point equation at the first
+    // clipped pixel, then advance exactly one texel (also for flips).
+    if !ctx.attr.tme && !ctx.attr.abe && !ctx.attr.fge && ctx.frame.psm == PSMCT32
+        && ctx.frame.fbmsk == 0 && !ctx.test.ate && !ctx.test.date
+        && (!ctx.test.zte || (ctx.test.ztst == 1 && ctx.zbuf.zmsk))
+    {
+        let color = u32::from_le_bytes(v1.rgba) | ((ctx.fba as u32) << 31);
+        for y in y_start..=y_end {
+            if (ctx.scanmsk == 2 && y & 1 == 1) || (ctx.scanmsk == 3 && y & 1 == 0) { continue; }
+            for x in x_start..=x_end {
+                let a = super::swizzle::addr_psmct32(ctx.frame.fbp*32,ctx.frame.fbw,x as u32,y as u32);
+                super::swizzle::wr32(mem,a,color);
+            }
+        }
+        return;
+    }
+    let du = v1.u as i64 - v0.u as i64;
+    let dv = v1.v as i64 - v0.v as i64;
+    if !ctx.attr.tme || (ctx.attr.fst && du.abs() == dx && dv.abs() == dy) {
+        let ux = (sx * du.signum()) as i32;
+        let vy = (sy * dv.signum()) as i32;
+        let u = v0.u as i32 + (x_start * 16 - v0.x) * ux;
+        let mut fr = Frag {
+            z: v1.z, c, f: v1.f as i32,
+            v: v0.v as i32 + (y_start * 16 - v0.y) * vy,
+            lod: if ctx.attr.tme { tex::lod(&ctx.tex1,1.0) } else { 0 },
+            ..Frag::default()
+        };
+        for y in y_start..=y_end {
+            fr.y = y;
+            fr.u = u;
+            for x in x_start..=x_end {
+                fr.x = x;
+                shade(ctx,clut,mem,&fr);
+                fr.u += ux * 16;
+            }
+            fr.v += vy * 16;
+        }
+        return;
+    }
     for py in y_start..=y_end {
         let ny = (py as i64 * 16 - v0.y as i64) * sy;
         let vv = lerp(v0.v as i64, v1.v as i64, ny, dy) as i32;
@@ -264,23 +305,21 @@ fn triangle(ctx: &DrawCtx, v: &[Vertex; 3], clut: &ClutBuf, mem: &mut [u8]) {
     let sum_i = |w: &[i64; 3], f: &dyn Fn(&Vertex) -> i64| -> i64 {
         (w[0] * f(&vs[0]) + w[1] * f(&vs[1]) + w[2] * f(&vs[2])).div_euclid(area)
     };
+    let mut row = ed.map(|(s,t)| edge(s.x as i64,s.y as i64,t.x as i64,t.y as i64,
+        x0 as i64 * 16,y0 as i64 * 16));
+    let dx = ed.map(|(s,t)| (s.y as i64 - t.y as i64) * 16);
+    let dy = ed.map(|(s,t)| (t.x as i64 - s.x as i64) * 16);
+    let bias = tl.map(|inclusive| (!inclusive) as i64);
+    let gradient = ctx.attr.iip && (a.rgba != b.rgba || a.rgba != c.rgba);
+    let flat_z = a.z == b.z && a.z == c.z;
     for py in y0..=y1 {
+        let mut next = row;
+        for i in 0..3 { row[i] += dy[i]; }
         for px in x0..=x1 {
-            let (sx, sy) = (px as i64 * 16, py as i64 * 16);
-            let mut w = [0i64; 3];
-            let mut inside = true;
-            for e in 0..3 {
-                let (s, t) = ed[e];
-                w[e] = edge(s.x as i64, s.y as i64, t.x as i64, t.y as i64, sx, sy);
-                if w[e] < 0 || (w[e] == 0 && !tl[e]) {
-                    inside = false;
-                    break;
-                }
-            }
-            if !inside {
-                continue;
-            }
-            let col = if ctx.attr.iip {
+            let w = next;
+            for i in 0..3 { next[i] += dx[i]; }
+            if ((w[0]-bias[0]) | (w[1]-bias[1]) | (w[2]-bias[2])) < 0 { continue; }
+            let col = if gradient {
                 let mut col = [0; 4];
                 for (i, e) in col.iter_mut().enumerate() {
                     *e = sum_i(&w, &|v| v.rgba[i] as i64) as i32;
@@ -289,11 +328,18 @@ fn triangle(ctx: &DrawCtx, v: &[Vertex; 3], clut: &ClutBuf, mem: &mut [u8]) {
             } else {
                 prov
             };
-            let z = {
+            // The three nonnegative weights sum to area. At most
+            // u32::MAX * area fits in u64 on the usual GS coordinate range.
+            let z = if flat_z {
+                a.z as u64
+            } else if area <= u32::MAX as i64 {
+                (w[0] as u64 * a.z as u64 + w[1] as u64 * b.z as u64
+                    + w[2] as u64 * c.z as u64) / area as u64
+            } else {
                 let s: i128 = (0..3).map(|i| w[i] as i128 * vs[i].z as i128).sum();
-                s.div_euclid(area as i128).max(0) as u64
+                (s / area as i128) as u64
             };
-            let f = sum_i(&w, &|v| v.f as i64) as i32;
+            let f = if ctx.attr.fge { sum_i(&w, &|v| v.f as i64) as i32 } else { 0 };
             let (mut stq, mut uv) = ((0.0, 0.0, 1.0), (0, 0));
             if ctx.attr.tme {
                 if ctx.attr.fst {

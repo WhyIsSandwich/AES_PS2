@@ -506,9 +506,21 @@ impl Bus {
 
     /// A running channel addresses VU1 memory: VU1 stays on the emulation
     /// thread while it moves (the parallel VU1 window lends VU1 away).
+    /// Only started channels can address anything.
     pub(crate) fn dma_reaches_vu1(&self) -> bool {
-        self.dmac.ch.iter().any(|ch| ch.running() && [ch.madr, ch.tadr].iter()
-            .any(|&a| a & 0x8000_0000 == 0 && a & 0xFFFF_8000 == crate::bus::VU1_MICRO))
+        let mut active = self.dmac.started;
+        while active != 0 {
+            let c = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let ch = &self.dmac.ch[c];
+            if ch.running()
+                && [ch.madr, ch.tadr].iter()
+                    .any(|&a| a & 0x8000_0000 == 0 && a & 0xFFFF_8000 == crate::bus::VU1_MICRO)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// The peripheral of a memory -> peripheral channel takes a quadword.
@@ -654,23 +666,32 @@ impl Bus {
                         self.block_done(c);
                         continue;
                     }
-                    // A forward VIF1 payload has no per-word side effects.
-                    // Stop at FIFO capacity, arbitration, tag or physical wrap.
-                    if c == CH_VIF1 && !to_mem && !ch.stall_ctl && !ch.in_ring
+                    // Forward VIF1 and GIF payloads only append to their FIFOs.
+                    // Keep the channel turn, tag, FIFO and mapping boundaries.
+                    if matches!(c, CH_VIF1 | CH_GIF) && !to_mem && !ch.stall_ctl && !ch.in_ring
                         && ch.qwc > 1 && max - used > 1 && !in_vu_window(ch.madr)
                     {
-                        let space = (crate::vif::VIF1_FIFO_QW * 4)
-                            .saturating_sub(self.vif1.fifo.len()) / 4;
+                        let space = if c == CH_GIF {
+                            crate::machine::gif::GIF_FIFO_QW.saturating_sub(self.gif.p3.len())
+                        } else {
+                            (crate::vif::VIF1_FIFO_QW * 4).saturating_sub(self.vif1.fifo.len()) / 4
+                        };
                         if space == 0 { break; }
                         let (mem, offset) = if ch.madr & 0x8000_0000 != 0 {
                             (&spr[..], (ch.madr & 0x3ff0) as usize)
                         } else {
                             (&self.ram[..], (ch.madr & RAM_MASK & !15) as usize)
                         };
-                        let n = space.min(ch.qwc.min(max - used) as usize)
+                        let mut n = space.min(ch.qwc.min(max - used) as usize)
                             .min((mem.len() - offset) / 16);
+                        // VU memory can interrupt a mirrored RAM span.
+                        if ch.madr < crate::bus::VU_BASE {
+                            n = n.min(((crate::bus::VU_BASE - (ch.madr & !15)) / 16) as usize);
+                        }
                         let bytes = &mem[offset..offset + n * 16];
-                        if cfg!(target_endian="little") && bytes.as_ptr().cast::<u32>().is_aligned() {
+                        if c == CH_GIF {
+                            self.gif.p3.extend(bytes.chunks_exact(16).map(|q| rd_qw(q, 0)));
+                        } else if cfg!(target_endian="little") && bytes.as_ptr().cast::<u32>().is_aligned() {
                             // SAFETY: an aligned, integral number of initialized
                             // words. The FIFO owns its copy before RAM is reused.
                             let words = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u32>(),n*4) };
@@ -743,15 +764,16 @@ impl Bus {
     }
 
     fn step_interleave(&mut self, c: usize) {
+        if !matches!(c, CH_SPR_FROM | CH_SPR_TO) || self.dmac.ch[c].mode() != MOD_INTERLEAVE {
+            return;
+        }
         let skip = (self.dmac.sqwc & 0xFF) * 16;
         let tq = (self.dmac.sqwc >> 16) & 0xFF;
         let ch = &mut self.dmac.ch[c];
-        if ch.mode() == MOD_INTERLEAVE && matches!(c, CH_SPR_FROM | CH_SPR_TO) {
-            ch.il += 1;
-            if ch.il >= tq.max(1) {
-                ch.il = 0;
-                ch.madr = ch.madr.wrapping_add(skip);
-            }
+        ch.il += 1;
+        if ch.il >= tq.max(1) {
+            ch.il = 0;
+            ch.madr = ch.madr.wrapping_add(skip);
         }
     }
 
@@ -760,12 +782,26 @@ impl Bus {
         let stadr = self.dmac.stadr;
         let is_std = self.dmac.std() == Some(c);
         let drain = self.dmac.mfifo_drain() == Some(c);
+        // The drain reads its payload out of the MFIFO ring too: when the
+        // read position reaches the producer's fill pointer (fromSPR's
+        // MADR) the ring has run empty. Wait for more data instead of
+        // reading stale ring contents ahead of the producer (FFX's VIF1
+        // chain read ahead into an old END tag). Same MEIS report as an
+        // empty tag read.
+        let ring_empty = drain
+            && self.dmac.ch[c].in_ring
+            && self.dmac.ring(self.dmac.ch[c].madr)
+                == self.dmac.ring(self.dmac.ch[CH_SPR_FROM].madr);
         let ch = &mut self.dmac.ch[c];
         if is_std && ch.stall_ctl && ch.madr & 0x7FFF_FFF0 >= stadr {
             if !ch.sis_seen {
                 ch.sis_seen = true;
                 self.dmac.stat |= STAT_SIS;
             }
+            return false;
+        }
+        if ring_empty {
+            self.dmac.stat |= STAT_MEIS;
             return false;
         }
         if !self.dev_ready(c) {
@@ -794,7 +830,9 @@ impl Bus {
         let mfifo = c == CH_SPR_FROM && self.dmac.mfifo_drain().is_some();
         let a = self.dmac.ch[c].madr;
         let a = if mfifo { self.dmac.ring(a) } else { a };
-        self.dma_write(spr, a, q);
+        if c != CH_SIF0 || !self.sif0_held(a, q) {
+            self.dma_write(spr, a, q);
+        }
         let next = a.wrapping_add(16);
         let next = if mfifo { self.dmac.ring(next) } else { next };
         let is_sts = self.dmac.sts() == Some(c);
@@ -923,5 +961,123 @@ impl Bus {
         ch.in_ring = false;
         ch.phase = Phase::Data;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dma_bus() -> Bus {
+        let mut b = Bus::new();
+        b.dmac.write(D_CTRL, CTRL_DMAE);
+        b
+    }
+
+    /// The PATH3 run into the GIF FIFO (DMA ch2) must leave the same FIFO
+    /// contents, slot count and channel registers as moving one quadword
+    /// per call, across FIFO refills, a scratchpad source and a RAM source
+    /// that wraps at the end of memory.
+    #[test]
+    fn gif_fifo_bulk_matches_single_quadwords() {
+        for base in [0x8000_3fc0u32, 0x4000, crate::bus::RAM_MASK - 63, crate::bus::VU_BASE - 32] {
+            let run = |single: bool| {
+                let mut b = dma_bus();
+                let mut spr = vec![0u8; 16384];
+                for i in 0..24u32 {
+                    b.dma_write(&mut spr, base.wrapping_add(i * 16), [i, i + 1, i + 2, i + 3]);
+                }
+                b.dmac.write(CH_BASE[CH_GIF] + MADR, base);
+                b.dmac.write(CH_BASE[CH_GIF] + QWC, 20);
+                b.dmac.write(CH_BASE[CH_GIF] + CHCR, CHCR_STR);
+                let mut moved = 0u64;
+                let mut fifo = Vec::new();
+                for slots in [5u64, 3, 32, 1, 8, 32, 7, 32, 2, 32] {
+                    if single {
+                        for _ in 0..slots {
+                            let n = b.dma_run(&mut spr, 1);
+                            if n == 0 { break; }
+                            moved += n;
+                        }
+                    } else {
+                        moved += b.dma_run(&mut spr, slots);
+                    }
+                    assert!(b.gif.p3.len() <= crate::machine::gif::GIF_FIFO_QW);
+                    fifo.extend(b.gif.p3.drain_rest());
+                }
+                assert!(!b.dmac.ch[CH_GIF].running());
+                (moved, fifo, b.dmac.clone())
+            };
+            let bulk = run(false);
+            assert_eq!(bulk.0, 20, "base {base:08x}");
+            for (i, q) in bulk.1.iter().enumerate() {
+                assert_eq!(*q, [i as u32, i as u32 + 1, i as u32 + 2, i as u32 + 3]);
+            }
+            assert_eq!(bulk, run(true), "base {base:08x}");
+        }
+    }
+
+    /// The MFIFO drain reads its payload out of the ring too: a CNT block
+    /// whose payload the producer has not filled yet must stall with
+    /// D_STAT.MEIS instead of reading stale ring contents ahead of the
+    /// producer (fromSPR's MADR is the fill pointer), and go on once the
+    /// producer catches up (FFX's VIF1 chain read ahead into an old END).
+    #[test]
+    fn mfifo_drain_stalls_on_unproduced_payload() {
+        let mut b = dma_bus();
+        // MFIFO drain = VIF1 (D_CTRL.MFD = 2), a 1 MiB ring at 0x800000.
+        b.dmac.write(D_CTRL, CTRL_DMAE | (2 << 2));
+        b.dmac.write(D_RBOR, 0x0080_0000);
+        b.dmac.write(D_RBSR, 0x000F_FFF0);
+        let mut spr = vec![0u8; 0x4000];
+        // A CNT tag with a two-quadword payload at 0x800000; the producer
+        // has filled the tag and the first payload quadword only.
+        b.dma_write(&mut spr, 0x0080_0000, [(TAG_CNT << 28) | 2, 0, 0, 0]);
+        b.dma_write(
+            &mut spr,
+            0x0080_0010,
+            [0xAAAA_0001, 0xAAAA_0002, 0xAAAA_0003, 0xAAAA_0004],
+        );
+        // Stale ring contents where the second payload quadword will go.
+        b.dma_write(&mut spr, 0x0080_0020, [0xDEAD_BEEF; 4]);
+        b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x0080_0020);
+        b.dmac.write(CH_BASE[CH_VIF1] + TADR, 0x0080_0000);
+        b.dmac.write(
+            CH_BASE[CH_VIF1] + CHCR,
+            CHCR_DIR | (MOD_CHAIN << 2) | CHCR_TTE | CHCR_STR,
+        );
+        for _ in 0..16 {
+            b.dma_run(&mut spr, 8);
+        }
+        let ch = &b.dmac.ch[CH_VIF1];
+        assert!(ch.running(), "waiting for the rest of the payload");
+        assert_eq!((ch.madr, ch.qwc), (0x0080_0020, 1));
+        assert!(b.dmac.stat & STAT_MEIS != 0, "the ring ran empty");
+        let fifo: Vec<u32> = b.vif1.fifo.iter().copied().collect();
+        let stale = &[0xDEAD_BEEF; 4][..];
+        assert!(
+            !fifo.windows(4).any(|w| w == stale),
+            "the drain must not read ahead of the producer"
+        );
+        let first = &[0xAAAA_0001, 0xAAAA_0002, 0xAAAA_0003, 0xAAAA_0004][..];
+        assert!(fifo.windows(4).any(|w| w == first));
+        // The producer fills the second quadword and moves its fill
+        // pointer: the payload finishes and the CNT chain waits for the
+        // next tag at the new fill position.
+        b.dma_write(
+            &mut spr,
+            0x0080_0020,
+            [0xBBBB_0001, 0xBBBB_0002, 0xBBBB_0003, 0xBBBB_0004],
+        );
+        b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x0080_0030);
+        for _ in 0..16 {
+            b.dma_run(&mut spr, 8);
+        }
+        let ch = &b.dmac.ch[CH_VIF1];
+        assert!(ch.running(), "the CNT chain waits for its next tag");
+        assert_eq!((ch.qwc, ch.tadr, ch.madr), (0, 0x0080_0030, 0x0080_0030));
+        let fifo: Vec<u32> = b.vif1.fifo.iter().copied().collect();
+        let second = &[0xBBBB_0001, 0xBBBB_0002, 0xBBBB_0003, 0xBBBB_0004][..];
+        assert!(fifo.windows(4).any(|w| w == second));
     }
 }

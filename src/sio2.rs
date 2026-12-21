@@ -317,8 +317,10 @@ pub fn card_exchange(s: &mut CardSlot, cmd: &[u8]) -> Vec<u8> {
         }))
     };
     match cmd[1] {
-        // Probe, Unk12, read/write end, erase: "2B + terminator".
-        0x11 | 0x12 | 0x81 | 0xBF | 0xF3 | 0xF7 => ack_end(&mut r, n.saturating_sub(2), s.term),
+        // Fixed-length status replies start after the address and opcode.
+        // Drivers may clock a trailing idle byte in the same transfer.
+        0x11 | 0x12 | 0x81 => ack_end(&mut r, 2, s.term),
+        0xBF | 0xF3 | 0xF7 => ack_end(&mut r, n.saturating_sub(2), s.term),
         0x82 => {
             let block = s.page / memcard::PAGES_PER_BLOCK;
             if s.card.erase_block(block).is_ok() {
@@ -483,6 +485,9 @@ mod tests {
         s.insert_card(0, Card::formatted(Timestamp::default()));
         let r = transfer(&mut s, &mut pads, &[(2, &[0x81, 0x11, 0, 0])]);
         assert_eq!(r[2..], [MC_ACK, MC_TERM_DEFAULT]);
+        // Extra clocks in the transfer must not move the reply.
+        let r = transfer(&mut s, &mut pads, &[(2, &[0x81, 0x11, 0, 0, 0])]);
+        assert_eq!(r[2..], [MC_ACK, MC_TERM_DEFAULT, 0xff]);
         assert_eq!(s.recv1 & 0xF000, 0x1000);
         let r = transfer(
             &mut s,

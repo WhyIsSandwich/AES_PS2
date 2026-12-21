@@ -104,8 +104,16 @@ impl Renderer for GpuRenderer {
         self.wait(|g| g.sync_to(gs));
     }
 
+    fn set_smooth_textures(&mut self, enabled: bool) {
+        self.g.set_smooth_textures(enabled);
+    }
+
     fn set_scale(&mut self, k: u32) {
         self.g.set_scale(k);
+    }
+
+    fn actual_scale(&self) -> Option<u32> {
+        Some(self.g.scale())
     }
 
     fn present(&mut self, gs: &Gs, opts: &PresentOpts) -> bool {
@@ -319,6 +327,10 @@ impl Renderer for Parallel {
         self.renderer().upload_all(gs);
         self.picture = None;
     }
+    fn set_smooth_textures(&mut self, enabled: bool) {
+        self.renderer().set_smooth_textures(enabled);
+    }
+    fn actual_scale(&self) -> Option<u32> { Some(self.scale) }
     fn set_scale(&mut self, k: u32) {
         self.renderer().set_scale(k);
         self.scale = self.renderer().g.scale();

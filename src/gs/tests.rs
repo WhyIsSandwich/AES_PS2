@@ -52,6 +52,69 @@ fn fb(g: &Gs, x: u32, y: u32) -> u32 {
     read_pixel(&g.mem, PSMCT32, 0, 1, x, y)
 }
 
+#[test]
+fn bilinear_matches_channel_math_at_every_subtexel() {
+    let mut g = new_gs();
+    let mut ctx = prim::DrawCtx::default();
+    ctx.tex0.tw = 1;
+    ctx.tex0.th = 1;
+    ctx.tex1.mmag = true;
+    ctx.mip[0] = (0,1);
+    let colors = [0xff00_5732,0xffff_ffff,0x0aea_98ff,0xffff_0004];
+    for (i,c) in colors.iter().enumerate() {
+        write_pixel(&mut g.mem,PSMCT32,0,1,i as u32%2,i as u32/2,*c);
+    }
+    for y in 0..16 {
+        for x in 0..16 {
+            let weights = [(16-x)*(16-y),x*(16-y),(16-x)*y,x*y];
+            let out = tex::sample(&g.mem,&g.clut,&ctx,x+8,y+8,0);
+            for shift in [0,8,16,24] {
+                let sum:u32 = colors.iter().zip(weights)
+                    .map(|(&c,w)| ((c>>shift)&255u32)*w as u32).sum();
+                assert_eq!((out>>shift)&255u32,sum>>8);
+            }
+        }
+    }
+}
+
+#[test]
+fn clipped_sprite_fast_paths_match_individual_fragments() {
+    use prim::{DrawCtx,Prim,Vertex};
+    let mut g = new_gs();
+    for y in 0..16 {
+        for x in 0..16 {
+            write_pixel(&mut g.mem,PSMCT32,64,1,x,y,0xff00_0000 | (y<<8) | x);
+        }
+    }
+    let mut ctx=DrawCtx::default();
+    ctx.frame.fbw=1;
+    ctx.fba=true;
+    ctx.scissor=Scissor::from(scissor(2,8,1,6));
+    ctx.tex0.tw=4;
+    ctx.tex0.th=4;
+    ctx.tex0.tfx=1;
+    ctx.tex0.tcc=true;
+    ctx.mip[0]=(64,1);
+    ctx.attr.fst=true;
+    let v0=Vertex{x:165,y:5,u:0,v:128,..Default::default()};
+    let v1=Vertex{x:5,y:133,u:160,v:0,rgba:[54,12,17,14],..Default::default()};
+    for textured in [false,true] {
+        ctx.attr.tme=textured;
+        for mask in [0,2,3] {
+            ctx.scanmsk=mask;
+            let mut reference=g.mem.clone();
+            raster::draw(&Prim{kind:PRIM_SPRITE,ctx,v:[v0,v1,v1],nv:2},&g.clut,&mut g.mem);
+            for y in 1..=6 {
+                for x in 2..=8 {
+                    let fr=pixel::Frag{x,y,c:[54,12,17,14],u:165-16*x,v:133-16*y,..Default::default()};
+                    pixel::shade(&ctx,&g.clut,&mut reference,&fr);
+                }
+            }
+            assert!(reference==g.mem);
+        }
+    }
+}
+
 fn count_set(g: &Gs, w: u32, h: u32) -> usize {
     let mut n = 0;
     for y in 0..h {
@@ -327,6 +390,53 @@ fn gpu_upload_batches_preserve_partial_pixels_and_cursor() {
             if let GsEvent::ImageBatch{words,len}=e {packed.extend_from_slice(&words[..len as usize]);}
         }
         assert_eq!(packed,words);
+    }
+}
+
+#[test]
+fn path2_and_path3_image_runs_match_single_words_including_rgb24_and_padding() {
+    for path in [1, 2] {
+        compare_image_runs(path);
+    }
+}
+
+fn compare_image_runs(path: usize) {
+    for mode in ALL_PSM {
+        for chunk in [2, 3, 7, 16] {
+            let (mut a, mut b) = (new_gs(), new_gs());
+            let (mut fast, mut slow) = (Gif::new(), Gif::new());
+            for gs in [&mut a, &mut b] {
+                gs.local_draw = false;
+                gs.events = Some(Vec::new());
+                gs.write_reg(BITBLTBUF, (mode as u64)<<56);
+                gs.write_reg(TRXREG, 13 | (41<<32));
+                gs.write_reg(TRXDIR, 0);
+                gs.write_hwreg(0x123456789abcedef);
+            }
+            let t = tag(150, true, None, FLG_IMAGE, 1, 0);
+            fast.qword(path, t, &mut a);
+            slow.qword(path, t, &mut b);
+            let data: Vec<_> = (0..152u32).map(|x| [x, x+1, x*101, !x]).collect();
+            let mut at = 0;
+            let mut batches = 0;
+            while at < 150 {
+                let input = &data[at..(at+chunk).min(data.len())];
+                let (n, event) = if let Some(run) = fast.images(path, input, &mut a) {
+                    batches += 1;
+                    run
+                } else {
+                    (1, fast.qword(path, input[0], &mut a))
+                };
+                for (i, &q) in input[..n].iter().enumerate() {
+                    let step = slow.qword(path, q, &mut b);
+                    if i+1 == n { assert_eq!(step, event); }
+                }
+                assert_eq!(a.xfer, b.xfer);
+                at += n;
+            }
+            assert!(batches > 0 && !fast.in_packet(path));
+            assert_eq!(a.events, b.events);
+        }
     }
 }
 
@@ -1445,6 +1555,87 @@ fn pcrtc_merges_circuits() {
 }
 
 #[test]
+fn pcrtc_display_origins_and_sampling_follow_enabled_outputs() {
+    // The pair of 640x448 pictures observed in Contra has a one-line
+    // phase offset. The lower edge must not add another output row.
+    let mut gs = Gs::new();
+    gs.priv_write(P_PMODE, 0x7f23);
+    gs.priv_write(P_SMODE2, 1);
+    gs.priv_write(P_DISPLAY1, display(632, 51, 3, 0, 2559, 447));
+    gs.priv_write(P_DISPLAY2, display(632, 50, 3, 0, 2559, 447));
+    let mut pixels = Vec::new();
+    assert_eq!(gs.output(&mut pixels), (640, 448));
+
+    // Two small windows with different clock dividers. Circuit 2
+    // supplies the horizontal origin and circuit 1 the vertical one.
+    gs.priv_write(P_DISPLAY1, display(108, 20, 1, 1, 15, 7));
+    gs.priv_write(P_DISPLAY2, display(100, 24, 3, 0, 15, 7));
+    gs.priv_write(P_SMODE2, 3);
+    for (enabled, expected) in [(3, (12, 6)), (2, (4, 4)), (1, (8, 2)), (0, (0, 0))] {
+        gs.priv_write(P_PMODE, enabled);
+        assert_eq!(gs.output(&mut pixels), expected);
+        #[cfg(feature = "host-gpu")]
+        {
+            use super::gpu::present::{Crtc, layout};
+            let l = layout(&Crtc::from_gs(&gs));
+            assert_eq!((l.w as usize, l.h as usize), expected);
+            if enabled == 3 {
+                assert_eq!((l.x0, l.y0, l.hu, l.vu), (100, 20, 2, 2));
+            }
+        }
+    }
+}
+
+/// Regression: Contra blends two read circuits on one buffer, one line
+/// apart, with 50 % fixed alpha. Their display union is one line taller
+/// than the video raster; that extra line is covered by circuit 1 only
+/// and showed its last buffer line at half brightness over BGCOLOR (a
+/// dark stray row along the bottom of menus, loading screens and the
+/// gameplay picture). The picture ends at the raster.
+#[test]
+fn pcrtc_clips_the_display_union_to_the_video_raster() {
+    // Both circuits read the same buffer of `lines` rows; circuit 1 sits
+    // one line below circuit 2, blended 50 % (ALP 0x7F) over BGCOLOR 0.
+    let render = |smode1: u64, lines: u32, row: &dyn Fn(u32) -> u32| -> (usize, usize, Vec<u32>) {
+        let mut g = Gs::new();
+        for y in 0..lines {
+            write_pixel(&mut g.mem, PSMCT32, 0, 10, 0, y, 0x8000_0000 | row(y));
+        }
+        g.priv_write(P_DISPFB1, dispfb(0, 10, 0, 0, 0));
+        g.priv_write(P_DISPFB2, dispfb(0, 10, 0, 0, 0));
+        g.priv_write(P_DISPLAY1, display(0, 1, 0, 0, 0, lines as u64 - 1));
+        g.priv_write(P_DISPLAY2, display(0, 0, 0, 0, 0, lines as u64 - 1));
+        g.priv_write(P_PMODE, 3 | 1 << 5 | 0x7F << 8);
+        g.priv_write(P_BGCOLOR, 0);
+        g.priv_write(P_SMODE1, smode1);
+        g.priv_write(P_SMODE2, 1);
+        let mut out = Vec::new();
+        let (w, h) = g.output(&mut out);
+        (w, h, out)
+    };
+    // White rows blend to white: without the clip the last row of the
+    // union is circuit 1's last line over BGCOLOR, i.e. half dark.
+    let white = |_| 0xFF_FFFF;
+    for (smode1, lines) in [(0u64, 448u32), (3 << 13, 512)] {
+        let (w, h, out) = render(smode1, lines, &white);
+        assert_eq!((w, h), (1, lines as usize));
+        assert!(out.iter().all(|&p| p == 0xFF_FFFF));
+    }
+    // A union taller than the raster is clipped to it.
+    let (w, h, out) = render(0, 449, &white);
+    assert_eq!((w, h), (1, 448));
+    assert!(out.iter().all(|&p| p == 0xFF_FFFF));
+    // The blend itself is untouched: alternating rows give
+    // (255 * 127 + 127) / 255 = 127 and (255 * 128 + 127) / 255 = 128.
+    let (w, h, out) = render(0, 448, &|y| if y & 1 == 0 { 0xFF_FFFF } else { 0 });
+    assert_eq!((w, h), (1, 448));
+    assert_eq!(out[0], 0xFF_FFFF, "circuit 2 alone");
+    assert_eq!(out[1], 0x7F_7F7F);
+    assert_eq!(out[2], 0x80_8080);
+    assert_eq!(out[447], 0x7F_7F7F, "bottom row is the blended row");
+}
+
+#[test]
 fn pcrtc_reads_16_bit_buffers() {
     let mut g = Gs::new();
     write_pixel(&mut g.mem, PSMCT16S, 0, 1, 0, 0, 0x7C1F);
@@ -1531,6 +1722,51 @@ fn packed_path1_batch_matches_scalar_writes_and_adc() {
         assert_eq!(a.regs,b.regs);
         assert_eq!(a.recent,b.recent);
         assert!(!fast.in_packet(0));
+    }
+}
+
+#[test]
+fn packed_strip_chunks_preserve_kicks_offsets_and_queue() {
+    assert!(std::mem::size_of::<prim::Strip>() <= std::mem::size_of::<Prim>());
+    for desc in [0x412, 0x512, 0x41f2, 0x51f2] {
+        let n = if desc > 0xfff { 4 } else { 3 };
+        for seed in 0..=2 {
+            let (mut a, mut b) = (new_gs(), new_gs());
+            let (mut fast, mut slow) = (Gif::new(), Gif::new());
+            let t = tag(37, true, Some(PRIM_TRIANGLE_STRIP | CTXT as u32), FLG_PACKED, n, desc);
+            for g in [&mut a, &mut b] {
+                g.local_draw = false;
+                g.events = Some(Vec::new());
+                g.write_reg(PRMODECONT, 1);
+                g.write_reg(XYOFFSET_2, 0x2345_0000_1234);
+                g.write_reg(UV, 0xabc_def);
+                g.write_reg(FOG, 93 << 56);
+            }
+            fast.qword(0, t, &mut a);
+            slow.qword(0, t, &mut b);
+            let mut words = Vec::new();
+            for j in 0..37 {
+                words.push([j, 2*j, 0x3f800000+j, 0]);
+                if n == 4 { words.push([u32::MAX; 4]); }
+                let adc = if j % 4 == 2 || (9..20).contains(&j) { 0x8000 } else { 0 };
+                words.extend([[0x1234, 5, 6, j], [73*j, 0x123456, 0x12345678+j, adc | 0x213]]);
+            }
+            let split = seed * n as usize;
+            for &q in &words[..split] { fast.qword(0, q, &mut a); }
+            assert_eq!(fast.vertices(&words[split..], &mut a), Some((words.len()-split, GifEvent::PacketEnd)));
+            for q in words { slow.qword(0, q, &mut b); }
+            let mut expanded = Vec::new();
+            for e in a.events.as_ref().unwrap() {
+                let GsEvent::Strip(strip) = e else { panic!("expected packed strip") };
+                strip.for_each(|p| expanded.push(GsEvent::Prim(*p)));
+            }
+            assert!(a.events.as_ref().unwrap().len() * 2 < expanded.len());
+            assert_eq!(expanded, b.events.unwrap());
+            assert_eq!(a.regs, b.regs);
+            assert_eq!(a.recent, b.recent);
+            assert_eq!(a.vq, b.vq);
+            assert_eq!(a.vq_len, b.vq_len);
+        }
     }
 }
 

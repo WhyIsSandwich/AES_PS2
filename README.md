@@ -16,7 +16,7 @@ pulls the picture and stereo audio, and feeds controller input back in.
 - `cpu/iop` (`aruanps2-iop`): R3000A interpreter for the IOP.
 - `src/`: the machine - memory map, DMAC, INTC, timers, VIF, GIF, SIF,
   GS (software reference renderer and a wgpu compute renderer with
-  internal resolution 1x-4x), SPU2, CDVD, SIO2 pads and memory cards,
+  internal resolution 1x-8x), SPU2, CDVD, SIO2 pads and memory cards,
   disc images (ISO / CUE / MDS), ELF / IRX loading.
 
 ## Execution and movies
@@ -193,6 +193,11 @@ and erases blocks and reads or writes raw pages for the ROM MCSERV
 numbering. Card authentication is not modelled. Games that load their own
 MCMAN and MCSERV use the same image through the SIO2 card model.
 
+The GPU renderer accepts integer scales up to 8x. The sample planes use
+4 MiB times the square of the scale, reaching 256 MiB at 8x. On GPUs
+with a smaller storage binding limit, `active_scale()` reports the
+highest scale that fits up to the requested value.
+
 At 4x the GPU can use hardware rasterization for large batches of
 non-overlapping triangles. The fragment stage writes the same swizzled
 memory as the compute renderer. Overlapping draws retain ordered tile
@@ -243,3 +248,17 @@ cargo test --release --workspace
 
 Real-game and real-BIOS tests are `#[ignore]` and read `PS2_GAME` /
 `PS2_BIOS`.
+
+## License
+
+Copyright (c) 2026 aruantec
+
+The original code in this revision is available under the
+[PolyForm Noncommercial License 1.0.0](LICENSE). You can use, modify
+and share it for noncommercial purposes under those terms. Include the
+[license text or its URL](https://polyformproject.org/licenses/noncommercial/1.0.0)
+and any required notices when sharing copies.
+
+For commercial use outside the license, contact [aruantec](https://www.aruantec.com/).
+Earlier releases retain their original terms. Third-party material remains
+under its own licenses.

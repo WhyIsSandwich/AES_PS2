@@ -185,6 +185,13 @@ pub fn bc2_condition(vu0: &Vu) -> bool {
     vu0.running()
 }
 
+/// COP2 reads that show VU1 or its GIF kick queue: a VU1 job on the worker
+/// thread owns both, so a native block reading them with the job out ends
+/// its window and the interpreter answers.
+pub fn cfc2_observes_vu1(reg: u32) -> bool {
+    matches!(reg, COP2_FBRST | COP2_VPU_STAT)
+}
+
 /// Physical EE memory and its software write protection. A nonzero
 /// stamp protects the current contents of one 4 KiB page. A store
 /// disarms it before touching RAM, including through a bus mirror.
@@ -273,10 +280,17 @@ pub struct Bus {
     pub gs: Gs,
     pub vu0: Vu,
     pub vu1: Vu,
+    /// VU1 on its own thread (`vujit::Ahead`); `vu1` is then a stand-in
+    /// while a program runs there.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) vu1_ahead: Option<Box<crate::vujit::Ahead>>,
     /// Stop reasons per VU (`VPU_STOP_*`), shown in VPU-STAT.
     pub vpu_stop: [u8; 2],
     pub cmsar1: u32,
     pub sif: Sif,
+    /// Data-cache lines at their last clean point, for SIF0 writes
+    /// ([`crate::dcache`]). Serialized at the end of the machine state.
+    pub dcache: crate::dcache::Coherence,
     /// IPU registers CMD / CTRL / BP / TOP.
     pub ipu: crate::ipu::Ipu,
     /// EE cycle count as of the instruction being executed.
@@ -288,6 +302,8 @@ pub struct Bus {
     /// program cache keyed by these counters must drop its entries.
     pub micro_gen: [u64; 2],
     pub hle: Option<Box<dyn EeHle>>,
+    /// Temporary result of the current EE hook. Consumed within the same step.
+    pub(crate) hle_service: u32,
     /// Register traffic recorder (`ps2bios` example); not machine state.
     pub trace: Option<Box<Traffic>>,
     /// IOP RAM as the EE sees it at 0x1C00_0000: lent by the real IOP
@@ -306,14 +322,18 @@ pub struct Bus {
 /// its data quadwords 0x400-0x43F are VU1's registers.
 pub struct Vu0Host<'a> {
     pub vu1: &'a mut Vu,
+    /// Takes VU1 back from its own thread before VU0 touches it.
+    pub join: Option<&'a mut dyn FnMut(&mut Vu)>,
 }
 
 impl VuHost for Vu0Host<'_> {
     fn xgkick(&mut self, _: &[u8], _: u16) {}
     fn vu1_read(&mut self, qaddr: u16) -> [u32; 4] {
+        if let Some(join) = &mut self.join { join(self.vu1); }
         self.vu1.reg_read(qaddr)
     }
     fn vu1_write(&mut self, qaddr: u16, v: [u32; 4]) {
+        if let Some(join) = &mut self.join { join(self.vu1); }
         self.vu1.reg_write(qaddr, v)
     }
 }
@@ -326,6 +346,12 @@ pub struct Vu1Host<'a> {
 impl VuHost for Vu1Host<'_> {
     fn xgkick(&mut self, data: &[u8], qaddr: u16) {
         self.gif.xgkick(data, qaddr);
+    }
+    fn xgkick_at(&mut self, data: &[u8], qaddr: u16, start: u64) -> u32 {
+        if let Some(marks) = &mut self.gif.p1_marks {
+            marks.push((start, self.gif.p1.len()));
+        }
+        self.gif.xgkick(data, qaddr)
     }
     fn vu1_read(&mut self, _: u16) -> [u32; 4] {
         [0; 4]
@@ -343,6 +369,7 @@ impl Bus {
     pub fn new() -> Self {
         Bus {
             ram: EeRam::new(),
+            dcache: Default::default(),
             rom: vec![0u8; ROM_SIZE],
             rom1: Vec::new(),
             rom2: Vec::new(),
@@ -356,11 +383,14 @@ impl Bus {
             gs: Gs::new(),
             vu0: Vu::new(0),
             vu1: Vu::new(1),
+            #[cfg(target_arch = "x86_64")]
+            vu1_ahead: None,
             vpu_stop: [0; 2],
             cmsar1: 0,
             sif: Sif::new(),
             ipu: crate::ipu::Ipu::new(),
             now: 0,
+            hle_service: 0,
             kick: false,
             micro_gen: [0; 2],
             hle: None,
@@ -537,6 +567,10 @@ impl Bus {
     // ---- VU memory windows 0x1100_xxxx ------------------------------
 
     fn vu_mem(&mut self, addr: u32) -> Option<(&mut [u8], usize, Option<usize>)> {
+        #[cfg(target_arch = "x86_64")]
+        if addr & 0xFFFF_8000 == VU1_MICRO && let Some(a) = &mut self.vu1_ahead {
+            a.force_join(&mut self.vu1, &mut self.vif1);
+        }
         let o = (addr & 0x3FFF) as usize;
         Some(match addr & 0xFFFF_C000 {
             VU0_MICRO => (&mut self.vu0.micro[..], o & 0xFFF, Some(0)),
@@ -727,6 +761,21 @@ impl Bus {
             | dmac::D_ENABLEW)
     }
 
+    /// A SIF0 quadword for EE address `a`: `true` when it went to the
+    /// memory view of a line the EE holds dirty ([`crate::dcache`]) and
+    /// RAM must stay as it is.
+    #[inline]
+    pub(crate) fn sif0_held(&mut self, a: u32, q: [u32; 4]) -> bool {
+        if self.dcache.len() == 0 || a & 0x8000_0000 != 0 || a >= RAM_WINDOW_END {
+            return false;
+        }
+        let mut b = [0u8; 16];
+        for (k, w) in q.iter().enumerate() {
+            b[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        self.dcache.sif0(a & RAM_MASK & !0xF, &b, &self.ram)
+    }
+
     #[inline(always)]
     fn ram_read<const N: usize>(&self, addr: u32) -> [u8; N] {
         let o = (addr & RAM_MASK) as usize;
@@ -762,6 +811,10 @@ impl Bus {
     }
 
     pub fn write_fbrst(&mut self, v: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(a) = &mut self.vu1_ahead {
+            a.force_join(&mut self.vu1, &mut self.vif1);
+        }
         for (u, sh) in [(0usize, 0u32), (1, 8)] {
             let b = v >> sh;
             let vu = if u == 0 { &mut self.vu0 } else { &mut self.vu1 };
@@ -838,6 +891,12 @@ impl Bus {
 }
 
 impl EeBus for Bus {
+    fn cache_op(&mut self, op: u32, addr: u32) {
+        // Index ops carry a virtual address (set / way bits only).
+        if matches!(op, 0x14 | 0x16) || addr < RAM_WINDOW_END {
+            self.dcache.cache_op(op, addr, &mut self.ram);
+        }
+    }
     #[inline(always)]
     fn read8(&mut self, addr: u32) -> u8 {
         if addr < RAM_WINDOW_END {
@@ -921,9 +980,18 @@ impl EeBus for Bus {
     fn cop2_op(&mut self, op: u32) -> u32 {
         self.sync_vu0();
         let was = self.vu0.running();
+        #[cfg(target_arch = "x86_64")]
+        let mut join = self.vu1_ahead.as_deref_mut().filter(|a| a.out).map(|a| {
+            let vif1 = &mut self.vif1;
+            move |vu1: &mut Vu| a.force_join(vu1, vif1)
+        });
+        #[cfg(target_arch = "x86_64")]
+        let join = join.as_mut().map(|j| j as &mut dyn FnMut(&mut Vu));
+        #[cfg(not(target_arch = "x86_64"))]
+        let join = None;
         let c = self
             .vu0
-            .macro_op_with(op, &mut Vu0Host { vu1: &mut self.vu1 });
+            .macro_op_with(op, &mut Vu0Host { vu1: &mut self.vu1, join });
         if !was && self.vu0.running() {
             // VCALLMS / VCALLMSR: micro mode runs from the next slice.
             self.vpu_stop[0] = 0;
@@ -983,6 +1051,11 @@ impl EeBus for Bus {
 
     fn bc2(&mut self) -> bool {
         bc2_condition(&self.vu0)
+    }
+
+    #[inline]
+    fn take_hle_cycles(&mut self) -> u32 {
+        std::mem::take(&mut self.hle_service)
     }
 
     #[inline]

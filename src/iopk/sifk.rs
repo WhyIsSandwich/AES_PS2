@@ -40,7 +40,7 @@ pub const BUILTIN_SIDS: [u32; 22] = [
     0x8000_0598,
     0x8000_0599,
     0x8000_059B,
-    0x8000_059C,
+    crate::iop_hle::SID_CD_READY2,
     0x8000_059D,
     0x8000_059E,
     0x8000_059F,

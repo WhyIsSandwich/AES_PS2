@@ -13,7 +13,8 @@
 //! machine report at the end of each game), `PS2_DUMP=1` (save an F9 dump
 //! under PS2_OUT for each selected game), `PS2_IOP=hle` (the RPC-level
 //! IOP instead of the games' own IOP modules on the built-in IOP kernel,
-//! the default).
+//! the default), `PS2_GPU=1` + `PS2_SCALE=k` (the host GPU renderer,
+//! 1..=8) and `PS2_PROF=1` (where the host time went, ms per field).
 //!
 //! Pad script: from field 300, Start is held for 6 fields every 180
 //! fields, and Cross for 6 fields 90 fields later.
@@ -110,6 +111,18 @@ fn main() {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .take(40)
             .collect();
+        if std::env::var("PS2_GPU").as_deref() == Ok("1") {
+            ps2.set_scale(env_num("PS2_SCALE", 1) as u32);
+            ps2.set_renderer_gpu(true);
+            // How a front end drives it: the emulation thread never
+            // waits for the GPU.
+            ps2.set_lazy_present(std::env::var("PS2_SYNC_GS").is_err());
+            // Open it now so the first fields already draw on the GPU.
+            ps2.run_cycles(0);
+            if !ps2.gpu_active() {
+                println!("  GPU renderer not available: {}", ps2.gpu_note());
+            }
+        }
         let t = Instant::now();
         let mut lit = 0u64;
         let mut first_lit = None;
@@ -126,6 +139,7 @@ fn main() {
             }
             ps2.set_pad(0, b, 0x80, 0x80, 0x80, 0x80);
             ps2.run_frame();
+            ps2.refresh_picture();
             let (px, w, h) = ps2.framebuffer();
             if px[..w * h].iter().any(|&p| p & 0xF0F0F0 != 0) {
                 lit += 1;
@@ -136,6 +150,9 @@ fn main() {
             }
         }
         let ms = t.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        if std::env::var("PS2_PROF").as_deref() == Ok("1") {
+            println!("  {}", ps2.take_profile().line());
+        }
         if std::env::var("PS2_DUMP").as_deref() == Ok("1") {
             match ps2.write_dump(&out.join(&stem)) {
                 Ok(path) => println!("  dump {}", path.display()),

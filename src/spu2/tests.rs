@@ -621,6 +621,33 @@ fn dma_write_read_round_trip_and_data_port() {
 }
 
 #[test]
+fn stream_and_external_dry_routes_are_independent() {
+    // Core 0 receives PCM from DMA, core 1 only mixes core 0.
+    let mut s = Spu2::new();
+    for b in [0x760, 0x788] {
+        s.write16(b, 0x3fff);
+        s.write16(b + 2, 0x3fff);
+    }
+    for b in [0x76c, 0x790] {
+        s.write16(b, 0x7fff);
+        s.write16(b + 2, 0x7fff);
+    }
+    s.write16(0x198, 0x00c0);
+    s.write16(0x598, 0x000c);
+    s.write16(0x1b0, 1);
+    let mut pcm = [1000; 512];
+    pcm[256..].fill(2000);
+    s.dma_write(0, &pcm);
+    ticks(&mut s, 260);
+    let a = s.take_audio();
+    assert!((990..=1000).contains(&a[518]));
+    assert!((1990..=2000).contains(&a[519]));
+    s.write16(0x598, 0x00c0);
+    ticks(&mut s, 3);
+    assert!(s.take_audio().iter().all(|&x| x == 0));
+}
+
+#[test]
 fn adma_cycles_the_input_halves_and_plays_them() {
     let mut s = Spu2::new();
     s.write16(reg(0, ADMAS), 1);

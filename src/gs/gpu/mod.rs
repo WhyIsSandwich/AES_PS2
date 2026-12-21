@@ -1,4 +1,4 @@
-//! The Graphics Synthesizer on the host GPU (wgpu compute), at 1x-4x
+//! The Graphics Synthesizer on the host GPU (wgpu compute), at 1x-8x
 //! internal resolution.
 //!
 //! What it draws is the software renderer's work (raster.rs, pixel.rs,
@@ -97,6 +97,7 @@ pub struct Core {
     draw_module: wgpu::ShaderModule,
     triangles: Option<(wgpu::RenderPipeline, wgpu::TextureView)>,
     k_draw: wgpu::ComputePipeline,
+    k_effect: wgpu::ComputePipeline,
     k_rect: wgpu::ComputePipeline,
     k_clut: wgpu::ComputePipeline,
     k_upload: wgpu::ComputePipeline,
@@ -278,6 +279,7 @@ impl Core {
                 storage(5, true),
                 storage(6, false),
                 uniform(7, OP_BYTES),
+                storage(8, true),
             ],
         });
         let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -350,6 +352,7 @@ impl Core {
         });
         let k_rect = make(&draw_layout, &draw_module, "rectangles");
         let k_draw = make(&draw_layout, &draw_module, "draw");
+        let k_effect = make(&draw_layout, &draw_module, "effect");
         let k_clut = make(&draw_layout, &draw_module, "clut");
         let k_upload = make(&draw_layout, &draw_module, "upload");
         let k_copy = make(&draw_layout, &draw_module, "copy");
@@ -392,6 +395,7 @@ impl Core {
             draw_module,
             triangles,
             k_draw,
+            k_effect,
             k_rect,
             k_clut,
             k_upload,
@@ -430,7 +434,15 @@ fn ensure(
     if slot.as_ref().is_some_and(|s| s.cap >= need) {
         return false;
     }
-    let cap = need.next_power_of_two();
+    // A scaled snapshot fits wherever its source fits, but rounding
+    // up the allocation could exceed a non-power-of-two binding limit.
+    let rounded = need.next_power_of_two();
+    let limits = dev.limits();
+    let cap = if rounded > limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64) {
+        need
+    } else {
+        rounded
+    };
     *slot = Some(Slot {
         buf: dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
@@ -484,6 +496,7 @@ pub struct GsGpu {
     k: u32,
     nat: wgpu::Buffer,
     him: wgpu::Buffer,
+    feedback: Option<Slot>,
     prims: Option<Slot>,
     ctxs: Option<Slot>,
     stream: Option<Slot>,
@@ -506,6 +519,23 @@ pub struct GsGpu {
     clut_tmp: wgpu::Buffer,
     /// Statistics of the last submit: batches, primitives, ops.
     pub stats: (u32, u32, u32),
+}
+
+fn supported_scale(request: u32, limit: u64) -> u32 {
+    // All k² sample planes share one binding. 8x needs 256 MiB.
+    let mut k = request.clamp(1, 8);
+    while k > 1 && him_size(k) > limit {
+        k -= 1;
+    }
+    k
+}
+
+#[test]
+fn scale_obeys_the_sample_plane_binding_limit() {
+    assert_eq!(supported_scale(8, 64 << 20), 4);
+    assert_eq!(supported_scale(8, 128 << 20), 5);
+    assert_eq!(supported_scale(8, 256 << 20), 8);
+    assert_eq!(supported_scale(7, 256 << 20), 7);
 }
 
 fn him_size(k: u32) -> u64 {
@@ -543,6 +573,7 @@ impl GsGpu {
             k: 1,
             nat,
             him,
+            feedback: None,
             prims: None,
             ctxs: None,
             stream: None,
@@ -564,6 +595,7 @@ impl GsGpu {
             clut_tmp,
             stats: (0, 0, 0),
         };
+        ensure(dev, &mut g.feedback, 256, STORAGE, "gs feedback");
         ensure(dev, &mut g.cluts, 2048, STORAGE, "gs cluts");
         // Power-on: memory and CLUT zero (buffers are zeroed on creation).
         Ok(g)
@@ -578,15 +610,20 @@ impl GsGpu {
         self.core.failed()
     }
 
+    pub fn set_smooth_textures(&mut self, enabled: bool) {
+        self.rec.smooth_textures = enabled;
+    }
+
     pub fn scale(&self) -> u32 {
         self.k
     }
 
-    /// Internal resolution 1..=4, live between frames. The sample planes
+    /// Internal resolution 1..=8, live between frames. The sample planes
     /// start over from native memory (upscaled detail returns as the
     /// game redraws).
     pub fn set_scale(&mut self, k: u32) {
-        let k = k.clamp(1, 4);
+        let limits = self.core.device.limits();
+        let k = supported_scale(k, limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64));
         if k == self.k {
             return;
         }
@@ -649,6 +686,7 @@ impl GsGpu {
                 e(4, buf(&self.ctxs)),
                 e(5, buf(&self.stream)),
                 e(6, buf(&self.cluts)),
+                e(8, buf(&self.feedback)),
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -694,7 +732,7 @@ impl GsGpu {
             .write_buffer(buf(&self.params), 0, &self.op_words);
         let mut enc =
             dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs") });
-        self.encode(&mut enc, ops.iter().map(|&(k,_,n)| (k,n)));
+        self.encode(&mut enc, ops.iter().map(|&(k,_,n)| (k,n,0,0,0)));
         self.core.queue.submit([enc.finish()]);
     }
 
@@ -703,6 +741,7 @@ impl GsGpu {
             Kernel::Triangles => unreachable!("render pass"),
             Kernel::Rect => &self.core.k_rect,
             Kernel::Draw => &self.core.k_draw,
+            Kernel::Effect => &self.core.k_effect,
             Kernel::Clut => &self.core.k_clut,
             Kernel::Upload => &self.core.k_upload,
             Kernel::Copy => &self.core.k_copy,
@@ -710,13 +749,21 @@ impl GsGpu {
         }
     }
 
-    fn encode(&self, enc: &mut wgpu::CommandEncoder, ops: impl Iterator<Item=(Kernel,u32)>) {
+    fn encode(&self, enc: &mut wgpu::CommandEncoder, ops: impl Iterator<Item=(Kernel,u32,u32,u32,u32)>) {
         let mut compute = None;
         let bind = self.bind.as_ref().expect("gs bind group");
         let mut last: Option<Kernel> = None;
-        for (i, (kern, groups)) in ops.enumerate() {
+        for (i, (kern, groups, scale, base, words)) in ops.enumerate() {
             if groups == 0 {
                 continue;
+            }
+            if kern == Kernel::Effect && words != 0 {
+                drop(compute.take());
+                last = None;
+                let stride = u64::from(scale * scale) * 4;
+                let src = if scale > 1 { &self.him } else { &self.nat };
+                enc.copy_buffer_to_buffer(src, u64::from(base) * stride,
+                    buf(&self.feedback), 0, u64::from(words) * stride);
             }
             if kern == Kernel::Triangles {
                 drop(compute.take());
@@ -733,7 +780,10 @@ impl GsGpu {
                 });
                 draw.set_pipeline(pipeline);
                 draw.set_bind_group(0, bind, &[(i as u64 * OP_STRIDE) as u32]);
-                draw.draw(0..3, 0..groups);
+                // At k > 1 the shader draws each triangle twice: scaled and
+                // native (the native fill of the upscaled planes).
+                let verts = if scale > 1 { 6 } else { 3 };
+                draw.draw(0..verts, 0..groups);
                 continue;
             }
             let pass = compute.get_or_insert_with(|| enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -765,6 +815,11 @@ impl GsGpu {
         if op_count == 0 { return; }
         let dev = self.core.device.clone();
         let mut changed = false;
+        let feedback = self.rec.ops.iter().filter(|op| op.kernel == Kernel::Effect)
+            .map(|op| u64::from(op.p[8]) * u64::from(op.p[1]).pow(2) * 4).max().unwrap_or(0);
+        if feedback != 0 {
+            changed |= ensure(&dev, &mut self.feedback, feedback, STORAGE, "gs feedback");
+        }
         changed |= ensure(
             &dev,
             &mut self.prims,
@@ -827,7 +882,7 @@ impl GsGpu {
             }
         }
         self.core.queue.write_buffer(buf(&self.params), 0, &self.op_words);
-        self.encode(&mut enc, self.rec.ops.iter().map(|op| (op.kernel,op.groups)));
+        self.encode(&mut enc, self.rec.ops.iter().map(|op| (op.kernel,op.groups,op.p[1],op.p[7],op.p[8])));
         if self.rec.clut_slot > 0 {
             // The last palette becomes slot 0 for the next submit.
             enc.copy_buffer_to_buffer(
@@ -1016,8 +1071,7 @@ impl GsGpu {
             .enumerate()
         {
             let fb = super::regs::Dispfb::from(fb);
-            let mut d = super::regs::Display::from(d);
-            d.magv = (d.magv + 1) * super::pcrtc::field_factor(c.smode2) - 1;
+            let d = super::pcrtc::scan_display(d, c.smode2);
             pc[16 + 11 * ci..27 + 11 * ci].copy_from_slice(&[
                 d.dx, d.dy, d.magh, d.magv, d.dw, d.dh, fb.fbp, fb.fbw, fb.psm, fb.dbx, fb.dby,
             ]);

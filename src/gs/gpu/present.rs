@@ -17,6 +17,7 @@ use crate::gs::{CSR_FIELD, Gs};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Crtc {
     pub pmode: u64,
+    pub smode1: u64,
     pub smode2: u64,
     pub dispfb1: u64,
     pub display1: u64,
@@ -31,6 +32,7 @@ impl Crtc {
     pub fn from_gs(gs: &Gs) -> Crtc {
         Crtc {
             pmode: gs.pmode,
+            smode1: gs.smode1,
             smode2: gs.smode2,
             dispfb1: gs.dispfb1,
             display1: gs.display1,
@@ -52,46 +54,16 @@ impl Crtc {
     }
 }
 
-/// Layout of the merged picture (the same choices as `Gs::output`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Layout {
-    pub w: u32,
-    pub h: u32,
-    pub x0: u32,
-    pub y0: u32,
-    pub hu: u32,
-    pub vu: u32,
-}
-
-const MAX_SIDE: u32 = 2048;
+pub use crate::gs::pcrtc::Layout;
 
 pub fn layout(c: &Crtc) -> Layout {
-    let pm = Pmode::from(c.pmode);
-    let d1 = Display::from(c.display1);
-    let d2 = Display::from(c.display2);
-    let en: Vec<Display> = [(pm.en1, d1), (pm.en2, d2)]
-        .iter()
-        .filter(|e| e.0)
-        .map(|e| e.1)
-        .collect();
-    if en.is_empty() {
-        return Layout::default();
-    }
-    let ff = crate::gs::pcrtc::field_factor(c.smode2);
-    let hu = en.iter().map(|d| d.magh + 1).min().unwrap();
-    let vu = en.iter().map(|d| d.magv + 1).min().unwrap() * ff;
-    let x0 = en.iter().map(|d| d.dx).min().unwrap();
-    let x1 = en.iter().map(|d| d.dx + d.dw + 1).max().unwrap();
-    let y0 = en.iter().map(|d| d.dy).min().unwrap();
-    let y1 = en.iter().map(|d| d.dy + d.dh + 1).max().unwrap();
-    Layout {
-        w: ((x1 - x0) / hu).min(MAX_SIDE),
-        h: ((y1 - y0) / vu).min(MAX_SIDE),
-        x0,
-        y0,
-        hu,
-        vu,
-    }
+    use crate::gs::pcrtc;
+    pcrtc::layout(
+        Pmode::from(c.pmode),
+        c.smode1,
+        pcrtc::scan_display(c.display1, c.smode2),
+        pcrtc::scan_display(c.display2, c.smode2),
+    )
 }
 
 /// Word index, shift and mask of a pixel (as `locate` in swizzle.wgsl).
@@ -160,14 +132,9 @@ pub fn pcrtc(c: &Crtc, k: u32, word: &dyn Fn(usize, u32) -> u32) -> (Vec<u32>, u
         return (out, 0, 0);
     }
     let pm = Pmode::from(c.pmode);
-    let ff = crate::gs::pcrtc::field_factor(c.smode2);
-    let circuit = |fb: u64, d: u64| {
-        let mut d = Display::from(d);
-        d.magv = (d.magv + 1) * ff - 1;
-        Circuit {
-            fb: Dispfb::from(fb),
-            d,
-        }
+    let circuit = |fb: u64, d: u64| Circuit {
+        fb: Dispfb::from(fb),
+        d: crate::gs::pcrtc::scan_display(d, c.smode2),
     };
     let c1 = circuit(c.dispfb1, c.display1);
     let c2 = circuit(c.dispfb2, c.display2);

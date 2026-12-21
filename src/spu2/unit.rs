@@ -51,17 +51,16 @@ pub(super) const ATTR_IRQ: u16 = 1 << 6;
 /// while ramping up the startup voices on both cores.
 pub(super) const ATTR_UNMUTE: u16 = 1 << 14;
 
-// MMIX bits (libsd's SIN = sound data input = the auto-DMA stream, MIN =
-// the core's external input = core 0's output for core 1, MSND = voices;
-// L / R = dry, EL / ER = to reverb).
-pub(super) const MMIX_SINER: u16 = 1 << 0;
-pub(super) const MMIX_SINEL: u16 = 1 << 1;
-pub(super) const MMIX_SINR: u16 = 1 << 2;
-pub(super) const MMIX_SINL: u16 = 1 << 3;
-pub(super) const MMIX_MINER: u16 = 1 << 4;
-pub(super) const MMIX_MINEL: u16 = 1 << 5;
-pub(super) const MMIX_MINR: u16 = 1 << 6;
-pub(super) const MMIX_MINL: u16 = 1 << 7;
+// Core 0 feeds the external input of core 1. Its MMIX controls
+// are independent of each core's auto-DMA (streaming) input.
+pub(super) const MMIX_MINER: u16 = 1 << 0;
+pub(super) const MMIX_MINEL: u16 = 1 << 1;
+pub(super) const MMIX_MINR: u16 = 1 << 2;
+pub(super) const MMIX_MINL: u16 = 1 << 3;
+pub(super) const MMIX_SINER: u16 = 1 << 4;
+pub(super) const MMIX_SINEL: u16 = 1 << 5;
+pub(super) const MMIX_SINR: u16 = 1 << 6;
+pub(super) const MMIX_SINL: u16 = 1 << 7;
 pub(super) const MMIX_MSNDER: u16 = 1 << 8;
 pub(super) const MMIX_MSNDEL: u16 = 1 << 9;
 pub(super) const MMIX_MSNDR: u16 = 1 << 10;

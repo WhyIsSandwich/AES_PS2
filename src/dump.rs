@@ -240,7 +240,7 @@ pub fn recent_textures(gs: &Gs) -> Vec<u64> {
     let mut prmode = gs.regs[PRMODE as usize];
     let mut cont = gs.regs[PRMODECONT as usize];
     let mut kicks: Vec<u64> = Vec::new();
-    for &(r, d) in &gs.recent {
+    for &(r, d) in gs.recent.iter() {
         match r {
             PRIM => prim = d,
             PRMODE => prmode = d,

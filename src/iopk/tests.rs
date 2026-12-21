@@ -1522,6 +1522,84 @@ fn cdvdfsv_iop_reads_land_in_iop_memory() {
 }
 
 #[test]
+fn fileio_version_follows_iop_reboot() {
+    let mut r = Rig::new();
+    ee_init(&mut r);
+    r.run(100);
+    let sd = bind(&mut r, crate::iop_hle::SID_FILEIO);
+    r.k.k.reboots.push("rom0:UDNL cdrom0:\\IOPRP22.IMG;1".into());
+    call(&mut r, sd, 0xff, &[0x0020_0000], 4);
+    r.run(RPC_LATENCY + 200);
+    assert_eq!(ee_bytes(&r, 0x30_0000, 4), b"2200");
+}
+
+#[test]
+fn extended_fileio_signals_only_after_the_read_and_preserves_short_requests() {
+    let mut r = Rig::new();
+    r.disc = Some(temp_disc("fio_ext", 16));
+    ee_init(&mut r);
+    r.run(100);
+    let sd = bind(&mut r, crate::iop_hle::SID_FILEIO);
+    let fd = r.k.file_slot(File { lba: 3, size: 8192, pos: 0, dev: 0 });
+    let result = 0x0011_0014;
+    let mail = crate::kernel::K_FILEIO;
+    let check = |r: &Rig, value: u32| {
+        assert_eq!(ee_bytes(r, 0x30_0000, 4), 1u32.to_le_bytes());
+        assert_eq!(ee_bytes(r, result, 4), value.to_le_bytes());
+        assert_eq!(ee_bytes(r, mail, 4), crate::kernel::MAIL_MAGIC.to_le_bytes());
+        assert_eq!(ee_bytes(r, mail + 4, 4), 10u32.to_le_bytes());
+    };
+    call(&mut r, sd, 4, &[10, result, 4, fd, 32, 0], 4);
+    r.run(RPC_LATENCY + 200);
+    check(&r, 32);
+    call(&mut r, sd, 2, &[10, result, 4, fd, 0x20_0000, 128, 0xdead_beef], 4);
+    r.run(RPC_LATENCY + 200);
+    assert!(!r.blocks().iter().any(|b| b.0 == mail));
+    r.run(crate::cdvd::SEEK_CYCLES + 2 * IOP_HZ * 2048 / crate::cdvd::CD_RATE + RPC_LATENCY);
+    check(&r, 128);
+    assert_eq!(ee_bytes(&r, 0x20_0000, 128), vec![3; 128]);
+    call(&mut r, sd, 1, &[10, result, 4, fd], 4);
+    r.run(RPC_LATENCY + 200);
+    check(&r, 0);
+    call(&mut r, sd, 1, &[fd], 4);
+    r.run(RPC_LATENCY + 200);
+    assert_eq!(ee_bytes(&r, 0x30_0000, 4), (-9i32).to_le_bytes());
+    assert!(!r.blocks().iter().any(|b| b.0 == mail));
+}
+
+#[test]
+fn extended_fileio_devctl_completes_with_the_result_and_signals() {
+    // FFX probes "hdd0:" with fileio function 23 (devctl) in the iomanX
+    // extended shape: semaphore, EE result address, 4, then the device
+    // path. The answer must land in the result word, send the fileio
+    // mail and name the semaphore, like any extended call — a plain RPC
+    // answer of -1 leaves the caller waiting on the semaphore forever.
+    let mut r = Rig::new();
+    ee_init(&mut r);
+    r.run(100);
+    let sd = bind(&mut r, crate::iop_hle::SID_FILEIO);
+    let result = 0x0011_0020;
+    let mail = crate::kernel::K_FILEIO;
+    let mut send = vec![0u32; 512];
+    send[0] = 17; // the caller's semaphore, 0x11
+    send[1] = result;
+    send[2] = 4;
+    send[3] = u32::from_le_bytes(*b"hdd0");
+    send[4] = u32::from_le_bytes(*b":\0\0\0");
+    call(&mut r, sd, 23, &send, 4);
+    r.run(RPC_LATENCY + 200);
+    assert_eq!(ee_bytes(&r, 0x30_0000, 4), 1u32.to_le_bytes(), "completion accepted");
+    assert_eq!(ee_bytes(&r, result, 4), (-1i32).to_le_bytes(), "no such device");
+    assert_eq!(ee_bytes(&r, mail, 4), crate::kernel::MAIL_MAGIC.to_le_bytes());
+    assert_eq!(ee_bytes(&r, mail + 4, 4), 17u32.to_le_bytes());
+    // A request without the completion header keeps the plain answer.
+    call(&mut r, sd, 23, &[0, 0, 0, 0], 4);
+    r.run(RPC_LATENCY + 200);
+    assert_eq!(ee_bytes(&r, 0x30_0000, 4), (-1i32).to_le_bytes());
+    assert!(!r.blocks().iter().any(|b| b.0 == mail));
+}
+
+#[test]
 fn fileio_reads_a_file_through_the_drive() {
     // A disc with one file is not needed: fileio's reads use the same
     // path as cdvdfsv's; an unknown device answers -19 (no device).
@@ -1801,6 +1879,31 @@ fn builtin_mcserv_probes_the_card_slot_through_sio2() {
     );
     let s3 = r.k.iop.hw.sio2.send3[0];
     assert_eq!(s3 & 3, 2, "the probe went to memory card port 2");
+}
+
+#[test]
+fn both_disc_ready_endpoints_return_drive_state_through_sif() {
+    for sid in [0x8000_059a, 0x8000_059c] {
+        for (inserted, busy, expected) in [(false, false, 6u32), (true, false, 2), (true, true, 6)] {
+            let mut r = Rig::new();
+            if inserted {
+                r.disc = Some(temp_disc("disc_ready", 80));
+            }
+            ee_init(&mut r);
+            r.run(100);
+            let sd = bind(&mut r, sid);
+            assert_ne!(sd, 0);
+            if busy {
+                let reader = bind(&mut r, crate::iop_hle::SID_CD_NCMD);
+                call(&mut r, reader, 1, &[50, 1, 0x0010_0040, 0, 0], 4);
+                r.run(100);
+                assert!(r.k.k.cd.read.is_some());
+            }
+            call(&mut r, sd, 0, &[0], 4);
+            r.run(RPC_LATENCY + 200);
+            assert_eq!(ee_bytes(&r, 0x30_0000, 4), expected.to_le_bytes(), "sid {sid:x}");
+        }
+    }
 }
 
 /// Regression (Maximo): the EE's sceCdSt* stream polls stat until

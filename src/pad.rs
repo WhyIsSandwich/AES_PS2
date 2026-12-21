@@ -199,7 +199,24 @@ impl Pad {
     }
 
     fn poll_data(&self, id: u8) -> Vec<u8> {
-        let mut d = self.buttons.to_le_bytes().to_vec();
+        // Decide at poll time. A game can negotiate analog mode between
+        // host updates, in which case only the physical buttons are sent.
+        let mut buttons = self.buttons;
+        const DPAD: u16 = BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT;
+        if id == ID_DIGITAL && buttons & DPAD == DPAD {
+            let x = self.lx as i32 - 128;
+            let y = self.ly as i32 - 128;
+            // Radial dead zone and eight sectors (tan 22.5° ≈ 0.414).
+            if x*x + y*y >= 48*48 {
+                if x.abs()*1000 >= y.abs()*414 {
+                    buttons &= !if x < 0 { BTN_LEFT } else { BTN_RIGHT };
+                }
+                if y.abs()*1000 >= x.abs()*414 {
+                    buttons &= !if y < 0 { BTN_UP } else { BTN_DOWN };
+                }
+            }
+        }
+        let mut d = buttons.to_le_bytes().to_vec();
         if id != ID_DIGITAL {
             d.extend_from_slice(&[self.rx, self.ry, self.lx, self.ly]);
         }
@@ -257,7 +274,9 @@ impl Pad {
                 }
                 0x40 => vec![0, 0, 2, 0, 0, ACK],
                 0x41 => {
-                    if self.native() {
+                    // Report what the analog pad supports. Waiting for 0x4F
+                    // first prevents drivers from ever requesting pressure.
+                    if self.analog {
                         vec![0xFF, 0xFF, 0x03, 0, 0, ACK]
                     } else {
                         vec![0; 6]
@@ -372,9 +391,30 @@ mod tests {
     const PRESS: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
     #[test]
+    fn left_stick_only_supplies_directions_in_digital_polls() {
+        let mut pad = Pad::new();
+        for (x, y, expected) in [
+            (128, 128, 0), (149, 124, 0), (128, 0, BTN_UP), (255, 96, BTN_RIGHT),
+            (218, 38, BTN_RIGHT | BTN_UP), (218, 218, BTN_RIGHT | BTN_DOWN),
+            (38, 218, BTN_LEFT | BTN_DOWN), (38, 38, BTN_LEFT | BTN_UP),
+        ] {
+            pad.set_state(!BTN_CROSS, x, y, 0, 0, PRESS);
+            let d = poll(&mut pad, 5);
+            assert_eq!(u16::from_le_bytes([d[3], d[4]]), !(BTN_CROSS | expected));
+            pad.press_analog_button();
+            let a = poll(&mut pad, 9);
+            assert_eq!(&a[3..], &[0xff, !((BTN_CROSS >> 8) as u8), 0, 0, x, y]);
+            pad.press_analog_button();
+        }
+        // Physical directions have priority, even against a deflected stick.
+        pad.set_state(!BTN_LEFT, 255, 0, 128, 128, PRESS);
+        assert_eq!(poll(&mut pad, 5)[3], !BTN_LEFT as u8);
+    }
+
+    #[test]
     fn digital_poll_at_power_on() {
         let mut pad = Pad::new();
-        pad.set_state(!(BTN_CROSS | BTN_START), 0x10, 0x20, 0x30, 0x40, PRESS);
+        pad.set_state(!(BTN_CROSS | BTN_START), 0x80, 0x80, 0x30, 0x40, PRESS);
         let r = poll(&mut pad, 5);
         assert_eq!(
             r,
@@ -401,7 +441,7 @@ mod tests {
         pad.set_state(0xFFFF, 0x11, 0x22, 0x33, 0x44, PRESS);
         // Enter config: answered as a digital poll.
         let r = cfg(&mut pad, 0x43, &[1]);
-        assert_eq!(&r[..5], &[0xFF, 0x41, 0x5A, 0xFF, 0xFF]);
+        assert_eq!(&r[..5], &[0xFF, 0x41, 0x5A, !(BTN_LEFT | BTN_UP) as u8, 0xFF]);
         assert!(pad.in_config());
         // Model query.
         assert_eq!(
@@ -444,7 +484,8 @@ mod tests {
         assert_eq!(&r[3..], &[0xFF; 6], "previous mapping");
         assert_eq!(
             cfg(&mut pad, 0x41, &[]),
-            vec![0xFF, 0xF3, 0x5A, 0, 0, 0, 0, 0, 0]
+            vec![0xFF, 0xF3, 0x5A, 0xFF, 0xFF, 3, 0, 0, 0x5A],
+            "pressure capability must be visible before pressure is enabled"
         );
         // Pressure mask: all 18 bytes.
         assert_eq!(

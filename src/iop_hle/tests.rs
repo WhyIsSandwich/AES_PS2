@@ -163,6 +163,17 @@ fn rpc_bind_and_call_go_through_the_sif() {
 }
 
 #[test]
+fn second_disc_ready_endpoint_returns_status() {
+    let iso = temp_iso("ready2", &[("DATA.BIN", pattern(2048))]);
+    for (disc, result) in [(None, 6), (Some(iso.path.as_path()), 2)] {
+        let mut r = Rig::new(disc);
+        let s = r.bind(0x8000_059c);
+        r.call(s, 0, &0u32.to_le_bytes(), 4, true);
+        assert_eq!(rd(&r.p, RECV), result);
+    }
+}
+
+#[test]
 fn rpc_init_option_1_answers_the_rpc_init_register() {
     let mut r = Rig::new(None);
     r.send(&[16, 0, SIF_CMD_INIT_CMD, 1], None);
@@ -381,6 +392,45 @@ fn iop_hle_state_round_trips_and_refuses_garbage() {
 }
 
 #[test]
+fn fileio_request_preserves_legacy_pointers_and_separates_extended_payloads() {
+    let path = b"cdrom0:\\DATA.BIN\0";
+    let mut open = Reply::words(&[10, 0x1ff_0010, 4, 1, 0x1ff_0400]).data;
+    open.extend_from_slice(path);
+    let (c, data) = fileio_request(0, &open);
+    assert_eq!(c.unwrap().sema, 10);
+    assert_eq!(&data[4..], path);
+    let mut boot = Reply::words(&[5, 0x1ff_0020, 4, 1, 0x4060_0000]).data;
+    boot.extend_from_slice(b"rom0:ROMVER\0");
+    assert_eq!(fileio_request(0, &boot).0.unwrap().sema, 5);
+    let read = Reply::words(&[10, 0x1ff_0010, 4, 3, 0x400000, 65536, 0xdead_beef]).data;
+    let (c, data) = fileio_request(2, &read);
+    assert_eq!(c.unwrap().addr, 0x1ff_0010);
+    assert_eq!(data, &read[12..24]);
+    let short = Reply::words(&[3, 0x400000, 4, 0x300000]).data;
+    let (c, data) = fileio_request(2, &short);
+    assert!(c.is_none());
+    assert_eq!(data, short);
+    // iomanX-style numbers (devctl = 23): the same completion header,
+    // the call's own arguments after it.
+    let mut dev = Reply::words(&[17, 0x7ff_da0, 4, u32::from_le_bytes(*b"hdd0")]).data;
+    dev.extend_from_slice(b":\0");
+    let (c, data) = fileio_request(23, &dev);
+    let c = c.unwrap();
+    assert_eq!((c.sema, c.addr), (17, 0x7ff_da0));
+    assert_eq!(data, &b"hdd0:\0"[..]);
+    // Only the measured number takes the header: the other iomanX
+    // numbers stay short (no completion, payload unchanged).
+    for fno in [17u32, 18, 22, 24, 26] {
+        let (c, data) = fileio_request(fno, &dev);
+        assert!(c.is_none(), "fno {fno} must not take the completion header");
+        assert_eq!(data, &dev[..]);
+    }
+    for n in 0..=20 {
+        assert!(fileio_request(0, &open[..n]).0.is_none());
+    }
+}
+
+#[test]
 fn library_init_calls_get_their_neutral_answers() {
     let mut r = Rig::new(None);
     // mcserv init: result 0 (libmc.h: "0 = successful"), the rest zeros.
@@ -391,12 +441,11 @@ fn library_init_calls_get_their_neutral_answers() {
     // Other mcserv calls: no memory card.
     r.call(mc, 1, &[0; 48], 4, true);
     assert_eq!(rd(&r.p, RECV) as i32, MC_NO_CARD);
-    // fileio 0xFF is not in fileio-common.h: answered like any unknown
-    // function.
+    // Before an IOP reboot FILEIO returns the same version as LOADFILE.
     let fio = r.bind(SID_FILEIO);
     r.put(RECV, &[0xAA; 8]);
     r.call(fio, 0xFF, &0x0010_0000u32.to_le_bytes(), 4, true);
-    assert_eq!(rd(&r.p, RECV) as i32, -1);
+    assert_eq!(rd(&r.p, RECV), u32::from_le_bytes(*b"...."));
     // xpadman GET_BTNMASK: every button pressure-sensitive.
     let pad = r.bind(0x8000_0100);
     let mut q = vec![0u8; 128];

@@ -38,7 +38,7 @@
 //! call: results in v0 / v1, `pc = ra` or `pc = EPC + 4`, EXL cleared;
 //! [`EeRegs::jump`] sets `pc` without a pending delay slot). The CPU then
 //! re-derives its translation state from Status / EntryHi (so the hook
-//! may change modes) and charges [`HLE_CYCLES`]. SYSCALL raises the
+//! may change modes) and charges [`HLE_CYCLES`] plus service time. SYSCALL raises the
 //! normal exception (ExcCode 8) and jumps to the common vector
 //! (0x8000_0180, or 0xBFC0_0380 with BEV): a system that implements the
 //! kernel in Rust hooks that vector address (or places any magic word
@@ -117,6 +117,12 @@ pub trait EeBus {
     fn write32(&mut self, addr: u32, v: u32);
     fn write64(&mut self, addr: u32, v: u64);
     fn write128(&mut self, addr: u32, v: u128);
+    /// A data-cache write-back / invalidate CACHE op (DXWBIN 0x14, DXIN
+    /// 0x16, DHWBIN 0x18, DHIN 0x1A, DHWOIN 0x1C): `addr` is the PHYSICAL
+    /// address for the hit ops, the virtual address (set / way bits) for
+    /// the index ops. The cache itself is not modelled; a system can use
+    /// this to keep DMA coherent with the EE's stores. Default: nothing.
+    fn cache_op(&mut self, _op: u32, _addr: u32) {}
     /// (INT0, INT1) levels: INT0 from the INTC -> Cause.IP2, INT1 from
     /// the DMAC -> Cause.IP3. Polled before every instruction.
     fn interrupts(&mut self) -> (bool, bool) {
@@ -152,6 +158,10 @@ pub trait EeBus {
     /// `pc` / registers must have been updated by the hook).
     fn hle(&mut self, _cpu: &mut EeRegs) -> bool {
         false
+    }
+    /// Extra service time, consumed once after a successful HLE hook.
+    fn take_hle_cycles(&mut self) -> u32 {
+        0
     }
 }
 
@@ -402,9 +412,18 @@ impl Ee {
         self.step_until(bus, 0)
     }
 
-    /// The machine advances VU0 only at scheduler boundaries. A blocked
-    /// interlock can therefore wait until the next boundary or timer IRQ.
+    /// When the caller already knows how long VU0 stays busy, wait up
+    /// to that deadline or the next counter IRQ on a COP2 interlock.
     pub fn step_until<B: EeBus>(&mut self, bus: &mut B, deadline: u64) -> u32 {
+        let cost = self.try_step(bus);
+        if cost != 0 { return cost; }
+        let wait = self.interlock_budget(deadline);
+        self.wait_cop2(wait)
+    }
+
+    /// Like step, except a busy COP2 returns zero with the instruction
+    /// still pending. The scheduler can now run VU0 to its actual stop.
+    pub fn try_step<B: EeBus>(&mut self, bus: &mut B) -> u32 {
         let (i0, i1) = bus.interrupts();
         let mut c = self.r.cop0[reg::CAUSE] & !(cause::IP2 | cause::IP3);
         if i0 {
@@ -428,7 +447,7 @@ impl Ee {
         if bus.hle(&mut self.r) {
             self.r.gpr[0] = 0;
             self.sync_map();
-            return self.tick(HLE_CYCLES, None);
+            return self.tick(HLE_CYCLES + bus.take_hle_cycles(), None);
         }
         let raw = match self.fetch(bus, cur) {
             Ok(w) => w,
@@ -440,7 +459,7 @@ impl Ee {
         let slot = &mut self.decoded[((cur >> 2) & 1023) as usize];
         if slot.raw != raw { *slot = decode(raw); }
         let inst = *slot;
-        self.execute_until(bus, &inst, deadline)
+        self.try_execute(bus, &inst)
     }
 
     /// An independent operation can issue while the divider is busy.
@@ -451,6 +470,27 @@ impl Ee {
         self.cop0[reg::STATUS] & status::CU1 != 0
             && (self.cycles + issued as u64 >= self.fdiv_ready
                 || self.fdiv_reg >= 32 || dependencies & (1 << self.fdiv_reg) == 0)
+    }
+
+    /// Index of the first consumer and its interlock cost in a native
+    /// block. A missing use (u8::MAX) does not consume a pending result.
+    /// The caller checks CU1 before entering and commits only on issue.
+    #[inline]
+    pub fn block_fpu_wait(&self, first: &[u8; 32], issued: u32) -> (u32, u32) {
+        let start = self.cycles + issued as u64;
+        if self.fdiv_ready <= start || self.fdiv_reg >= 32 {
+            return (0, 0);
+        }
+        let index = first[self.fdiv_reg as usize];
+        if index == u8::MAX { return (0, 0); }
+        (index as u32, self.fdiv_ready.saturating_sub(start + index as u64) as u32)
+    }
+
+    /// Retire a nonzero interlock just as a single FPU instruction would.
+    #[inline]
+    pub fn retire_fpu_wait(&mut self) {
+        self.fdiv_ready = 0;
+        self.fdiv_reg = 32;
     }
 
     /// COP0 instructions are allowed (kernel mode or Status.CU0): native
@@ -464,6 +504,13 @@ impl Ee {
     #[inline]
     pub fn block_fpu_ready(&self) -> bool {
         self.cop0[reg::STATUS] & status::CU1 != 0 && self.cycles >= self.fdiv_ready
+    }
+
+    /// Absolute issue clocks for the two integer pipelines. Native chains
+    /// reserve them on a local copy and publish them on return.
+    #[inline]
+    pub fn native_hilo_clocks(&mut self) -> &mut [u64; 2] {
+        &mut self.pipe_ready
     }
 
     /// Read-only translation table and segment mask for native RAM guards.
@@ -495,7 +542,9 @@ impl Ee {
     pub fn native_cp0(&self, rd:usize, word:u32, elapsed:u32)->Option<u32> {
         if !self.cop0_usable() || rd==reg::RANDOM { return None; }
         let value=self.mfc0(rd,word);
-        Some(if rd==reg::COUNT {value.wrapping_add(elapsed)} else {value})
+        let ticking = rd == reg::COUNT || (rd == reg::PERF && word & 1 != 0
+            && self.perf[0] & pccr::CTE != 0 && self.perf_event(((word >> 1) & 1) as usize) == 1);
+        Some(if ticking {value.wrapping_add(elapsed)} else {value})
     }
 
     /// The caller has checked every guard including the code allocation.
@@ -535,7 +584,7 @@ impl Ee {
     /// must each take one cycle and leave the interrupt inputs unchanged.
     #[inline]
     pub fn block_budget(&mut self, int0: bool, int1: bool, limit: u64) -> u32 {
-        if self.perf_irq || self.perf[0] & pccr::CTE != 0 || self.in_delay
+        if self.perf_irq || self.in_delay
             || self.next_pc != self.pc.wrapping_add(4) || self.pc & 3 != 0 {
             return 0;
         }
@@ -544,8 +593,46 @@ impl Ee {
             | if int0 { cause::IP2 } else { 0 }
             | if int1 { cause::IP3 } else { 0 };
         if self.irq_pending() { return 0; }
+        let limit = if self.perf[0] & pccr::CTE != 0 { self.perf_budget(limit) } else { limit };
         let until = self.cop0[reg::COMPARE].wrapping_sub(self.cop0[reg::COUNT]);
         limit.min(if until == 0 { u64::MAX } else { until as u64 }).min(65535) as u32
+    }
+
+    /// Resume a branch whose delay slot landed at a service boundary.
+    /// The caller validates the fetch and HLE deadline. Only non-faulting
+    /// integer ops can run here, with normal interrupt and counter timing.
+    #[inline]
+    pub fn native_delay(&mut self, word: u32, int0: bool, int1: bool) -> bool {
+        if !self.in_delay || self.perf_irq { return false; }
+        let c = &mut self.r.cop0;
+        c[reg::CAUSE] = (c[reg::CAUSE] & !(cause::IP2 | cause::IP3))
+            | if int0 { cause::IP2 } else { 0 }
+            | if int1 { cause::IP3 } else { 0 };
+        if self.irq_pending() { return false; }
+        let rs = (word >> 21 & 31) as usize;
+        let rt = (word >> 16 & 31) as usize;
+        let op = match word >> 26 {
+            0 if word == 0 => Op::Sll,
+            9 => {
+                let value = self.gpr32(rs).wrapping_add(word as i16 as u32);
+                self.r.set_gpr32(rt, value);
+                Op::Addiu
+            }
+            13 => {
+                let value = self.gpr64(rs) | (word & 65535) as u64;
+                self.r.set_gpr64(rt, value);
+                Op::Ori
+            }
+            15 if rs == 0 => {
+                self.r.set_gpr32(rt, word << 16);
+                Op::Lui
+            }
+            _ => return false,
+        };
+        let target = self.next_pc;
+        self.r.jump(target);
+        self.tick(1, Some((op, true)));
+        true
     }
 
     /// Handle a control edge between translated blocks. The caller has
@@ -637,6 +724,30 @@ impl Ee {
     }
 
     fn execute_until<B: EeBus>(&mut self, bus: &mut B, inst: &Inst, deadline: u64) -> u32 {
+        let cost = self.try_execute(bus, inst);
+        if cost != 0 { return cost; }
+        let wait = self.interlock_budget(deadline);
+        self.wait_cop2(wait)
+    }
+
+    /// Bound a COP2 stall by the next timer or performance interrupt.
+    pub fn interlock_budget(&self, deadline: u64) -> u32 {
+        let mut wait = deadline.saturating_sub(self.cycles).min(65535) as u32;
+        let compare = self.cop0[reg::COMPARE].wrapping_sub(self.cop0[reg::COUNT]);
+        if compare != 0 { wait = wait.min(compare); }
+        if self.perf[0] & pccr::CTE != 0 {
+            wait = self.perf_budget(wait as u64) as u32;
+        }
+        wait.max(STALL_CYCLES)
+    }
+
+    /// Retire elapsed stall cycles without advancing PC or retiring an
+    /// instruction. The caller bounds this by interlock_budget.
+    pub fn wait_cop2(&mut self, cycles: u32) -> u32 {
+        self.tick(cycles, None)
+    }
+
+    fn try_execute<B: EeBus>(&mut self, bus: &mut B, inst: &Inst) -> u32 {
         let cur = self.r.pc;
         let delay = self.r.in_delay;
         let saved_next = self.r.next_pc;
@@ -649,11 +760,7 @@ impl Ee {
                 self.r.pc = cur;
                 self.r.next_pc = saved_next;
                 self.r.in_delay = delay;
-                let mut wait = deadline.saturating_sub(self.cycles).min(65535) as u32;
-                let compare = self.cop0[reg::COMPARE].wrapping_sub(self.cop0[reg::COUNT]);
-                if compare != 0 { wait = wait.min(compare); }
-                if self.perf[0] & pccr::CTE != 0 { wait = 0; }
-                self.tick(wait.max(STALL_CYCLES), None)
+                0
             }
             Err(e) => {
                 self.raise(e, cur, delay);

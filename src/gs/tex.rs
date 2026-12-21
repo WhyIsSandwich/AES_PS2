@@ -194,19 +194,22 @@ fn filtered(
     }
     let (u, v) = (u - BILINEAR_HALF_TEXEL, v - BILINEAR_HALF_TEXEL);
     let (x, y, fu, fv) = (u >> 4, v >> 4, u & 15, v & 15);
-    let c00 = unpack(texel_at(mem, clut, ctx, lvl, x, y));
-    let c10 = unpack(texel_at(mem, clut, ctx, lvl, x + 1, y));
-    let c01 = unpack(texel_at(mem, clut, ctx, lvl, x, y + 1));
-    let c11 = unpack(texel_at(mem, clut, ctx, lvl, x + 1, y + 1));
-    let mut o = [0u32; 4];
-    for i in 0..4 {
-        let s = c00[i] * (16 - fu) * (16 - fv)
-            + c10[i] * fu * (16 - fv)
-            + c01[i] * (16 - fu) * fv
-            + c11[i] * fu * fv;
-        o[i] = (s >> 8) as u32;
-    }
-    pack(o[0], o[1], o[2], o[3])
+    let c00 = texel_at(mem, clut, ctx, lvl, x, y);
+    if fu | fv == 0 { return c00; }
+    // Four 16-bit lanes. Weights sum to 256, so every intermediate
+    // fits without carrying into the next lane. Round only once.
+    let lanes = |c:u32| (c & 0x00ff00ff) as u64 | (((c >> 8) & 0x00ff00ff) as u64) << 32;
+    let row = |a:u32, y| {
+        if fu == 0 { return lanes(a) << 4; }
+        let b = texel_at(mem,clut,ctx,lvl,x+1,y);
+        lanes(a) * (16-fu) as u64 + lanes(b) * fu as u64
+    };
+    let top = row(c00,y);
+    let sum = if fv == 0 { top << 4 } else {
+        let bottom = row(texel_at(mem,clut,ctx,lvl,x,y+1),y+1);
+        top * (16-fv) as u64 + bottom * fv as u64
+    };
+    ((sum >> 8) as u32 & 0x00ff00ff) | ((sum >> 32) as u32 & 0xff00ff00)
 }
 
 /// log2(1 / |q|) in 1/16 units.

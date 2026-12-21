@@ -507,7 +507,18 @@ impl Ee {
                         // BHINBT / BXLBT / BXSBT / BFH / IFL) has nothing
                         // to act on and does nothing: memory is always
                         // current. Assumption: no TLB / address-error check
-                        // is made for the hit operations.
+                        // is made for the hit operations. The data-cache
+                        // write-back / invalidate ops still reach the bus
+                        // (EeBus::cache_op), which may keep DMA coherent.
+                        match i.rt {
+                            0x14 | 0x16 => bus.cache_op(i.rt as u32, va),
+                            0x18 | 0x1A | 0x1C => {
+                                if let Some((pa, false)) = self.translate(va) {
+                                    bus.cache_op(i.rt as u32, pa);
+                                }
+                            }
+                            _ => {}
+                        }
                         if matches!(i.rt, 0x00 | 0x01 | 0x10 | 0x11) {
                             self.r.cop0[reg::TAGLO] = 0;
                             self.r.cop0[reg::TAGHI] = 0;

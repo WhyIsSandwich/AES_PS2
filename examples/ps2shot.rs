@@ -9,13 +9,16 @@
 //! - `PS2_BIOS=<file>`: use a temporary copy of the same firmware for BIOS states.
 //! - `FRAMES=<n>`: fields to run after the load (default 1; 0 writes the
 //!   picture the state carries).
-//! - `SCALE=<1-4>`: internal resolution of the GPU renderer.
+//! - `SCALE=<1-8>`: internal resolution of the GPU renderer.
 //! - `GPU=1`: the GPU renderer (falls back to software with a note when
 //!   there is no usable adapter; `AES_PS2_RENDERER=software` forces it).
 //! - `OUT=<file.png>`: the last picture (default `ps2shot.png`).
 //! - `EVERY=<n>`: also `<OUT without .png>_<frame>.png` every n fields.
 //! - `DUMP=<dir>`: a debug dump of the last frame into that folder.
-//! - `PROF=1`: where the host time went.
+//! - `PROF=1`: where the host time went; `PS2_DETAIL=0` turns the
+//!   per-slice component timers off (only the frame total remains).
+//! - `PS2_SYNC_GS=1`: wait for the GPU every field instead of the
+//!   front end's lazy presentation.
 //!
 //! Prints the frame counter, the renderer and the first lines of the
 //! debug report.
@@ -89,8 +92,14 @@ fn main() {
         Ps2::new()
     };
     p.set_scale(scale);
+    if std::env::var("PS2_DETAIL").as_deref() == Ok("0") {
+        p.set_detailed_profile(false);
+    }
     if gpu {
         p.set_renderer_gpu(true);
+        // How a front end drives it: the emulation thread never waits
+        // for the GPU.
+        p.set_lazy_present(std::env::var("PS2_SYNC_GS").is_err());
         // Open it now so the loaded picture is already the GPU's.
         p.run_cycles(0);
         if !p.gpu_active() {
@@ -104,12 +113,14 @@ fn main() {
     let _ = p.take_profile();
     for i in 1..=frames {
         p.run_frame();
+        p.refresh_picture();
         if every > 0 && i % every == 0 {
             let (px, w, h) = p.framebuffer();
             let name = format!("{}_{}.png", stem.display(), p.frame_count());
             write_png(Path::new(&name), px, w, h);
         }
     }
+    p.refresh_picture();
     let (px, w, h) = p.framebuffer();
     write_png(&out, px, w, h);
     println!(

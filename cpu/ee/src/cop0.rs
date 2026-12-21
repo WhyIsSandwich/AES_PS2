@@ -135,6 +135,36 @@ pub const VEC_COMMON: u32 = 0x180;
 pub const VEC_INTERRUPT: u32 = 0x200;
 
 impl Ee {
+    /// Event selected in the current privilege mode. Zero is inactive.
+    #[inline]
+    pub(crate) fn perf_event(&self, n:usize) -> u32 {
+        let ctl = self.r.perf[0];
+        let st = self.r.cop0[reg::STATUS];
+        let mode = if st & (status::EXL | status::ERL) != 0 { 0 }
+            else { 1 + ((st >> 3) & 3).min(2) };
+        let (enable,shift) = if n == 0 { (pccr::EXL0,pccr::EVENT0_SHIFT) }
+            else { (pccr::EXL1,pccr::EVENT1_SHIFT) };
+        if ctl & (enable << mode) != 0 { (ctl >> shift) & 31 } else { 0 }
+    }
+
+    /// Cycle counters advance in tick even on native retirement. Limit
+    /// the chain to the first rising sign bit, just like Count/Compare.
+    pub(crate) fn perf_budget(&self,mut limit:u64) -> u64 {
+        for n in 0..2 {
+            match self.perf_event(n) {
+                1 => {
+                    let distance = 0x8000_0000u32.wrapping_sub(self.perf[n+1]);
+                    if distance != 0 { limit = limit.min(distance as u64); }
+                }
+                // These events need individual instruction metadata.
+                2 | 3 if n == 0 => return 0,
+                12..=15 => return 0,
+                _ => {}
+            }
+        }
+        limit
+    }
+
     /// In kernel mode (EXL, ERL or KSU = 0).
     #[inline]
     pub fn kernel_mode(&self) -> bool {
@@ -325,33 +355,8 @@ impl Ee {
     /// whose bit 31 goes from 0 to 1 raises the level-2 counter exception
     /// (taken before the next instruction while ERL = 0).
     pub(crate) fn perf_count(&mut self, cycles: u32, done: Option<(Op, bool)>) {
-        let ctl = self.r.perf[0];
-        let st = self.r.cop0[reg::STATUS];
-        let mode = if st & (status::EXL | status::ERL) != 0 {
-            0
-        } else {
-            match (st >> 3) & 3 {
-                0 => 1,
-                1 => 2,
-                _ => 3,
-            }
-        };
         for n in 0..2usize {
-            let (bits, shift) = if n == 0 {
-                (
-                    [pccr::EXL0, pccr::K0, pccr::S0, pccr::U0],
-                    pccr::EVENT0_SHIFT,
-                )
-            } else {
-                (
-                    [pccr::EXL1, pccr::K1, pccr::S1, pccr::U1],
-                    pccr::EVENT1_SHIFT,
-                )
-            };
-            if ctl & bits[mode] == 0 {
-                continue;
-            }
-            let ev = (ctl >> shift) & 0x1F;
+            let ev = self.perf_event(n);
             let add = match (ev, done) {
                 (1, _) => cycles,
                 (_, None) => 0,

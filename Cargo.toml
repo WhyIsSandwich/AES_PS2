@@ -3,7 +3,7 @@ name = "aruanps2"
 version = "0.1.0"
 edition = "2024"
 description = "PlayStation 2 emulator core - standalone library, written from public hardware documentation"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [workspace]
 members = ["cpu/ee", "cpu/iop", "cpu/vu"]

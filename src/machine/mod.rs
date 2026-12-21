@@ -107,10 +107,15 @@ pub const BLANK_PICTURE: (usize, usize) = (640, 448);
 /// mid-frame (bounds the buffer during big uploads; otherwise everything
 /// goes at the vertical blank or at a sync point).
 pub const GPU_FLUSH_EVENTS: usize = 1 << 16;
+/// At 3x and 4x the GPU shades at least nine samples per native pixel.
+/// Start rasterizing earlier so scanout overlaps less of the next field.
+const SCALED_FLUSH_EVENTS: usize = 1 << 13;
 
 const STATE_MAGIC: &[u8; 8] = b"APS2ST01";
 /// 2: the RDRAM controller, CDVD, SIO2 and SPU2 joined the state.
-const STATE_VERSION: u32 = 4;
+/// 5: dirty EE lines can hold a different SIF0 reply in main memory.
+/// Version 4 had only the EE view, so it starts with no lines tracked.
+const STATE_VERSION: u32 = 5;
 
 /// Host time per block, for the front end's Auto resolution logic.
 /// Every field is nanoseconds except `frames`.
@@ -191,8 +196,11 @@ pub trait Renderer: Send {
     fn submit(&mut self, _events: &[GsEvent]) {}
     /// Writes local memory and the CLUT back into `gs` (waits).
     fn sync_to(&mut self, _gs: &mut Gs) {}
-    /// Internal resolution 1..=4.
+    /// Internal resolution 1..=8.
     fn set_scale(&mut self, _k: u32) {}
+    fn set_smooth_textures(&mut self, _enabled: bool) {}
+    /// Return the actual scale if device limits may reduce the request.
+    fn actual_scale(&self) -> Option<u32> { None }
     /// Transfer a complete mid-field batch without presenting. Subsequent
     /// readback, reset, and display operations must observe it in order.
     fn queue_batch(&mut self, _events: &mut Vec<GsEvent>) -> bool { false }
@@ -312,6 +320,7 @@ pub struct Ps2 {
     synced: u64,
     gs_irq: bool,
     scale: u32,
+    smooth_textures: bool,
     want_gpu: bool,
     lazy: bool,
     /// The GPU renderer (installed or opened); used while `attached`.
@@ -339,6 +348,12 @@ pub struct Ps2 {
     vu_jit: crate::vujit::Cache,
     #[cfg(target_arch = "x86_64")]
     pub(crate) vu_worker: Option<crate::vujit::Worker>,
+    /// EE and IOP overlap use separate switches. Dispatching short VU1
+    /// programs to a worker can cost more than running them locally.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) vu_overlap: bool,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) vu_iop_overlap: bool,
     /// Debug only (`PS2_JUMPS=n`, not state): the last n changes of the
     /// EE's control flow (from, to, repeats), for `debug_report`.
     jumps: Option<JumpRing>,
@@ -406,6 +421,7 @@ impl Ps2 {
             synced: 0,
             gs_irq: false,
             scale: 1,
+            smooth_textures: false,
             want_gpu: false,
             lazy: false,
             renderer: None,
@@ -425,12 +441,57 @@ impl Ps2 {
             #[cfg(target_arch = "x86_64")]
             vu_jit: crate::vujit::Cache::new(),
             #[cfg(target_arch = "x86_64")]
-            vu_worker: crate::vujit::Worker::configured(),
+            vu_worker: None,
+            #[cfg(target_arch = "x86_64")]
+            vu_overlap: std::env::var_os("ARUANPS2_VU1_EE").is_some()
+                && std::env::var_os("ARUANPS2_VU1_SYNC").is_none(),
+            #[cfg(target_arch = "x86_64")]
+            vu_iop_overlap: std::env::var_os("ARUANPS2_THREADED_VU1").is_some()
+                && std::env::var_os("ARUANPS2_VU1_SYNC").is_none(),
             jumps: JumpRing::from_env(),
         };
         p.start_field();
         p.video.next = 0;
+        #[cfg(target_arch = "x86_64")]
+        if std::env::var_os("ARUANPS2_VU1_AHEAD").is_some() {
+            p.set_vu1_thread(true);
+        }
         p
+    }
+
+    /// Runs VU1 programs on their own thread, ahead of the machine
+    /// (`vujit::Ahead`). Off by default.
+    pub fn set_vu1_thread(&mut self, on: bool) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !on {
+                self.vu1_quiesce();
+                self.bus.vu1_ahead = None;
+                return;
+            }
+            if self.bus.vu1_ahead.is_none() {
+                self.bus.vu1_ahead = crate::vujit::Ahead::open().map(Box::new);
+            }
+            if self.bus.vu1_ahead.is_some() {
+                self.vu_overlap = false;
+                self.vu_iop_overlap = false;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = on;
+    }
+
+    /// Takes VU1 back from its thread with everything it still owes.
+    fn vu1_quiesce(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let b = &mut self.bus;
+            if let Some(ahead) = &mut b.vu1_ahead {
+                let stop = ahead.drain(&mut b.vu1, &mut b.gif, &mut b.vif1);
+                let now = self.ee.cycles;
+                if stop.is_some() { self.finish_vu(1, now, stop); }
+            }
+        }
     }
 
     pub fn insert_disc(&mut self, mut disc: Disc) {
@@ -476,10 +537,15 @@ impl Ps2 {
     pub fn replace_machine(&mut self, mut next: Ps2) {
         self.detach();
         next.scale = self.scale;
+        next.smooth_textures = self.smooth_textures;
         next.want_gpu = self.want_gpu;
         next.lazy = self.lazy;
         next.present_opts = self.present_opts;
         next.detailed_profile = self.detailed_profile;
+        #[cfg(target_arch = "x86_64")]
+        if self.bus.vu1_ahead.is_some() {
+            next.set_vu1_thread(true);
+        }
         next.renderer = self.renderer.take();
         if next.want_gpu && next.renderer.is_some() {
             next.attach();
@@ -539,11 +605,24 @@ impl Ps2 {
         }
     }
 
-    /// Internal resolution 1..=4, live between frames (the GPU renderer
+    /// Optional enhancement of magnified 3D textures in the scaled planes.
+    pub fn set_smooth_textures(&mut self, enabled: bool) {
+        if enabled == self.smooth_textures { return; }
+        self.smooth_textures = enabled;
+        if self.attached {
+            self.gpu_flush();
+            if let Some(r) = self.renderer.as_mut() {
+                r.set_smooth_textures(enabled);
+            }
+            self.gpu_check();
+        }
+    }
+
+    /// Internal resolution 1..=8, live between frames (the GPU renderer
     /// draws at k x; the software renderer always draws 1x). GS memory
     /// as the game sees it stays native.
     pub fn set_scale(&mut self, k: u32) {
-        self.scale = k.clamp(1, 4);
+        self.scale = k.clamp(1, 8);
         if self.attached {
             self.gpu_flush();
             if let Some(r) = self.renderer.as_mut() {
@@ -553,14 +632,18 @@ impl Ps2 {
         }
     }
 
-    /// The scale asked for (1..=4).
+    /// The scale asked for (1..=8).
     pub fn scale(&self) -> u32 {
         self.scale
     }
 
     /// The scale pictures are drawn at now (1 with the software renderer).
     pub fn active_scale(&self) -> u32 {
-        if self.gpu_active() { self.scale } else { 1 }
+        if self.gpu_active() {
+            self.renderer.as_ref().and_then(|r| r.actual_scale()).unwrap_or(self.scale)
+        } else {
+            1
+        }
     }
 
     /// Chooses the GPU renderer (opened at the next frame: lazily, from
@@ -697,6 +780,7 @@ impl Ps2 {
             return;
         };
         r.set_scale(self.scale);
+        r.set_smooth_textures(self.smooth_textures);
         r.upload_all(&self.bus.gs);
         self.bus.gs.local_draw = !r.owns_memory();
         self.bus.gs.events = Some(Vec::new());
@@ -801,13 +885,8 @@ impl Ps2 {
                 }
             }
         }
-        if self
-            .bus
-            .gs
-            .events
-            .as_ref()
-            .is_some_and(|e| e.len() >= GPU_FLUSH_EVENTS)
-        {
+        let limit = if self.scale >= 3 { SCALED_FLUSH_EVENTS } else { GPU_FLUSH_EVENTS };
+        if self.bus.gs.events.as_ref().is_some_and(|e| e.len() >= limit) {
             if self.attached
                 && let (Some(renderer), Some(events)) =
                     (self.renderer.as_mut(), self.bus.gs.events.as_mut())
@@ -931,7 +1010,12 @@ impl Ps2 {
         // Public callers can edit VU memory between runs. Within dispatch
         // only MPG and bus writes change micro RAM, both bump micro_gen.
         #[cfg(target_arch = "x86_64")]
-        { self.vu0_jit.invalidate_links(); self.vu_jit.invalidate_links(); }
+        {
+            self.vu0_jit.invalidate_links();
+            self.vu_jit.invalidate_links();
+            if let Some(worker) = &mut self.vu_worker { worker.invalidate_links(); }
+            if let Some(ahead) = &mut self.bus.vu1_ahead { ahead.invalidate_links(); }
+        }
         // Choose instrumentation once per field. Both specializations use
         // the same event boundaries, device order and parallelism.
         if self.detailed_profile {
@@ -989,7 +1073,7 @@ impl Ps2 {
                 // independent IOP intervals. Neither guest can observe
                 // the vector state or kick FIFO before this join.
                 #[cfg(target_arch="x86_64")]
-                let parallel = last.saturating_sub(tick) >= 1024
+                let parallel = self.vu_iop_overlap && last.saturating_sub(tick) >= 1024
                     && self.bus.vu1.running() && self.vu_jit.enabled()
                     && self.bus.vu1.cycle < last
                     && !self.bus.dmac.ch[dmac::CH_SIF0].running()
@@ -998,7 +1082,8 @@ impl Ps2 {
                 if parallel {
                     if self.vu_worker.is_none() { self.vu_worker = crate::vujit::Worker::open(); }
                     if let Some(worker) = &mut self.vu_worker {
-                        worker.begin(&mut self.bus.vu1, &mut self.bus.gif, last);
+                        let generation = self.bus.micro_gen[1];
+                        worker.begin(&mut self.bus.vu1, &mut self.bus.gif, last, generation);
                     }
                 }
                 while tick < last {
@@ -1088,17 +1173,38 @@ impl Ps2 {
     }
 
     #[inline]
+    fn step_ee(&mut self, slice_end: u64) {
+        if self.ee.try_step(&mut self.bus) == 0 {
+            // Only COP2 interlocks suspend issue. Catch VU0 up and
+            // stop at the first event or program end, whichever is
+            // earlier. Short microprograms can finish between two
+            // ordinary device service points, even before this read.
+            let now = self.ee.cycles;
+            let deadline = self.bus.hle.as_ref().map_or(slice_end, |h| {
+                slice_end.min(now.saturating_add(h.block_budget(&self.ee.r)))
+            });
+            let limit = now + self.ee.interlock_budget(deadline) as u64;
+            if self.bus.vu0.cycle < limit {
+                let stop = self.issue_vu0(limit - self.bus.vu0.cycle);
+                self.finish_vu(0, now, Some(stop));
+            }
+            let elapsed = self.bus.vu0.cycle.min(limit).saturating_sub(now);
+            if elapsed != 0 { self.ee.wait_cop2(elapsed as u32); }
+        }
+    }
+
+    #[inline]
     fn execute_ee(&mut self, slice_end: u64, _limit: u64) -> bool {
         self.bus.kick = false;
         #[cfg(target_arch = "x86_64")]
         let mut horizon = self.native_horizon(slice_end, _limit);
         self.lend_iop_ram();
-        if let Some(j) = self.jumps.as_mut() {
+        if self.jumps.is_some() {
             while self.ee.cycles < slice_end && !self.bus.kick {
                 let pc = self.ee.pc;
-                self.ee.step(&mut self.bus);
+                self.step_ee(slice_end);
                 let to = self.ee.pc;
-                if to != pc.wrapping_add(4) && to != pc {
+                if to != pc.wrapping_add(4) && to != pc && let Some(j) = &mut self.jumps {
                     j.note(pc, to);
                 }
             }
@@ -1107,21 +1213,40 @@ impl Ps2 {
                 #[cfg(target_arch = "x86_64")]
                 // Native blocks require at least two cycles. Skip
                 // dispatch on a single-cycle tail, including its PC
-                // lookup and timer setup. step_until still polls IRQs.
+                // lookup and timer setup. step_ee still polls IRQs.
                 if horizon > self.ee.cycles + 1 {
-                    let done = self.jit.run_window(&mut self.ee, &mut self.bus, slice_end, &mut horizon);
+                    // VU1 beside the EE: a job for the rest of the slice on
+                    // the worker thread, started with the window's first
+                    // native call and joined before the window returns (the
+                    // loop refuses every VU1-observable read meanwhile).
+                    let eligible = self.vu_overlap && self.bus.vu1.running() && !self.bus.vu0.running()
+                        && slice_end.saturating_sub(self.bus.vu1.cycle) >= QUANTUM
+                        && self.vu_jit.enabled();
+                    if eligible && self.vu_worker.is_none() {
+                        self.vu_worker = crate::vujit::Worker::open();
+                        if self.vu_worker.is_none() { self.vu_overlap = false; }
+                    }
+                    let worker = if eligible { self.vu_worker.as_mut() } else { None };
+                    let (done, stop) = self.jit.run_window_job(
+                        &mut self.ee,
+                        &mut self.bus,
+                        slice_end,
+                        &mut horizon,
+                        worker,
+                    );
+                    if let Some(stop) = stop {
+                        // The job ran VU1 to the slice end (or stopped it):
+                        // same retirement as `run_vu` would give at this
+                        // point, with the job's stop reason.
+                        self.finish_vu(1, self.ee.cycles, Some(stop));
+                    }
                     if horizon > slice_end && self.ee.cycles > slice_end {
                         self.lend_iop_ram();
                         return true;
                     }
                     if done { continue; }
                 }
-                let deadline = if self.bus.vu0.running() {
-                    self.bus.hle.as_ref().map_or(slice_end, |h| {
-                        slice_end.min(self.ee.cycles.saturating_add(h.block_budget(&self.ee.r)))
-                    })
-                } else { 0 };
-                self.ee.step_until(&mut self.bus, deadline);
+                self.step_ee(slice_end);
                 #[cfg(target_arch="x86_64")]
                 if horizon > slice_end && !self.bus.kick && self.ee.cycles < slice_end {
                     // Revalidate after an instruction that could enable DMA
@@ -1163,7 +1288,13 @@ impl Ps2 {
         // until after the pump so it wakes on the next slice as usual.
         let iop_start = self.prof.iop;
         #[cfg(target_arch = "x86_64")]
-        let overlap = self.vu_worker.is_some() && self.vu_jit.enabled()
+        // Creating an EE worker does not opt into per-IOP-interval jobs.
+        if self.vu_iop_overlap && self.vu_worker.is_none() {
+            self.vu_worker = crate::vujit::Worker::open();
+            self.vu_iop_overlap = self.vu_worker.is_some();
+        }
+        #[cfg(target_arch = "x86_64")]
+        let overlap = self.vu_iop_overlap && self.vu_jit.enabled()
             && self.bus.vu1.running() && self.bus.vu1.cycle.saturating_add(1024) <= now
             && self.bus.dma_requests() & ((1 << dmac::CH_SIF0)
                 | (1 << dmac::CH_SIF1) | (1 << dmac::CH_SIF2)) == 0;
@@ -1172,7 +1303,8 @@ impl Ps2 {
         #[cfg(target_arch = "x86_64")]
         if overlap {
             let b = &mut self.bus;
-            self.vu_worker.as_mut().unwrap().begin(&mut b.vu1, &mut b.gif, now);
+            let generation = b.micro_gen[1];
+            self.vu_worker.as_mut().unwrap().begin(&mut b.vu1, &mut b.gif, now, generation);
             self.dispatch_iop::<PROFILE>(now);
             let b = &mut self.bus;
             let stop = self.vu_worker.as_mut().unwrap().finish(&mut b.vu1, &mut b.gif);
@@ -1187,6 +1319,17 @@ impl Ps2 {
         }
         let incoming = overlap.then(|| std::mem::take(&mut self.bus.sif.fifo0));
         self.pump_elapsed(dt);
+        // A program the VIF just started goes to VU1's thread at once, so it
+        // runs while the EE and the IOP catch up to the next service point.
+        #[cfg(target_arch = "x86_64")]
+        if self.bus.vu1_ahead.is_some() {
+            let b = &mut self.bus;
+            let ahead = b.vu1_ahead.as_mut().unwrap();
+            ahead.forward(now, &b.vu1, &mut b.vif1);
+            if !ahead.out && !ahead.disabled && b.vu1.running() {
+                ahead.checkout(&mut b.vu1, b.micro_gen[1], &mut b.vif1);
+            }
+        }
         if let Some(words) = incoming {
             debug_assert!(self.bus.sif.fifo0.is_empty());
             self.bus.sif.fifo0 = words;
@@ -1248,18 +1391,47 @@ impl Ps2 {
         }
     }
 
+    fn issue_vu0(&mut self, budget: u64) -> VuStop {
+        let b = &mut self.bus;
+        #[cfg(target_arch = "x86_64")]
+        let mut join = b.vu1_ahead.as_deref_mut().filter(|a| a.out).map(|a| {
+            let vif1 = &mut b.vif1;
+            move |vu1: &mut aruanps2_vu::Vu| a.force_join(vu1, vif1)
+        });
+        #[cfg(target_arch = "x86_64")]
+        let join = join.as_mut().map(|j| j as &mut dyn FnMut(&mut aruanps2_vu::Vu));
+        #[cfg(not(target_arch = "x86_64"))]
+        let join = None;
+        let mut host = Vu0Host { vu1: &mut b.vu1, join };
+        #[cfg(target_arch="x86_64")]
+        let stop = self.vu0_jit.run_zero(&mut b.vu0, &mut host, budget, b.micro_gen[0]);
+        #[cfg(not(target_arch="x86_64"))]
+        let stop = b.vu0.run(budget, &mut host);
+        stop
+    }
+
     fn run_vu(&mut self, unit: usize, now: u64) {
+        #[cfg(target_arch = "x86_64")]
+        if unit == 1 && self.bus.vu1_ahead.is_some() {
+            let b = &mut self.bus;
+            let ahead = b.vu1_ahead.as_mut().unwrap();
+            if !ahead.out && !ahead.disabled && b.vu1.running() && b.vu1.cycle < now {
+                ahead.checkout(&mut b.vu1, b.micro_gen[1], &mut b.vif1);
+            }
+            let out = ahead.out;
+            let stop = ahead.settle(now, &mut b.vu1, &mut b.gif, &mut b.vif1);
+            // Once disabled, a program runs here like without the thread.
+            if out || stop.is_some() || !b.vu1.running() {
+                self.finish_vu(1, now, stop);
+                return;
+            }
+        }
         let b = &mut self.bus;
         let vu = if unit == 0 { &mut b.vu0 } else { &mut b.vu1 };
         if vu.running() && vu.cycle < now {
             let budget = now - vu.cycle;
             let stop = if unit == 0 {
-                let mut host=Vu0Host { vu1: &mut b.vu1 };
-                #[cfg(target_arch="x86_64")]
-                let stop=self.vu0_jit.run_zero(&mut b.vu0,&mut host,budget,b.micro_gen[0]);
-                #[cfg(not(target_arch="x86_64"))]
-                let stop=b.vu0.run(budget,&mut host);
-                stop
+                self.issue_vu0(budget)
             } else {
                 let mut host = Vu1Host { gif: &mut b.gif };
                 #[cfg(target_arch = "x86_64")]
@@ -1463,6 +1635,7 @@ impl Ps2 {
     /// native, exactly the software renderer's, so states are the same
     /// bytes at every scale.
     pub fn save_state(&mut self) -> Vec<u8> {
+        self.vu1_quiesce();
         if self.attached && !self.bus.gs.local_draw {
             self.gpu_sync();
             if self.attached {
@@ -1473,7 +1646,8 @@ impl Ps2 {
         for &b in STATE_MAGIC {
             w.u8(b);
         }
-        w.u32(STATE_VERSION);
+        let tracked = self.bus.dcache.len() != 0;
+        w.u32(if tracked { STATE_VERSION } else { 4 });
         self.ee.save(&mut w);
         self.bus.save(&mut w);
         self.iop.save(&mut w);
@@ -1494,6 +1668,7 @@ impl Ps2 {
             }
             None => w.bool(false),
         }
+        if tracked { self.bus.dcache.save(&mut w); }
         w.buf
     }
 
@@ -1506,7 +1681,7 @@ impl Ps2 {
         }
         let mut r = Reader::new(&data[8..]);
         let v = r.u32()?;
-        if v != STATE_VERSION {
+        if !matches!(v, 4 | STATE_VERSION) {
             return Err(format!("AruanPS2 savestate version {v} is not supported"));
         }
         let mut ee = Ee::new();
@@ -1540,11 +1715,21 @@ impl Ps2 {
             }
             (true, None) => return Err("savestate needs the HLE layer".into()),
         };
+        if v >= 5 {
+            bus.dcache.load(&mut r)?;
+        }
         if r.remaining() != 0 {
             return Err("savestate: trailing data".into());
         }
         if synced > ee.cycles {
             return Err("savestate: bad schedule".into());
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(mut ahead) = self.bus.vu1_ahead.take() {
+            let b = &mut self.bus;
+            ahead.drain(&mut b.vu1, &mut b.gif, &mut b.vif1);
+            ahead.rewind(synced);
+            bus.vu1_ahead = Some(ahead);
         }
         bus.rom = std::mem::take(&mut self.bus.rom);
         bus.rom1 = std::mem::take(&mut self.bus.rom1);

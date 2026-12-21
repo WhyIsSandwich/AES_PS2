@@ -75,9 +75,8 @@ const R_EEA: u32 = 0x33C;
 const R_ENDX: u32 = 0x340;
 const R_MVOL: u32 = 0x760;
 const R_IRQINFO: u32 = 0x7C2;
-/// Assumption (libsd init): sceSdInit routes the voices (dry and wet) and
-/// core 0's output into the mix (MMIX bits 11:4) and sets the external
-/// input volume (BVOL) to full; voice / master volumes stay the game's.
+/// Initial voice and PCM routes. Core 1 also carries core 0 dry
+/// through its external input (AVOL).
 pub const SD_INIT_MMIX: u16 = 0x0FF0;
 /// Auto-DMA blocks: 256 left + 256 right samples.
 const ADMA_BYTES: u32 = 1024;
@@ -295,7 +294,13 @@ impl IopKernel {
             if j.rem != 0 {
                 extra.push((j.rem, vec![0u8; 16]));
             }
-            self.service_reply(j.sid, &j.h, &j.result, extra);
+            if j.sid == crate::iop_hle::SID_FILEIO && let &[value, sema, addr] = j.result.as_slice() {
+                let c = crate::iop_hle::FileCompletion { sema, addr };
+                c.append(value, &mut extra);
+                self.service_reply(j.sid, &j.h, &[1], extra);
+            } else {
+                self.service_reply(j.sid, &j.h, &j.result, extra);
+            }
         }
         self.enter_intr(calls);
         if self.k.cd.read.is_none() && !self.k.cd.jobs.is_empty() {
@@ -809,7 +814,11 @@ impl IopKernel {
                     self.spu_w(b + R_ATTR, 0xC000); // Core on, voice output enabled.
                     self.spu_w(b + R_KOFF, 0xFFFF);
                     self.spu_w(b + R_KOFF + 2, 0xFF);
-                    self.spu_w(b + R_MMIX, SD_INIT_MMIX);
+                    self.spu_w(b + R_MMIX, SD_INIT_MMIX | if core == 1 { 0xc } else { 0 });
+                    if core == 1 {
+                        self.spu_w(R_MVOL + 0x28 + 8, 0x7fff);
+                        self.spu_w(R_MVOL + 0x28 + 10, 0x7fff);
+                    }
                     self.spu_w(b + R_ADMAS, 0);
                     self.spu_w(R_MVOL + core * 0x28 + 0xC, 0x7FFF);
                     self.spu_w(R_MVOL + core * 0x28 + 0xE, 0x7FFF);

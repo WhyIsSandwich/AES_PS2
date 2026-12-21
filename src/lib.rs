@@ -10,6 +10,7 @@ pub mod boot;
 pub mod bus;
 pub mod cdvd;
 pub mod dmac;
+pub mod dcache;
 pub mod dump;
 pub mod hle;
 pub mod intc;

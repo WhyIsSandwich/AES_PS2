@@ -1651,9 +1651,80 @@ fn issue_log_retires_like_landing_each_record_in_order() {
             else { want.flag_q.push_back(ev); }
         }
         want.cycle = through;
+        let mut packed = v.clone();
+        let short:Vec<_> = records.iter().map(|&[at,bits]| [at as u32,bits as u32]).collect();
+        packed.retire_packed(&short,through);
         v.retire_arithmetic(&records, through);
+        assert_eq!((packed.mac,packed.status,packed.clip),(v.mac,v.status,v.clip));
+        assert!(packed.flag_q.iter().map(|e|(e.due,e.kind,e.val))
+            .eq(v.flag_q.iter().map(|e|(e.due,e.kind,e.val))));
         assert_eq!((v.mac, v.status, v.clip, v.cycle), (want.mac, want.status, want.clip, want.cycle), "{records:x?} through {through}");
         assert_eq!(v.flag_q.iter().map(|e| (e.due, e.kind, e.val)).collect::<Vec<_>>(),
             want.flag_q.iter().map(|e| (e.due, e.kind, e.val)).collect::<Vec<_>>());
     }
+}
+
+/// Compiled VU code issues DIV and SQRT on IEEE normal operands (exponents
+/// 1..254) as the host operation rounded toward zero, and takes the exact
+/// path for every other operand and for host results that are zero,
+/// denormal or the largest magnitude. That shortcut holds only if the VU's
+/// truncated quotient and root equal the host result on that domain, flags
+/// included (D never; I for SQRT of a negative radicand).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn division_and_root_of_normals_equal_the_host_rounding_toward_zero() {
+    use std::arch::x86_64::*;
+    if !std::arch::is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    #[target_feature(enable = "avx512f")]
+    fn host(a: u32, b: u32, root: bool) -> u32 {
+        const RZ: i32 = _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC;
+        let x = _mm_castsi128_ps(_mm_cvtsi32_si128(a as i32));
+        let y = _mm_castsi128_ps(_mm_cvtsi32_si128(b as i32));
+        let r = if root { _mm_sqrt_round_ss::<RZ>(x, y) } else { _mm_div_round_ss::<RZ>(x, y) };
+        _mm_cvtsi128_si32(_mm_castps_si128(r)) as u32
+    }
+    let usable = |v: u32| (1..=254).contains(&((v >> 23) & 255)) && v & 0x7FFF_FFFF != 0x7F7F_FFFF;
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // Exponents over the whole normal range, biased to the ends where the
+    // quotient leaves it; mantissas biased to all-zero / all-one patterns.
+    let normal = |r: u64| {
+        let e = match r % 4 {
+            0 => 1 + (r >> 8) as u32 % 254,
+            1 => 1 + (r >> 8) as u32 % 24,
+            2 => 231 + (r >> 8) as u32 % 24,
+            _ => 100 + (r >> 8) as u32 % 56,
+        };
+        let m = match (r >> 16) % 4 {
+            0 => 0,
+            1 => 0x7F_FFFF,
+            _ => (r >> 24) as u32 & 0x7F_FFFF,
+        };
+        ((r >> 63) as u32) << 31 | e << 23 | m
+    };
+    let (mut divs, mut roots) = (0u32, 0u32);
+    for _ in 0..1_000_000 {
+        let (a, b) = (normal(next()), normal(next()));
+        // SAFETY: AVX-512F was detected above.
+        let q = unsafe { host(a, b, false) };
+        if usable(q) {
+            let d = float::div(a, b);
+            assert_eq!((d.v, d.invalid, d.div0), (q, false, false), "{a:08x} / {b:08x}");
+            divs += 1;
+        }
+        let r = unsafe { host(0, b & !SIGN, true) };
+        if usable(r) {
+            let s = float::sqrt(b);
+            assert_eq!((s.v, s.invalid, s.div0), (r, b & SIGN != 0, false), "sqrt {b:08x}");
+            roots += 1;
+        }
+    }
+    assert!(divs > 500_000 && roots == 1_000_000, "{divs} {roots}");
 }

@@ -112,6 +112,9 @@ pub const SID_CD_SCMD: u32 = 0x8000_0593;
 pub const SID_CD_NCMD: u32 = 0x8000_0595;
 pub const SID_CD_SEARCH: u32 = 0x8000_0597;
 pub const SID_CD_READY: u32 = 0x8000_059A;
+// A second binding used by clients that poll the drive after selecting
+// a media mode. Both requests return a one-word drive status.
+pub const SID_CD_READY2: u32 = 0x8000_059C;
 pub const SID_PAD: [u32; 4] = [0x8000_0100, 0x8000_0101, 0x8000_010F, 0x8000_011F];
 pub const SID_MC: u32 = 0x8000_0400;
 
@@ -224,6 +227,51 @@ fn rd32(b: &[u8], o: usize) -> u32 {
 fn cstr(b: &[u8]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+/// Extended FILEIO requests carry a semaphore and a result buffer.
+/// Keep the original payload for the short, synchronous protocol.
+#[derive(Clone, Copy)]
+pub(crate) struct FileCompletion {
+    pub sema: u32,
+    pub addr: u32,
+}
+
+impl FileCompletion {
+    pub fn append(self, value: u32, blocks: &mut Vec<(u32, Vec<u8>)>) {
+        let mut mail = vec![0; 16];
+        mail[..4].copy_from_slice(&MAIL_MAGIC.to_le_bytes());
+        mail[4..8].copy_from_slice(&self.sema.to_le_bytes());
+        blocks.push((self.addr, value.to_le_bytes().to_vec()));
+        blocks.push((crate::kernel::K_FILEIO, mail));
+    }
+}
+
+pub(crate) fn fileio_request(fno: u32, data: &[u8]) -> (Option<FileCompletion>, &[u8]) {
+    let sema = rd32(data, 0);
+    let addr = rd32(data, 4);
+    if sema == 0 || sema as usize >= crate::kernel::MAX_SEMAS || !(4..=0x01ff_fffc).contains(&addr)
+        || addr & 3 != 0 || rd32(data, 8) != 4 {
+        return (None, data);
+    }
+    let skip = match fno {
+        // The word after flags is padding, sometimes a stale address.
+        // Match the inline device path, including unavailable devices
+        // whose callers still need the asynchronous error completion.
+        0 if data.get(20..).is_some_and(|path| path.split(|&v| v == 0)
+            .next().is_some_and(|name| name.contains(&b':'))) => 16,
+        1 if data.len() == 16 => 12,
+        // The extra word at the end of extended reads can contain
+        // unrelated data. Only the short protocol has a fix-up pointer.
+        2 if data.len() == 28 => return (Some(FileCompletion { sema, addr }), &data[12..24]),
+        4 if data.len() == 24 => 12,
+        // devctl (23, the iomanX device control call): the one iomanX
+        // number measured to carry the completion header (FFX's "hdd0:"
+        // probe); the call's own arguments follow it.
+        23 => 12,
+        _ => return (None, data),
+    };
+    (Some(FileCompletion { sema, addr }), &data[skip..])
 }
 
 fn bcd(v: u32) -> u8 {
@@ -596,6 +644,7 @@ impl IopHle {
                 | SID_CD_NCMD
                 | SID_CD_SEARCH
                 | SID_CD_READY
+                | SID_CD_READY2
                 | SID_MC
         ) || SID_PAD.contains(&sid)
     }
@@ -720,7 +769,10 @@ impl IopHle {
                 _ => Reply::words(&[0]),
             },
             SID_CD_INIT => Reply::words(&[1, 0x0223, 0x0223, 0]),
-            SID_CD_READY => Reply::words(&[if ctx.disc.is_some() { 2 } else { 6 }]),
+            SID_CD_READY | SID_CD_READY2 => {
+                let ready = ctx.disc.is_some() && self.cycles >= self.cd_busy_until;
+                Reply::words(&[if ready { 2 } else { 6 }])
+            }
             SID_CD_SCMD => self.cd_scmd(fno, ctx),
             SID_CD_NCMD => self.cd_ncmd(fno, send, ctx),
             SID_CD_SEARCH => {
@@ -757,7 +809,15 @@ impl IopHle {
                     }
                 }
             }
-            SID_FILEIO => self.fileio(fno, send, ctx),
+            SID_FILEIO => {
+                let (completion, payload) = fileio_request(fno, send);
+                let mut reply = self.fileio(fno, payload, ctx);
+                if let Some(c) = completion {
+                    c.append(rd32(&reply.data, 0), &mut reply.extra);
+                    reply.data = 1u32.to_le_bytes().to_vec();
+                }
+                reply
+            }
             // Init (function 0xFE): result 0 ("0 = successful", ps2sdk
             // `libmc.h` mcInit), the rest of the reply zeros (see
             // AGENTS.md: no layout is documented).
@@ -987,6 +1047,7 @@ impl IopHle {
         let w = |i: usize| rd32(send, 4 * i);
         let neg = |e: i32| Reply::words(&[e as u32]);
         match fno {
+            0xff => Reply::words(&[u32::from_le_bytes(self.module_version())]),
             0 => {
                 let name = cstr(&send[4.min(send.len())..]);
                 if !name.to_ascii_lowercase().starts_with("cdrom") {

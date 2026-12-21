@@ -111,6 +111,27 @@ pub trait VuHost {
     /// VU0 data reads of quadwords 0x400-0x43F: VU1's registers.
     fn vu1_read(&mut self, qaddr: u16) -> [u32; 4];
     fn vu1_write(&mut self, qaddr: u16, v: [u32; 4]);
+    /// XGKICK with the clock its pair began issuing at, before any stall
+    /// ([`Vu::pair_start`]): a run with budget end E issues the pair iff
+    /// that clock is below E.
+    /// Returns the quadwords the packet took when the host knows them.
+    fn xgkick_at(&mut self, data: &[u8], qaddr: u16, _start: u64) -> u32 {
+        self.xgkick(data, qaddr);
+        0
+    }
+}
+
+/// Last read / write clock of each VU1 data quadword (see [`Vu::touch`]).
+#[derive(Clone)]
+pub struct Touch {
+    pub read: [u64; 1024],
+    pub written: [u64; 1024],
+}
+
+impl Touch {
+    pub fn new() -> Box<Self> {
+        Box::new(Touch { read: [0; 1024], written: [0; 1024] })
+    }
 }
 
 /// A host with nothing attached (no GIF, reads of VU1 give zero).
@@ -141,6 +162,29 @@ struct QPend {
     due: u64,
     val: u32,
     sflags: u16,
+}
+
+/// The Q result in flight as compiled code reads and writes it: a fixed
+/// layout with `live` nonzero while a result is pending (see the
+/// `Q_*_OFFSET` constants).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QSlot {
+    due: u64,
+    val: u32,
+    sflags: u16,
+    live: u16,
+}
+
+impl QSlot {
+    #[inline]
+    fn get(self) -> Option<QPend> {
+        (self.live != 0).then_some(QPend { due: self.due, val: self.val, sflags: self.sflags })
+    }
+    #[inline]
+    fn put(p: Option<QPend>) -> Self {
+        p.map_or(Self::default(), |q| Self { due: q.due, val: q.val, sflags: q.sflags, live: 1 })
+    }
 }
 
 /// Where an upper result goes.
@@ -211,11 +255,18 @@ pub struct Vu {
     pub m_sync: bool,
     /// The unit's clock, in cycles.
     pub cycle: u64,
+    /// While VU1 runs on its own thread: when each data quadword was last
+    /// read and written (the machine checks VIF writes against them).
+    pub touch: Option<Box<Touch>>,
+    /// The clock the latest pair began issuing at, before its stalls. Set
+    /// by every interpreted pair; compiled code sets it for pairs that kick
+    /// the GIF or can end the program. Not part of a saved state.
+    pub pair_start: u64,
     running: bool,
     ending: bool,
     branch: Option<u32>,
     vf_ready: [[u64; 4]; 32],
-    q_pend: Option<QPend>,
+    q_pend: QSlot,
     p_pend: Vec<(u64, u32)>,
     flag_q: std::collections::VecDeque<FlagEv>,
 }
@@ -546,6 +597,30 @@ impl MicroPair {
 }
 
 impl Vu {
+    /// Save a rollback point for micro execution. The worker takes the
+    /// program and decode cache with it. Only writable data needs copying.
+    #[cfg(target_arch="x86_64")]
+    pub fn checkpoint_into(&mut self, spare: &mut Self) {
+        let data = std::mem::take(&mut self.data);
+        let micro = std::mem::take(&mut self.micro);
+        let decoded = std::mem::take(&mut self.decoded);
+        spare.data.clone_from(&data);
+        *spare = Self {
+            data: std::mem::take(&mut spare.data),
+            micro: std::mem::take(&mut spare.micro),
+            decoded: std::mem::take(&mut spare.decoded),
+            ..self.clone()
+        };
+        (self.data,self.micro,self.decoded) = (data,micro,decoded);
+    }
+
+    #[cfg(target_arch="x86_64")]
+    pub fn rollback_from(&mut self, snapshot: &mut Self) {
+        std::mem::swap(self,snapshot);
+        std::mem::swap(&mut self.micro,&mut snapshot.micro);
+        std::mem::swap(&mut self.decoded,&mut snapshot.decoded);
+    }
+
     /// A unit after power-on: VU0 has 4 KiB micro + 4 KiB data memory,
     /// VU1 16 + 16 KiB.
     pub fn new(unit: u8) -> Self {
@@ -575,11 +650,13 @@ impl Vu {
             te: false,
             m_sync: false,
             cycle: 0,
+            pair_start: 0,
+            touch: None,
             running: false,
             ending: false,
             branch: None,
             vf_ready: [[0; 4]; 32],
-            q_pend: None,
+            q_pend: QSlot::default(),
             p_pend: Vec::new(),
             flag_q: std::collections::VecDeque::with_capacity(8),
         };
@@ -610,7 +687,7 @@ impl Vu {
         self.ending = false;
         self.branch = None;
         self.vf_ready = [[0; 4]; 32];
-        self.q_pend = None;
+        self.q_pend = QSlot::default();
         self.p_pend.clear();
         self.flag_q.clear();
     }
@@ -699,12 +776,31 @@ impl Vu {
     /// Execute one validated micro-pair, including branch and end delays.
     #[inline]
     pub fn issue_pair(&mut self, pair: &MicroPair, host: &mut impl VuHost) -> Option<VuStop> {
+        self.pair_start = self.cycle;
         let ready = pair.sources.ready(&self.vf_ready,self.cycle);
         self.issue_ready(pair,host,ready)
     }
 
     /// The native compiler uses the same repr(Rust) layout as this crate.
     pub const READY_OFFSET: usize = std::mem::offset_of!(Vu,vf_ready);
+    pub const PAIR_START_OFFSET: usize = std::mem::offset_of!(Vu,pair_start);
+    pub const TOUCH_OFFSET: usize = std::mem::offset_of!(Vu,touch);
+
+    #[inline]
+    fn mark(&mut self, addr: u32, at: u64, write: bool) {
+        let q = (addr & self.qw_mask()) as usize & 1023;
+        if self.vu1_window(addr).is_none() && let Some(t) = &mut self.touch {
+            if write { t.written[q] = at; } else { t.read[q] = at; }
+        }
+    }
+    /// The Q result in flight for compiled code: due clock (u64), value
+    /// (u32), status I / D bits 4 / 5 (u16), live flag (u16, nonzero while
+    /// pending). Landing copies the value to `q`, replaces status bits 4 / 5
+    /// with the bits and ORs them into the sticky bits 10 / 11.
+    pub const Q_DUE_OFFSET: usize = std::mem::offset_of!(Vu,q_pend) + std::mem::offset_of!(QSlot,due);
+    pub const Q_VAL_OFFSET: usize = std::mem::offset_of!(Vu,q_pend) + std::mem::offset_of!(QSlot,val);
+    pub const Q_FLAGS_OFFSET: usize = std::mem::offset_of!(Vu,q_pend) + std::mem::offset_of!(QSlot,sflags);
+    pub const Q_LIVE_OFFSET: usize = std::mem::offset_of!(Vu,q_pend) + std::mem::offset_of!(QSlot,live);
 
     /// Carry branch and end delays between native blocks without assuming
     /// any particular layout for Option or exposing pointers in savestates.
@@ -735,7 +831,7 @@ impl Vu {
     #[inline]
     pub fn native_scalar_sync(&mut self, ready:u64, wait:u32) -> u64 {
         let until = match wait {
-            1 => self.q_pend.map_or(ready,|q| ready.max(q.due)),
+            1 => self.q_pend.get().map_or(ready,|q| ready.max(q.due)),
             2 | 3 => self.p_pend.last().map_or(ready,|&(due,_)| ready.max(due-(wait==3) as u64)),
             _ => ready,
         };
@@ -773,6 +869,73 @@ impl Vu {
     /// Retire through the issue clock of a flag observer. This includes
     /// writes that became ready during the observer's operand stall.
     pub fn retire_arithmetic(&mut self, events:&[[u64;2]], through:u64) {
+        self.retire_log(events,through,|e| e);
+    }
+
+    /// The bounded native log cannot span half a 32-bit clock period.
+    /// Reconstruct issue times relative to the observer, including a wrap
+    /// inside the block. The architectural clock and queue stay 64-bit.
+    pub fn retire_packed(&mut self, events:&[[u32;2]], through:u64) {
+        let unpack = |[issue,bits]: [u32;2]| {
+            let delta = issue.wrapping_sub(through as u32) as i32;
+            [through.wrapping_add_signed(delta as i64),bits as u64]
+        };
+        if !(FLAG_LATENCY..u64::MAX - FLAG_LATENCY).contains(&through) {
+            return self.retire_log(events,through,unpack);
+        }
+        // Same landing as `retire_log`, without rebuilding 64-bit clocks for
+        // the plain sign / zero records that make up most of every commit.
+        // A record has landed when issue + 4 < through + 1, which is
+        // issue - through <= -4 in the log's 32-bit relative clock (the log
+        // spans far less than half the 32-bit period, and every record was
+        // issued at or after clock 0). Runs of them go four records a step.
+        self.cycle = through;
+        let end = through + 1;
+        self.settle();
+        let t = through as u32;
+        let plain = |[issue,bits]: [u32;2]| bits < 256
+            && issue.wrapping_sub(t) as i32 <= -(FLAG_LATENCY as i32);
+        let mut i = 0;
+        while let Some(&record) = events.get(i) {
+            i += 1;
+            if plain(record) {
+                let (mut last, mut seen) = (record[1], record[1]);
+                while let Some(four) = events.get(i..i + 4)
+                    && four.iter().all(|&r| plain(r))
+                {
+                    seen |= four[0][1] | four[1][1] | four[2][1] | four[3][1];
+                    last = four[3][1];
+                    i += 4;
+                }
+                while let Some(&r) = events.get(i) && plain(r) {
+                    seen |= r[1];
+                    last = r[1];
+                    i += 1;
+                }
+                self.mac = (last as u8).reverse_bits() as u16;
+                let zs = |bits: u32| ((bits & 0xf0 != 0) as u16) | (((bits & 15 != 0) as u16) << 1);
+                self.status = (self.status & !15) | zs(last) | (zs(seen) << 6);
+                continue;
+            }
+            let [issue,masks] = unpack(record);
+            let (kind,val) = if masks & (1<<16) != 0 {
+                (EV_MAC,masks as u32 & 0xffff)
+            } else if masks & 256 != 0 {
+                (EV_CLIP, masks as u32 & 63)
+            } else {
+                (EV_MAC, (masks as u8).reverse_bits() as u32)
+            };
+            let ev = FlagEv { due: issue + FLAG_LATENCY, kind, val };
+            if ev.due < end {
+                apply_ev(&mut self.mac,&mut self.status,&mut self.clip,ev);
+            } else {
+                self.flag_q.push_back(ev);
+            }
+        }
+    }
+
+    #[inline]
+    fn retire_log<T:Copy>(&mut self, events:&[T], through:u64, unpack:impl Fn(T)->[u64;2]) {
         self.cycle = through;
         let end = through.saturating_add(1);
         self.settle();
@@ -784,12 +947,14 @@ impl Vu {
         // status update. CLIP, exceptional values and future writes
         // retain their exact order and individual issue clocks.
         let mut events = events;
-        while let Some((&[issue, masks], tail)) = events.split_first() {
+        while let Some((&record, tail)) = events.split_first() {
+            let [issue,masks] = unpack(record);
             if masks < 256 && issue + FLAG_LATENCY < end {
                 let mut last = masks;
                 let mut seen = masks;
                 events = tail;
-                while let Some((&[at, bits], rest)) = events.split_first() {
+                while let Some((&record, rest)) = events.split_first() {
+                    let [at,bits] = unpack(record);
                     if bits >= 256 || at + FLAG_LATENCY >= end { break; }
                     seen |= bits;
                     last = bits;
@@ -920,7 +1085,7 @@ impl Vu {
     fn wait_stall(&self, mut until: u64, lo: &Lower) -> u64 {
         match lo {
             Lower::Div { .. } | Lower::Sqrt { .. } | Lower::Rsqrt { .. } | Lower::Waitq => {
-                if let Some(q) = self.q_pend {
+                if let Some(q) = self.q_pend.get() {
                     until = until.max(q.due);
                 }
             }
@@ -954,11 +1119,11 @@ impl Vu {
 
     #[inline]
     fn settle_scalars(&mut self, now:u64) {
-        if let Some(q) = self.q_pend
+        if let Some(q) = self.q_pend.get()
             && q.due <= now
         {
             apply_q(&mut self.q, &mut self.status, q);
-            self.q_pend = None;
+            self.q_pend = QSlot::default();
         }
         while let Some(&(due, v)) = self.p_pend.first() {
             if due > now {
@@ -974,7 +1139,7 @@ impl Vu {
         for ev in self.flag_q.drain(..) {
             apply_ev(&mut self.mac, &mut self.status, &mut self.clip, ev);
         }
-        if let Some(q) = self.q_pend.take() {
+        if let Some(q) = std::mem::take(&mut self.q_pend).get() {
             apply_q(&mut self.q, &mut self.status, q);
         }
         if let Some(&(_, v)) = self.p_pend.last() {
@@ -991,7 +1156,7 @@ impl Vu {
         for &ev in &self.flag_q {
             apply_ev(&mut mac, &mut status, &mut clip, ev);
         }
-        if let Some(p) = self.q_pend {
+        if let Some(p) = self.q_pend.get() {
             apply_q(&mut q, &mut status, p);
         }
         let p = self.p_pend.last().map_or(self.p, |&(_, v)| v);
@@ -1009,7 +1174,7 @@ impl Vu {
         for e in &self.flag_q {
             until = until.max(e.due);
         }
-        if let Some(q) = self.q_pend {
+        if let Some(q) = self.q_pend.get() {
             until = until.max(q.due);
         }
         if let Some(&(d, _)) = self.p_pend.last() {
@@ -1325,28 +1490,34 @@ impl Vu {
         match lo {
             Lower::Nop | Lower::Invalid(_) | Lower::Waitq | Lower::Waitp => {}
             Lower::Lq { dest, ft, is, imm } => {
+                self.mark(addr(self, is, imm), issue, false);
                 let v = self.load_qw(addr(self, is, imm), host);
                 self.lower_vf(ft, dest, v, issue, up);
             }
             Lower::Sq { dest, fs, it, imm } => {
+                self.mark(addr(self, it, imm), issue, true);
                 let v = self.vf[fs as usize];
                 self.store_qw(addr(self, it, imm), v, dest, host);
             }
             Lower::Ilw { dest, it, is, imm } => {
                 let a = addr(self, is, imm);
+                self.mark(a, issue, false);
                 self.int_load(dest, it, a, host);
             }
             Lower::Isw { dest, it, is, imm } => {
                 let a = addr(self, is, imm);
+                self.mark(a, issue, true);
                 let v = vi(self, it) as u32;
                 self.store_qw(a, [v; 4], dest, host);
             }
             Lower::Ilwr { dest, it, is } => {
                 let a = vi(self, is) as u32;
+                self.mark(a, issue, false);
                 self.int_load(dest, it, a, host);
             }
             Lower::Iswr { dest, it, is } => {
                 let a = vi(self, is) as u32;
+                self.mark(a, issue, true);
                 let v = vi(self, it) as u32;
                 self.store_qw(a, [v; 4], dest, host);
             }
@@ -1427,22 +1598,26 @@ impl Vu {
                 self.lower_vf(ft, dest, [v[1], v[2], v[3], v[0]], issue, up);
             }
             Lower::Lqi { dest, ft, is } => {
+                self.mark(vi(self, is) as u32, issue, false);
                 let v = self.load_qw(vi(self, is) as u32, host);
                 self.lower_vf(ft, dest, v, issue, up);
                 self.set_vi(is, vi(self, is).wrapping_add(1));
             }
             Lower::Lqd { dest, ft, is } => {
                 self.set_vi(is, vi(self, is).wrapping_sub(1));
+                self.mark(vi(self, is) as u32, issue, false);
                 let v = self.load_qw(vi(self, is) as u32, host);
                 self.lower_vf(ft, dest, v, issue, up);
             }
             Lower::Sqi { dest, fs, it } => {
+                self.mark(vi(self, it) as u32, issue, true);
                 let v = self.vf[fs as usize];
                 self.store_qw(vi(self, it) as u32, v, dest, host);
                 self.set_vi(it, vi(self, it).wrapping_add(1));
             }
             Lower::Sqd { dest, fs, it } => {
                 self.set_vi(it, vi(self, it).wrapping_sub(1));
+                self.mark(vi(self, it) as u32, issue, true);
                 let v = self.vf[fs as usize];
                 self.store_qw(vi(self, it) as u32, v, dest, host);
             }
@@ -1503,7 +1678,12 @@ impl Vu {
                 // Assumption: XGKICK on VU0 (no GIF path) does nothing.
                 if self.unit == 1 {
                     let a = (vi(self, is) as u32 & self.qw_mask()) as u16;
-                    host.xgkick(&self.data, a);
+                    let n = host.xgkick_at(&self.data, a, self.pair_start);
+                    if let Some(t) = &mut self.touch {
+                        for k in 0..n {
+                            t.read[((a as u32 + k) & 1023) as usize] = self.pair_start;
+                        }
+                    }
                 }
             }
             Lower::Efu { op, fs, fsf } => {
@@ -1519,11 +1699,11 @@ impl Vu {
 
     fn start_fdiv(&mut self, d: float::Div, due: u64) {
         let sflags = (d.invalid as u16) << 4 | (d.div0 as u16) << 5;
-        self.q_pend = Some(QPend {
+        self.q_pend = QSlot::put(Some(QPend {
             due,
             val: d.v,
             sflags,
-        });
+        }));
     }
 
     // ---- macro mode -----------------------------------------------------
@@ -1749,13 +1929,15 @@ impl Vu {
         w.bool(self.ending);
         w.bool(self.branch.is_some());
         w.u32(self.branch.unwrap_or(0));
+        // A lane ready by now can no longer stall anything. Compiled code
+        // skips publishing such clocks, so saves write them as 0.
         for r in &self.vf_ready {
             for &x in r {
-                w.u64(x);
+                w.u64(if x <= self.cycle { 0 } else { x });
             }
         }
-        w.bool(self.q_pend.is_some());
-        let q = self.q_pend.unwrap_or(QPend {
+        w.bool(self.q_pend.get().is_some());
+        let q = self.q_pend.get().unwrap_or(QPend {
             due: 0,
             val: 0,
             sflags: 0,
@@ -1828,7 +2010,7 @@ impl Vu {
             val: r.u32()?,
             sflags: r.u16()?,
         };
-        self.q_pend = has_q.then_some(q);
+        self.q_pend = QSlot::put(has_q.then_some(q));
         let n = r.u32()? as usize;
         if n > 2 {
             return Err("VU savestate: bad EFU queue".into());
@@ -1894,5 +2076,64 @@ fn lower_srcs(l: &Lower) -> [(u8, u8); 2] {
         }
         Lower::Efu { op, fs, fsf } => [(fs, op.src_mask(fbit(fsf))), (0, 0)],
         _ => [(0, 0); 2],
+    }
+}
+
+#[cfg(test)]
+mod retire_tests {
+    use super::*;
+
+    /// The packed commit consumes landed plain sign / zero records four at a
+    /// time with a 32-bit relative landing test. Long mostly-plain logs mixed
+    /// with full MAC, CLIP and in-flight records, observers at every distance,
+    /// clocks near zero, across the 32-bit wrap and far away: the result must
+    /// equal landing each record in order and the 64-bit reference path.
+    #[test]
+    fn packed_retirement_matches_landing_each_record_on_long_plain_runs() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        for trial in 0..20_000u32 {
+            let mut v = Vu::new(1);
+            v.mac = next() as u16;
+            v.status = next() as u16 & 0xFFF;
+            v.clip = next() as u32 & 0xFF_FFFF;
+            let start = match trial % 4 {
+                0 => next() % 8,
+                1 => (1u64 << 32) - 1 - next() % 400,
+                2 => (5u64 << 32) - next() % 400,
+                _ => next() % (1 << 40),
+            };
+            let plain_share = [97u64, 90, 75, 50][(trial / 4 % 4) as usize];
+            let mut issue = start;
+            let records: Vec<[u64; 2]> = (0..next() % 300).map(|_| {
+                issue += 1 + next() % 3;
+                let r = next();
+                let masks = if r % 100 < plain_share { (r >> 8) & 0xFF }
+                    else if r & 1 == 0 { 0x1_0000 | (r >> 8) & 0xFFFF }
+                    else { 0x100 | (r >> 8) & 63 };
+                [issue, masks]
+            }).collect();
+            let through = issue.saturating_sub(next() % 8);
+            let mut want = v.clone();
+            let end = through + 1;
+            for &[at, m] in &records {
+                let (kind, val) = if m & 0x1_0000 != 0 { (EV_MAC, m as u32 & 0xFFFF) }
+                    else if m & 256 != 0 { (EV_CLIP, m as u32 & 63) }
+                    else { (EV_MAC, (m as u8).reverse_bits() as u32) };
+                let ev = FlagEv { due: at + FLAG_LATENCY, kind, val };
+                if ev.due < end { apply_ev(&mut want.mac, &mut want.status, &mut want.clip, ev); }
+                else { want.flag_q.push_back(ev); }
+            }
+            let mut packed = v.clone();
+            let short: Vec<_> = records.iter().map(|&[at, bits]| [at as u32, bits as u32]).collect();
+            packed.retire_packed(&short, through);
+            v.retire_arithmetic(&records, through);
+            for (name, got) in [("packed", &packed), ("reference", &v)] {
+                assert_eq!((got.mac, got.status, got.clip, got.cycle), (want.mac, want.status, want.clip, through),
+                    "{name} trial {trial} start {start} through {through}");
+                assert!(got.flag_q.iter().map(|e| (e.due, e.kind, e.val))
+                    .eq(want.flag_q.iter().map(|e| (e.due, e.kind, e.val))), "{name} trial {trial}");
+            }
+        }
     }
 }

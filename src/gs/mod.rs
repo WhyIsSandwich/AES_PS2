@@ -20,8 +20,6 @@ pub mod transfer;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
-
 use aruan_snap::{Reader, Writer};
 
 pub use gif::{Gif, GifEvent};
@@ -40,6 +38,8 @@ use transfer::Transfer;
 pub enum GsEvent {
     /// A primitive, exactly as the software renderer draws it.
     Prim(Prim),
+    /// A self-contained run of GPU triangle-strip vertices.
+    Strip(prim::Strip),
     /// A CLUT load whose CLD condition was met, with the TEX0 / TEXCLUT
     /// in effect (the load reads local memory at this point).
     ClutLoad { tex0: Tex0, texclut: Texclut },
@@ -59,6 +59,94 @@ pub enum GsEvent {
 
 /// Size of the ring of recent register writes kept for debug dumps.
 pub const RECENT_LEN: usize = 4096;
+
+/// The last [`RECENT_LEN`] register writes, oldest first when read. The
+/// ring is on the hot path — every kicked vertex writes ST, RGBAQ and
+/// XYZ — so a write only stores into the fixed buffer and bumps the two
+/// counters; nothing is moved or taken.
+pub struct Recent {
+    buf: Box<[(u8, u64)]>,
+    /// Index of the oldest entry.
+    start: usize,
+    /// Entries held (up to [`RECENT_LEN`]).
+    n: usize,
+}
+
+impl Default for Recent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Recent {
+    pub fn new() -> Recent {
+        Recent {
+            buf: vec![(0u8, 0u64); RECENT_LEN].into_boxed_slice(),
+            start: 0,
+            n: 0,
+        }
+    }
+
+    /// Appends one write; when full the oldest entry is overwritten.
+    #[inline(always)]
+    pub fn log(&mut self, reg: u8, data: u64) {
+        let at = self.start + self.n;
+        let at = if at >= RECENT_LEN { at - RECENT_LEN } else { at };
+        self.buf[at] = (reg, data);
+        if self.n < RECENT_LEN {
+            self.n += 1;
+        } else {
+            self.start += 1;
+            if self.start == RECENT_LEN {
+                self.start = 0;
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.start = 0;
+        self.n = 0;
+    }
+
+    pub fn front(&self) -> Option<&(u8, u64)> {
+        (self.n != 0).then(|| {
+            let at = if self.start >= RECENT_LEN { self.start - RECENT_LEN } else { self.start };
+            &self.buf[at]
+        })
+    }
+
+    pub fn back(&self) -> Option<&(u8, u64)> {
+        (self.n != 0).then(|| &self.buf[(self.start + self.n - 1) % RECENT_LEN])
+    }
+
+    /// Oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = &(u8, u64)> + '_ {
+        let (start, n) = (self.start, self.n);
+        (0..n).map(move |i| &self.buf[(start + i) % RECENT_LEN])
+    }
+}
+
+impl PartialEq for Recent {
+    fn eq(&self, other: &Recent) -> bool {
+        self.n == other.n && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for Recent {}
+
+impl std::fmt::Debug for Recent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Recent({})", self.n)
+    }
+}
 
 // CSR bits.
 pub const CSR_SIGNAL: u64 = 1 << 0;
@@ -120,7 +208,7 @@ pub struct Gs {
     /// held until CSR.SIGNAL is cleared (the GS stalls meanwhile).
     pub signal_held: Option<u64>,
     /// Last register writes (address, data), newest at the back.
-    pub recent: VecDeque<(u8, u64)>,
+    pub recent: Recent,
     /// When set, every drawn primitive is also appended here (for a GPU
     /// backend or tests). Not part of savestates.
     pub prim_log: Option<Vec<Prim>>,
@@ -171,7 +259,7 @@ impl Gs {
             busdir: 0,
             siglblid: 0,
             signal_held: None,
-            recent: VecDeque::with_capacity(RECENT_LEN),
+            recent: Recent::new(),
             prim_log: None,
             events: None,
             local_draw: true,
@@ -208,10 +296,7 @@ impl Gs {
     }
 
     fn log(&mut self, reg: u8, data: u64) {
-        if self.recent.len() == RECENT_LEN {
-            self.recent.pop_front();
-        }
-        self.recent.push_back((reg, data));
+        self.recent.log(reg, data);
     }
 
     /// General register write (A+D / REGLIST / PACKED output). Drawing

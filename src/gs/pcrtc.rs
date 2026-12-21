@@ -4,7 +4,8 @@
 //! Output size (documented choice): the union of the enabled circuits'
 //! DISPLAY rectangles, horizontally in units of the smallest MAGH+1 (so
 //! a circuit with MAGH = 3 on a 2560-VCK wide display gives 640 output
-//! pixels), vertically in units of the smallest MAGV+1. Each output
+//! pixels), vertically in units of the smallest MAGV+1, clipped to the
+//! active picture chosen by [`raster_limit`]. Each output
 //! sample takes the buffer pixel under it (nearest, no filtering).
 //! Interlace: the picture is the progressive one held in the buffer —
 //! (DH+1)/(MAGV+1) consecutive buffer lines from DBY in every SMODE2
@@ -17,8 +18,57 @@ use super::Gs;
 use super::regs::*;
 use super::swizzle::read_pixel;
 
-/// Largest output side accepted (anything above is a bad setup).
-const MAX_SIDE: u32 = 2048;
+/// Presentation policy for standard-definition content. These are the
+/// active picture sizes we target, not limits on the GS DISPLAY registers.
+/// In Contra, DY 50 and 51 each cover 448 lines. Showing line 499 would
+/// blend only the last row of circuit 1 with BGCOLOR at PMODE.ALP 0x7f.
+pub fn raster_limit(smode1: u64) -> (u32, u32) {
+    let pal = (smode1 >> 13) & 3 == 3;
+    let field_lines = if pal { 256 } else { 224 };
+    (640, 2 * field_lines)
+}
+
+/// The native sampling grid, before any presentation scale is applied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    pub w: u32,
+    pub h: u32,
+    pub x0: u32,
+    pub y0: u32,
+    pub hu: u32,
+    pub vu: u32,
+}
+
+/// Fold interlaced field reads into the vertical sample spacing once.
+pub(super) fn scan_display(display: u64, smode2: u64) -> Display {
+    let mut d = Display::from(display);
+    d.magv = (d.magv + 1) * field_factor(smode2) - 1;
+    d
+}
+
+/// DISPLAY positions are in clocks and lines. DW, DH and magnification
+/// fields encode one less than the span or stride. Ignore inactive
+/// registers even when they retain the previous frame's geometry.
+pub(super) fn layout(pm: Pmode, smode1: u64, first: Display, second: Display) -> Layout {
+    let (a, b) = match (pm.en1, pm.en2) {
+        (true, true) => (first, second),
+        (true, false) => (first, first),
+        (false, true) => (second, second),
+        (false, false) => return Layout::default(),
+    };
+    let x0 = a.dx.min(b.dx);
+    let y0 = a.dy.min(b.dy);
+    let clocks = (a.dx + a.dw).max(b.dx + b.dw) - x0 + 1;
+    let lines = (a.dy + a.dh).max(b.dy + b.dh) - y0 + 1;
+    let hu = a.magh.min(b.magh) + 1;
+    let vu = a.magv.min(b.magv) + 1;
+    let (width, height) = raster_limit(smode1);
+    Layout {
+        w: width.min(clocks / hu),
+        h: height.min(lines / vu),
+        x0, y0, hu, vu,
+    }
+}
 
 /// assumption: circuit 1's pixel alpha is 0x80 = 1.0 (doubled, clamped
 /// to 255) while PMODE.ALP is 0xFF = 1.0.
@@ -61,11 +111,9 @@ impl Circuit {
     /// MAGV folded with the field factor: buffer line = (line - DY) /
     /// (MAGV + 1) / factor.
     fn new(dispfb: u64, display: u64, smode2: u64) -> Self {
-        let mut d = Display::from(display);
-        d.magv = (d.magv + 1) * field_factor(smode2) - 1;
         Circuit {
             fb: Dispfb::from(dispfb),
-            d,
+            d: scan_display(display, smode2),
         }
     }
 
@@ -93,23 +141,7 @@ impl Gs {
         let pm = Pmode::from(self.pmode);
         let c1 = Circuit::new(self.dispfb1, self.display1, self.smode2);
         let c2 = Circuit::new(self.dispfb2, self.display2, self.smode2);
-        let en: Vec<Circuit> = [(pm.en1, c1), (pm.en2, c2)]
-            .iter()
-            .filter(|e| e.0)
-            .map(|e| e.1)
-            .collect();
-        if en.is_empty() {
-            return (0, 0);
-        }
-        // MAGV already carries the field factor (`Circuit::new`).
-        let hu = en.iter().map(|c| c.d.magh + 1).min().unwrap();
-        let vu = en.iter().map(|c| c.d.magv + 1).min().unwrap();
-        let x0 = en.iter().map(|c| c.d.dx).min().unwrap();
-        let x1 = en.iter().map(|c| c.d.dx + c.d.dw + 1).max().unwrap();
-        let y0 = en.iter().map(|c| c.d.dy).min().unwrap();
-        let y1 = en.iter().map(|c| c.d.dy + c.d.dh + 1).max().unwrap();
-        let w = ((x1 - x0) / hu).min(MAX_SIDE);
-        let h = ((y1 - y0) / vu).min(MAX_SIDE);
+        let Layout { w, h, x0, y0, hu, vu } = layout(pm, self.smode1, c1.d, c2.d);
         let bg = self.bgcolor as u32 & 0xFF_FFFF;
         out.reserve((w * h) as usize);
         for r in 0..h {

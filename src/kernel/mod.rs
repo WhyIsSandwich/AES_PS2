@@ -125,6 +125,8 @@ pub const K_PATCH_MAX: usize = 120;
 /// Kernel reply mailbox (the IOP side writes [`MAIL_MAGIC`], then the
 /// result words).
 pub const K_MAIL: u32 = 0x0002_1000;
+/// HLE-only FILEIO completion delivered with the SIF0 reply.
+pub const K_FILEIO: u32 = K_MAIL + 16;
 pub const MAIL_MAGIC: u32 = 0x4C49_414D;
 /// The kernel's own command packets to the IOP side.
 pub const K_CMD: u32 = 0x0002_2000;
@@ -1035,6 +1037,11 @@ impl Kernel {
                 bus.hw_write32(dmac::D_STAT, 1 << c);
                 if c == dmac::CH_SIF0 as u32 {
                     apply_patches(bus);
+                    if bus.read32(K_FILEIO) == MAIL_MAGIC {
+                        bus.write32(K_FILEIO, 0);
+                        let id = bus.read32(K_FILEIO + 4);
+                        if self.sema(id).is_some() { self.signal_sema(id); }
+                    }
                     ch5 = true;
                 }
                 for h in self.dmac.iter().filter(|h| h.cause == c && h.enabled) {
@@ -1225,11 +1232,44 @@ impl Kernel {
             cpu.jump(h);
             return;
         }
+        // Only the built-in semaphore service replaces guest kernel work.
+        // Estimate the dispatch, semaphore operation and return together.
+        // The exception entry and HLE slot are charged separately by the EE.
+        const SEMA_SERVICE_CYCLES: u32 = 128;
+        if matches!(num.unsigned_abs(), 0x42..=0x46) && self.sema(cpu.gpr32(4)).is_some() {
+            bus.hle_service = SEMA_SERVICE_CYCLES;
+        }
         self.syscall(num, cpu, bus);
     }
 
     fn ret(cpu: &mut EeRegs, v: i32) {
         cpu.set_gpr32(2, v as u32);
+    }
+
+    /// Signal a validated semaphore. Returns whether a waiter woke.
+    fn signal_sema(&mut self, id: u32) -> bool {
+        // Wake the first waiter (best priority, then FIFO).
+        let waiter = self
+            .threads
+            .iter()
+            .filter(|(_, t)| {
+                t.status & THS_WAIT != 0 && t.wait == TSW_SEMA && t.wait_id == id
+            })
+            .min_by_key(|(i, t)| (t.prio, t.seq, *i))
+            .map(|(i, _)| i);
+        match waiter {
+            Some(i) => {
+                self.make_ready(i);
+                true
+            }
+            None => {
+                let s = self.sema(id).unwrap();
+                if s.max <= 0 || s.count < s.max {
+                    s.count += 1;
+                }
+                false
+            }
+        }
     }
 
     /// Runs syscall `num` (negative = interrupt-context variant) with the
@@ -1645,27 +1685,7 @@ impl Kernel {
                 if self.sema(id).is_none() {
                     -1
                 } else {
-                    // Wake the first waiter (best priority, then FIFO).
-                    let waiter = self
-                        .threads
-                        .iter()
-                        .filter(|(_, t)| {
-                            t.status & THS_WAIT != 0 && t.wait == TSW_SEMA && t.wait_id == id
-                        })
-                        .min_by_key(|(i, t)| (t.prio, t.seq, *i))
-                        .map(|(i, _)| i);
-                    match waiter {
-                        Some(i) => {
-                            self.make_ready(i);
-                            resched = true;
-                        }
-                        None => {
-                            let s = self.sema(id).unwrap();
-                            if s.max <= 0 || s.count < s.max {
-                                s.count += 1;
-                            }
-                        }
-                    }
+                    resched = self.signal_sema(id);
                     id as i32
                 }
             }
@@ -1761,6 +1781,17 @@ impl Kernel {
                     }
                     None => -1,
                 }
+            }
+            // FlushCache: 0 writes the data cache back, 1 / 3 invalidate
+            // it (ps2sdk WRITEBACK_DCACHE / INVALIDATE_DCACHE /
+            // INVALIDATE_CACHE), 2 is the instruction cache.
+            0x64 if a[0] == 0 => {
+                bus.dcache.write_back_all();
+                0
+            }
+            0x64 if a[0] & 1 != 0 => {
+                bus.dcache.invalidate_all(&mut bus.ram);
+                0
             }
             0x60..=0x62 | 0x64 | 0x66 | 0x68 | 0x6A | 0x75 | 0x82 | 0x85 | 0x86 | 0x7D | 0x80 => 0,
             0x63 | 0x67 => cpu.cop0[(a[0] & 31) as usize] as i32,

@@ -64,6 +64,61 @@ pub struct Prim {
     pub ctx: DrawCtx,
 }
 
+/// A short run of PATH1 triangle-strip kicks. Keep the two incoming
+/// vertices and a bit for each drawing kick. ADC advances the strip
+/// without emitting that triangle. No run depends on a previous event.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Strip {
+    pub(super) vertices: [Vertex; 7],
+    pub(super) draws: u8,
+    attr: PrimAttr,
+    regs: [u64; 19],
+}
+
+impl Strip {
+    pub(super) fn addresses(c: u8) -> [u8; 19] {
+        [TEX0_1+c, TEX1_1+c, MIPTBP1_1+c, MIPTBP2_1+c, CLAMP_1+c,
+         SCISSOR_1+c, ALPHA_1+c, TEST_1+c, FBA_1+c, FRAME_1+c, ZBUF_1+c,
+         XYOFFSET_1+c, TEXA, FOGCOL, DIMX, DTHE, COLCLAMP, PABE, SCANMSK]
+    }
+
+    pub(super) fn start(gs: &Gs) -> Self {
+        let attr = gs.attr();
+        let regs = Self::addresses(attr.ctxt as u8).map(|a| gs.regs[a as usize]);
+        let mut strip = Self { attr, regs, ..Self::default() };
+        strip.vertices[..gs.vq_len].copy_from_slice(&gs.vq[..gs.vq_len]);
+        strip
+    }
+
+    /// The strip decoded for the renderer: the drawing context (from the
+    /// 19-register snapshot, no full register image), the window-space
+    /// vertices and the bit per drawing kick (bit `i` draws vertices
+    /// `i-2..=i`).
+    pub(super) fn expand(&self) -> (DrawCtx, [Vertex; 7], u8) {
+        let ctx = DrawCtx::from_snapshot(self.attr, &self.regs);
+        let off = XyOffset::from(self.regs[11]);
+        let mut vertices = self.vertices;
+        for v in &mut vertices {
+            v.x -= off.ofx as i32;
+            v.y -= off.ofy as i32;
+        }
+        (ctx, vertices, self.draws)
+    }
+
+    /// Expand on the renderer thread, using the same register decode
+    /// and provoking vertex as individual kicks.
+    pub fn for_each(&self, mut emit: impl FnMut(&Prim)) {
+        let (ctx, vertices, mut draws) = self.expand();
+        let mut p = Prim { kind: PRIM_TRIANGLE_STRIP, nv: 3, v: [Vertex::default(); 3], ctx };
+        while draws != 0 {
+            let end = draws.trailing_zeros() as usize;
+            draws &= draws - 1;
+            p.v.copy_from_slice(&vertices[end-2..=end]);
+            emit(&p);
+        }
+    }
+}
+
 impl DrawCtx {
     /// Snapshot of the registers selected by `attr.ctxt`.
     pub fn from_regs(r: &[u64; NREGS], attr: PrimAttr) -> Self {
@@ -91,6 +146,36 @@ impl DrawCtx {
             colclamp: r[COLCLAMP as usize] & 1 != 0,
             pabe: r[PABE as usize] & 1 != 0,
             scanmsk: r[SCANMSK as usize] as u32 & 3,
+        }
+    }
+
+    /// Snapshot from the 19 registers a [`Strip`] carries (the addresses
+    /// `Strip::start` reads, in that order): the same decode as
+    /// [`DrawCtx::from_regs`] without building a register image.
+    fn from_snapshot(attr: PrimAttr, r: &[u64; 19]) -> Self {
+        let tex0 = Tex0::from(r[0]);
+        let tex1 = Tex1::from(r[1]);
+        let m1 = Miptbp::from(r[2]);
+        let m2 = Miptbp::from(r[3]);
+        Self {
+            attr,
+            tex0,
+            clamp: Clamp::from(r[4]),
+            tex1,
+            mip: tex::mip_bases(&tex0, &tex1, &m1, &m2),
+            scissor: Scissor::from(r[5]),
+            alpha: Alpha::from(r[6]),
+            test: Test::from(r[7]),
+            fba: r[8] & 1 != 0,
+            frame: Frame::from(r[9]),
+            zbuf: Zbuf::from(r[10]),
+            texa: Texa::from(r[12]),
+            fogcol: r[13] as u32 & 0xFF_FFFF,
+            dimx: dimx(r[14]),
+            dthe: r[15] & 1 != 0,
+            colclamp: r[16] & 1 != 0,
+            pabe: r[17] & 1 != 0,
+            scanmsk: r[18] as u32 & 3,
         }
     }
 }
@@ -196,6 +281,101 @@ impl Gs {
                 self.vq_len = 2;
             }
             _ => self.vq_len = 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gs::Gs;
+
+    #[test]
+    fn strip_expand_matches_the_register_image_decode() {
+        for ctxt in [0u8, 1] {
+            let mut gs = Gs::new();
+            gs.write_reg(
+                PRIM,
+                PRIM_TRIANGLE_STRIP as u64 | 1 << 3 | 1 << 4 | 1 << 5 | (ctxt as u64) << 9,
+            );
+            // Distinct values in every register the strip snapshots, so a
+            // swapped slot shows up in the decoded context.
+            gs.write_reg(
+                TEX0_1 + ctxt,
+                400 * 32 | 4 << 14 | 7 << 20 | 6 << 26 | 6 << 30 | 1 << 34 | 2 << 35
+                    | 100 << 37 | 1 << 51 | 1 << 55 | 3 << 56 | 4 << 61,
+            );
+            gs.write_reg(TEX1_1 + ctxt, 1 << 2 | 1 << 5 | 4 << 6 | 1 << 9 | 2 << 19 | 0xFFB << 32);
+            gs.write_reg(MIPTBP1_1 + ctxt, 10 | 1 << 14 | 20 << 20 | 2 << 34 | 30 << 40 | 3 << 54);
+            gs.write_reg(MIPTBP2_1 + ctxt, 40 | 4 << 14 | 50 << 20 | 5 << 34 | 60 << 40 | 6 << 54);
+            gs.write_reg(CLAMP_1 + ctxt, 2 | 3 << 2 | 5 << 4 | 100 << 14 | 7 << 24 | 200 << 34);
+            gs.write_reg(SCISSOR_1 + ctxt, 10 | 600 << 16 | 5 << 32 | 400 << 48);
+            gs.write_reg(ALPHA_1 + ctxt, 1 | 2 << 2 | 3 << 4 | 1 << 6 | 0x80 << 32);
+            gs.write_reg(TEST_1 + ctxt, 1 | 3 << 1 | 0x40 << 4 | 2 << 12 | 1 << 14 | 1 << 16 | 2 << 17);
+            gs.write_reg(FBA_1 + ctxt, 1);
+            gs.write_reg(FRAME_1 + ctxt, 20 | 10 << 16 | 1 << 24 | 0xFF << 32);
+            gs.write_reg(ZBUF_1 + ctxt, 150 | 1 << 24 | 1 << 32);
+            gs.write_reg(XYOFFSET_1 + ctxt, 0x1234 | 0x5678 << 32);
+            gs.write_reg(TEXA, 0x20 | 1 << 15 | 0x40 << 32);
+            gs.write_reg(FOGCOL, 0x12_3456);
+            gs.write_reg(DIMX, 0x7654_3210 | 0xFEDC_BA98 << 32);
+            gs.write_reg(DTHE, 1);
+            gs.write_reg(COLCLAMP, 1);
+            gs.write_reg(PABE, 1);
+            gs.write_reg(SCANMSK, 3);
+            let base = Vertex {
+                x: 0x100,
+                y: -0x80,
+                z: 7,
+                f: 9,
+                rgba: [1, 2, 3, 4],
+                s: 0.5,
+                t: 0.25,
+                q: 2.0,
+                u: 16,
+                v: 32,
+            };
+            gs.vq = [base, Vertex { x: 0x200, y: 0x40, ..base }, Vertex { x: 0x300, y: 0x180, ..base }];
+            gs.vq_len = 3;
+            let mut strip = Strip::start(&gs);
+            for (i, v) in strip.vertices.iter_mut().enumerate().skip(3) {
+                *v = Vertex { x: 0x400 + 16 * i as i32, y: 0x500 - 16 * i as i32, z: i as u32, ..base };
+            }
+            strip.draws = 0b111_1100;
+            let (ctx, vertices, draws) = strip.expand();
+            let mut image = [0u64; NREGS];
+            for (addr, value) in Strip::addresses(ctxt).into_iter().zip(strip.regs) {
+                image[addr as usize] = value;
+            }
+            assert_eq!(ctx, DrawCtx::from_regs(&image, gs.attr()));
+            let off = XyOffset::from(gs.regs[XYOFFSET_1 as usize + ctxt as usize]);
+            for (i, v) in vertices.iter().enumerate() {
+                let want = &strip.vertices[i];
+                assert_eq!(
+                    (v.x, v.y),
+                    (want.x - off.ofx as i32, want.y - off.ofy as i32),
+                    "vertex {i}"
+                );
+                assert_eq!((v.z, v.f, v.rgba, v.s, v.t, v.q, v.u, v.v),
+                           (want.z, want.f, want.rgba, want.s, want.t, want.q, want.u, want.v));
+            }
+            assert_eq!(draws, strip.draws);
+            // for_each emits exactly the drawing kicks from the same context.
+            let mut emitted = Vec::new();
+            strip.for_each(|p| emitted.push(*p));
+            let mut d = strip.draws;
+            let mut n = 0;
+            while d != 0 {
+                let end = d.trailing_zeros() as usize;
+                d &= d - 1;
+                let p = &emitted[n];
+                assert_eq!((p.kind, p.nv), (PRIM_TRIANGLE_STRIP, 3));
+                assert_eq!(p.ctx, ctx);
+                assert_eq!(&p.v[..], &vertices[end - 2..=end]);
+                n += 1;
+            }
+            assert_eq!(n, 5);
+            assert_eq!(n, emitted.len());
         }
     }
 }

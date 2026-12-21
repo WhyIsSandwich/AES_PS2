@@ -2234,6 +2234,29 @@ fn erl_makes_kuseg_unmapped() {
 // ---------------------------------------------------------------- level 2
 
 #[test]
+fn native_budget_observes_cycle_counter_deadlines_and_modes() {
+    let mut m = M::new();
+    m.ee.perf = [0x8008_003e, 0x7fff_fffc, 9];
+    assert_eq!(m.ee.block_budget(false,false,100),4);
+    assert_eq!(m.ee.native_cp0(reg::PERF,1,3),Some(0x7fff_ffff));
+    assert_eq!(m.ee.native_cp0(reg::PERF,3,3),Some(9));
+    m.ee.retire_block(4,0x8000_0040);
+    assert_eq!(m.ee.perf[1],0x8000_0000);
+    assert_eq!(m.ee.block_budget(false,false,100),0);
+    m.x(NOP);
+    assert_eq!(m.ee.pc,VEC_BASE+VEC_COUNTER);
+
+    let mut m = M::new();
+    m.ee.perf = [pccr::CTE | pccr::K1 | 1 << pccr::EVENT1_SHIFT, 0, u32::MAX];
+    assert_eq!(m.ee.block_budget(false,false,100),100);
+    assert_eq!(m.ee.native_cp0(reg::PERF,3,3),Some(2));
+    m.ee.perf[0] = pccr::CTE | pccr::K0 | (12 << pccr::EVENT0_SHIFT);
+    assert_eq!(m.ee.block_budget(false,false,100),0);
+    m.ee.perf[0] = pccr::CTE | pccr::U0 | (12 << pccr::EVENT0_SHIFT);
+    assert_eq!(m.ee.block_budget(false,false,100),100);
+}
+
+#[test]
 fn performance_counter_overflow_is_a_level_two_exception() {
     let mut m = M::new();
     m.ee.perf[0] = pccr::CTE | pccr::K0 | 1 << pccr::EVENT0_SHIFT; // cycles in kernel
@@ -2306,6 +2329,20 @@ fn debug_registers_are_storage() {
 }
 
 // ---------------------------------------------------------------- COP2 / BC0
+
+#[test]
+fn stalled_vu_interlock_respects_counter_deadline() {
+    let mut m = M::new();
+    m.bus.busy = 1;
+    m.ee.perf = [0x8008_003e, 0x7fff_ff80, 9];
+    let op = decode(cop2(1, T0, 3, 1));
+    let end = m.ee.cycles + 1024;
+    assert_eq!(m.ee.execute_until(&mut m.bus, &op, end), 128);
+    assert_eq!(m.ee.pc, CODE);
+    assert_eq!(m.ee.perf[1], 0x8000_0000);
+    m.x(NOP);
+    assert_eq!(m.ee.pc, VEC_BASE + VEC_COUNTER);
+}
 
 #[test]
 fn cop2_transfers_and_interlock() {
