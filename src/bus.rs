@@ -540,6 +540,13 @@ impl Bus {
         }
     }
 
+    /// Lets BUSCLK time pass for the IPU's colour conversion.
+    pub(crate) fn ipu_tick(&mut self, busclk: u64) {
+        if self.ipu.tick(busclk) {
+            self.intc.raise(intc::INT_IPU);
+        }
+    }
+
     pub(crate) fn ipu_pop(&mut self) -> Option<u128> {
         let (q, irq) = self.ipu.pop();
         if irq {

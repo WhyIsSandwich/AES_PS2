@@ -11,6 +11,11 @@ enum ErrCode {
     Invalid,
 }
 type Result<T> = std::result::Result<T, ErrCode>;
+/// BUSCLK cycles colour conversion takes per macroblock.
+/// Assumption: the IPU's published peak of 150 Mpixel/s is one pixel per
+/// BUSCLK. Final Fantasy X depends on CSC being slower than PATH3: it
+/// restarts CSC into the strip buffer the GIF has just begun to upload.
+pub const CSC_MB_BUSCLK: u64 = 256;
 type Table = &'static [(u16, u8, i16)];
 struct Bits<'a> {
     data: &'a [u8],
@@ -109,6 +114,11 @@ pub struct Ipu {
     busy: bool,
     more_blocks: bool,
     draining: bool,
+    /// BUSCLK cycles available to the CSC in progress.
+    credit: u64,
+    /// Last from-IPU pop found no quadword and the decoder produced none.
+    /// Host-only wake hint; not part of the savestate.
+    stalled: bool,
     dc: [i32; 3],
     threshold: u32,
     palette: [u16; 16],
@@ -128,6 +138,8 @@ impl Ipu {
             busy: false,
             more_blocks: false,
             draining: false,
+            credit: 0,
+            stalled: false,
             threshold: 0,
             palette: [0; 16],
         }
@@ -183,10 +195,16 @@ impl Ipu {
             return false;
         }
         self.input.extend(q.to_le_bytes());
+        self.stalled = false;
         if !self.busy && self.cmd == 0 {
             self.value = self.bits().peek(32).unwrap_or(0)
         }
         self.pump()
+    }
+    /// True when from-IPU DMA already tried and the decoder is waiting
+    /// for more input or a new command. Output still drains normally.
+    pub fn from_waiting(&self) -> bool {
+        self.stalled && self.output.is_empty()
     }
     /// Output quadwords that can leave without the decoder doing anything:
     /// [`Ipu::pop`] runs it only once the output is down to 8 quadwords.
@@ -201,9 +219,24 @@ impl Ipu {
             d.copy_from_slice(&q.to_le_bytes());
         }
     }
+    /// A colour conversion with macroblocks left: it needs time to pass.
+    pub fn converting(&self) -> bool {
+        self.busy && self.cmd >> 28 == 7 && self.cmd & 2047 != 0
+    }
+    /// Lets `busclk` cycles pass; true when the command finished. Time
+    /// spent waiting on a FIFO is not banked beyond one macroblock.
+    pub fn tick(&mut self, busclk: u64) -> bool {
+        if !self.converting() {
+            return false;
+        }
+        self.credit = (self.credit + busclk).min(busclk + CSC_MB_BUSCLK);
+        self.pump()
+    }
     pub fn pop(&mut self) -> (Option<u128>, bool) {
         let q = self.output.pop_front();
-        (q, self.pump())
+        let irq = self.pump();
+        self.stalled = q.is_none() && self.output.is_empty();
+        (q, irq)
     }
     pub fn write(&mut self, index: u32, v: u32) -> bool {
         if index == 1 {
@@ -221,7 +254,9 @@ impl Ipu {
         self.ctrl &= !0xc000;
         self.cmd = v;
         self.busy = true;
+        self.stalled = false;
         self.more_blocks = false;
+        self.credit = 0;
         match v >> 28 {
             0 => {
                 self.input.clear();
@@ -251,7 +286,15 @@ impl Ipu {
         if !self.output.is_empty() && matches!(self.cmd >> 28, 1 | 2 | 7 | 8) {
             return false;
         }
-        match self.run() {
+        let convert = self.converting();
+        if convert && self.credit < CSC_MB_BUSCLK {
+            return false;
+        }
+        let r = self.run();
+        if convert && r.is_ok() {
+            self.credit -= CSC_MB_BUSCLK;
+        }
+        match r {
             Ok(false) => return false,
             Err(More) if self.input.len() < 2048 => return false,
             Err(_) => {
@@ -316,11 +359,15 @@ impl Ipu {
                     self.output.extend(convert(&pixels, cmd, self.threshold));
                     repeat = true
                 } else {
+                    // RAW16 FIFO order is linear: the first sample of each
+                    // eight-pixel group sits in the low 16 bits of the qword.
                     for row in pixels.chunks_exact(8) {
                         self.output.push_back(
                             row.iter()
-                                .rev()
-                                .fold(0u128, |v, &p| v << 16 | p as u16 as u128),
+                                .enumerate()
+                                .fold(0u128, |v, (i, &p)| {
+                                    v | ((p as u16 as u128) << (i * 16))
+                                }),
                         )
                     }
                 }
@@ -411,7 +458,8 @@ impl Ipu {
             self.pos as u32,
             self.threshold,
             self.busy as u32,
-            self.more_blocks as u32,
+            // The CSC time budget shares this word, so the layout is unchanged.
+            self.more_blocks as u32 | (self.credit as u32) << 1,
             self.draining as u32,
         ] {
             w.u32(v)
@@ -439,8 +487,11 @@ impl Ipu {
         self.pos = r.u32()? as usize;
         self.threshold = r.u32()?;
         self.busy = r.u32()? != 0;
-        self.more_blocks = r.u32()? != 0;
+        let v = r.u32()?;
+        self.more_blocks = v & 1 != 0;
+        self.credit = (v >> 1) as u64;
         self.draining = r.u32()? != 0;
+        self.stalled = false;
         for v in &mut self.dc {
             *v = r.u32()? as i32;
             if !(-2048..=2047).contains(v) {
