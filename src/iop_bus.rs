@@ -67,6 +67,8 @@ pub const IOP_INT_SIO2: u32 = 17;
 
 /// Words of one SPU2 auto-DMA input block (256 left + 256 right samples).
 pub const ADMA_BLOCK_WORDS: u32 = 256;
+/// IOP cycles per 16-bit sample of a manual SPU2 DMA (PCSX2's rate).
+pub const SPU_DMA_CYCLES_PER_HALF: u64 = 4;
 
 pub const IOP_CH_SIF2: usize = 2;
 pub const IOP_CH_CDVD: usize = 3;
@@ -166,6 +168,10 @@ pub trait IopSide: Send {
     fn hblank(&mut self) {}
     fn save(&self, w: &mut Writer);
     fn load(&mut self, r: &mut Reader) -> Result<(), String>;
+    /// Savestates from before manual SPU2 DMA timing. Default: same as [`Self::load`].
+    fn load_legacy(&mut self, r: &mut Reader) -> Result<(), String> {
+        self.load(r)
+    }
     fn clone_box(&self) -> Box<dyn IopSide>;
     fn report(&self) -> String;
     /// The real IOP, when this side is one (BIOS mode, tracing).
@@ -380,6 +386,8 @@ pub struct IopHw {
     /// SPU2 interrupt line level last seen (the INTC latches rising
     /// edges).
     spu2_line: bool,
+    /// IOP cycle at which a manual SPU2 DMA finishes. 0 = none pending.
+    spu_dma_due: [u64; 2],
 }
 
 /// The SPU2 inside [`IopHw`]: cloned through its savestate (the SPU2
@@ -421,6 +429,7 @@ impl IopHw {
             spu2: SpuSlot(Spu2::new()),
             now: 0,
             spu2_line: false,
+            spu_dma_due: [0; 2],
         }
     }
 
@@ -519,6 +528,7 @@ impl IopHw {
                 }
                 if let Some((c, r)) = IopDma::ch_of(a) {
                     self.dma_busy = true;
+                    let mut cancel = false;
                     let ch = &mut self.dma.ch[c];
                     match r {
                         0x0 => ch.madr = v & 0xFF_FFFF,
@@ -531,9 +541,17 @@ impl IopHw {
                                 ch.words_left = 0;
                                 ch.end = false;
                                 self.dma_busy = true;
+                            } else if was
+                                && v & IOP_CHCR_START == 0
+                                && (c == IOP_CH_SPU0 || c == IOP_CH_SPU1)
+                            {
+                                cancel = true;
                             }
                         }
                         _ => ch.tadr = v & 0xFF_FFFF,
+                    }
+                    if cancel {
+                        self.cancel_spu_dma(c);
                     }
                     return;
                 }
@@ -667,7 +685,7 @@ impl IopHw {
         // A stalled SIF1 receiver has already drained its FIFO. Only the EE
         // can refill it. Resume when a new word arrives, without rescanning
         // all DMA channels after every IOP instruction in the meantime.
-        if !self.dma_busy && (ctx.sif.fifo1.is_empty()
+        if !self.dma_busy && !self.spu_dma_ready() && (ctx.sif.fifo1.is_empty()
             || self.dma.ch[IOP_CH_SIF1].chcr & IOP_CHCR_START == 0) {
             return;
         }
@@ -767,14 +785,45 @@ impl IopHw {
         true
     }
 
-    /// RAM <-> SPU2 (channels 4 / 7). Assumption: the whole transfer
-    /// happens at the start (no pacing by the SPU2's FIFO), except writes
-    /// while the core's auto-DMA is on: the SPU2 takes those one input
-    /// block (512 halfwords) at a time, when its input buffer has room
-    /// ([`Spu2::adma_wants_data`]); the channel completes with the last.
+    /// True when a manual SPU2 DMA has reached its finish cycle.
+    pub(crate) fn spu_dma_ready(&self) -> bool {
+        self.spu_dma_due.iter().any(|&due| due != 0 && self.now >= due)
+    }
+
+    /// Earliest finish cycle of a pending manual SPU2 DMA.
+    pub(crate) fn next_spu_dma_due(&self) -> Option<u64> {
+        self.spu_dma_due.iter().copied().filter(|&due| due != 0).min()
+    }
+
+    fn spu_core(c: usize) -> usize {
+        usize::from(c == IOP_CH_SPU1)
+    }
+
+    /// Drops a manual transfer whose start bit was cleared. No interrupt.
+    fn cancel_spu_dma(&mut self, c: usize) {
+        let core = Self::spu_core(c);
+        if self.spu_dma_due[core] != 0 {
+            self.spu_dma_due[core] = 0;
+            self.spu2.0.set_manual_dma(core, false, false);
+        }
+    }
+
+    /// RAM <-> SPU2 (channels 4 / 7). A manual transfer copies its samples
+    /// at the start, then stays busy for 4 IOP cycles per halfword. Writes
+    /// while the core's auto-DMA is on stay paced by the input buffer: the
+    /// SPU2 takes those one block (512 halfwords) at a time, when it has
+    /// room ([`Spu2::adma_wants_data`]); the channel completes with the last.
     fn spu2_dma(&mut self, c: usize) -> bool {
+        let core = Self::spu_core(c);
+        if self.spu_dma_due[core] != 0 {
+            if self.now < self.spu_dma_due[core] {
+                return false;
+            }
+            self.spu_dma_due[core] = 0;
+            self.spu2.0.set_manual_dma(core, false, true);
+            return true;
+        }
         self.dma_begin(c);
-        let core = if c == IOP_CH_SPU0 { 0 } else { 1 };
         if self.dma.ch[c].chcr & 1 != 0 && self.spu2.0.adma_on(core) {
             while self.dma.ch[c].words_left > 0 && self.spu2.0.adma_wants_data(core) {
                 let n = self.dma.ch[c].words_left.min(ADMA_BLOCK_WORDS);
@@ -813,7 +862,14 @@ impl IopHw {
         let ch = &mut self.dma.ch[c];
         ch.madr = (madr + 4 * n as u32) & 0xFF_FFFF;
         ch.words_left = 0;
-        true
+        if n == 0 {
+            self.spu2.0.set_manual_dma(core, false, true);
+            return true;
+        }
+        let halfwords = (n as u64) * 2;
+        self.spu_dma_due[core] = self.now + halfwords * SPU_DMA_CYCLES_PER_HALF;
+        self.spu2.0.set_manual_dma(core, true, false);
+        false
     }
 
     /// RAM -> SIO2 (channel 11): the bytes to send, all at once.
@@ -1133,9 +1189,16 @@ impl IopHw {
         self.spu2.0.save(w);
         w.u64(self.now);
         w.bool(self.spu2_line);
+        w.u64(self.spu_dma_due[0]);
+        w.u64(self.spu_dma_due[1]);
     }
 
     pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
+        self.load_timed(r, true)
+    }
+
+    /// `timed` is false for savestates written before manual SPU2 DMA was paced.
+    pub fn load_timed(&mut self, r: &mut Reader, timed: bool) -> Result<(), String> {
         r.bytes_into(&mut self.ram)?;
         r.bytes_into(&mut self.spad)?;
         self.intc.stat = r.u32()?;
@@ -1177,6 +1240,11 @@ impl IopHw {
         self.spu2.0.load(r)?;
         self.now = r.u64()?;
         self.spu2_line = r.bool()?;
+        if timed {
+            self.spu_dma_due = [r.u64()?, r.u64()?];
+        } else {
+            self.spu_dma_due = [0; 2];
+        }
         Ok(())
     }
 }
@@ -1296,6 +1364,10 @@ impl RealIop {
     #[inline]
     pub(crate) fn block(&mut self, until: u64, ctx: &IopCtx) -> bool {
         if self.hw.dma_busy || self.hw.intc.pending() { return false; }
+        let until = match self.hw.next_spu_dma_due() {
+            Some(due) => until.min(due),
+            None => until,
+        };
         if self.jit.iop_run(&mut self.cpu, &mut self.hw.ram, ctx.rom, until) {
             self.hw.now = self.cpu.cycles - 1;
             return true;
@@ -1332,6 +1404,9 @@ impl RealIop {
             return 0;
         }
         let mut left=h.spu2.0.to_sample();
+        if let Some(due) = h.next_spu_dma_due() {
+            left = left.min(due.saturating_sub(self.cpu.cycles));
+        }
         for (n,t) in h.timers.iter().enumerate() {
             if t.mode & (TM_IRQ_TARGET|TM_IRQ_OVF)==0 {continue;}
             let Some((div,mul))=t.source(n) else {continue};
@@ -1404,6 +1479,7 @@ impl IopSide for RealIop {
         if std::mem::take(&mut ctx.sif.sbus_to_iop) {
             self.hw.intc.raise(IOP_INT_SBUS);
         }
+        self.hw.now = self.cpu.cycles;
         self.hw.dma_run(ctx);
         // dma_run drains every ready channel. A pending transfer can
         // progress again only on FIFO/device activity or register writes.
@@ -1411,6 +1487,11 @@ impl IopSide for RealIop {
         let mut stalled = std::mem::take(&mut self.hw.dma_busy);
         let start = self.cpu.cycles;
         while self.cpu.cycles < until {
+            self.hw.now = self.cpu.cycles;
+            if self.hw.spu_dma_ready() {
+                self.hw.dma_run(ctx);
+                stalled = std::mem::take(&mut self.hw.dma_busy);
+            }
             #[cfg(target_arch = "x86_64")]
             if self.block(until, ctx) { continue; }
             self.hw.now = self.cpu.cycles;
@@ -1418,7 +1499,8 @@ impl IopSide for RealIop {
                 hw: &mut self.hw,
                 ctx,
             });
-            if self.hw.dma_busy {
+            self.hw.now = self.cpu.cycles;
+            if self.hw.dma_busy || self.hw.spu_dma_ready() {
                 self.hw.dma_run(ctx);
                 stalled = std::mem::take(&mut self.hw.dma_busy);
             }
@@ -1457,6 +1539,11 @@ impl IopSide for RealIop {
     fn load(&mut self, r: &mut Reader) -> Result<(), String> {
         self.cpu.load(r)?;
         self.hw.load(r)
+    }
+
+    fn load_legacy(&mut self, r: &mut Reader) -> Result<(), String> {
+        self.cpu.load(r)?;
+        self.hw.load_timed(r, false)
     }
 
     fn clone_box(&self) -> Box<dyn IopSide> {
@@ -1725,6 +1812,11 @@ mod device_tests {
             v.write32(0x1F80_10C8, IOP_CHCR_START | 0x201);
         });
         r.run_dma();
+        assert_ne!(r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0, "still in flight");
+        assert_eq!(r.hw.dma.dicr & 1 << (24 + IOP_CH_SPU0), 0);
+        // 64 words = 128 halfwords, 4 cycles each.
+        r.hw.now += 512;
+        r.run_dma();
         assert_eq!(r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0);
         assert_eq!(r.hw.dma.ch[IOP_CH_SPU0].madr, 0x5000 + 4 * 64);
         assert_ne!(r.hw.dma.dicr & 1 << (24 + IOP_CH_SPU0), 0);
@@ -1753,6 +1845,9 @@ mod device_tests {
             v.write32(0x1F80_1504, 0x0001_0010);
             v.write32(0x1F80_1508, IOP_CHCR_START | 0x201);
         });
+        r.run_dma();
+        // 16 words = 32 halfwords, 4 cycles each.
+        r.hw.now += 128;
         r.run_dma();
         assert_ne!(r.hw.dma.dicr & 1 << (24 + IOP_CH_SPU0), 0);
         assert_ne!(r.hw.dma.dicr2 & 1 << (24 + IOP_CH_SPU1 - 7), 0);
@@ -1799,6 +1894,8 @@ mod device_tests {
             v.write16(0x1F80_150A, (IOP_CHCR_START >> 16) as u16);
         });
         assert_eq!(r.hw.dma.ch[IOP_CH_SPU1].chcr, IOP_CHCR_START | 0x201);
+        r.run_dma();
+        r.hw.now += 512;
         r.run_dma();
         assert_eq!(r.hw.dma.ch[IOP_CH_SPU1].chcr & IOP_CHCR_START, 0);
         assert_eq!(r.hw.dma.ch[IOP_CH_SPU1].madr, 0x5000 + 4 * 64);
@@ -1850,6 +1947,82 @@ mod device_tests {
         assert_eq!(r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0);
         assert_eq!(r.hw.dma.ch[IOP_CH_SPU0].madr, 0x5000 + 4 * 1024);
         assert_ne!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+    }
+
+    #[test]
+    fn manual_spu_dma_finishes_on_its_cycle() {
+        let mut r = Rig::new();
+        r.with(|v| {
+            v.write32(IOP_DICR, 1 << 23 | 1 << (16 + IOP_CH_SPU0));
+            v.write32(0x1F80_10C0, 0x5000);
+            v.write32(0x1F80_10C4, 0x0001_0010);
+            v.write32(0x1F80_10C8, IOP_CHCR_START | 0x201);
+        });
+        r.run_dma();
+        let due = r.hw.now + 128;
+        assert_eq!(r.hw.spu2.0.read16(0x344) & 0x480, 0x400, "bit 10 while busy");
+        r.hw.now = due - 1;
+        r.run_dma();
+        assert_ne!(r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0);
+        assert_eq!(r.hw.dma.dicr & 1 << (24 + IOP_CH_SPU0), 0);
+        assert_eq!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+        r.hw.now = due;
+        r.run_dma();
+        assert_eq!(r.hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0);
+        assert_ne!(r.hw.dma.dicr & 1 << (24 + IOP_CH_SPU0), 0);
+        assert_ne!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+        assert_eq!(r.hw.spu2.0.read16(0x344) & 0x480, 0x80, "bit 7 when done");
+    }
+
+    #[test]
+    fn clearing_spu_dma_start_raises_no_interrupt() {
+        let mut r = Rig::new();
+        r.with(|v| {
+            v.write32(IOP_DICR, 1 << 23 | 1 << (16 + IOP_CH_SPU0));
+            v.write32(0x1F80_10C0, 0x5000);
+            v.write32(0x1F80_10C4, 0x0001_0010);
+            v.write32(0x1F80_10C8, IOP_CHCR_START | 0x201);
+        });
+        r.run_dma();
+        r.with(|v| v.write32(0x1F80_10C8, 0x201));
+        r.hw.now += 128;
+        r.run_dma();
+        assert_eq!(r.hw.dma.dicr & 1 << (24 + IOP_CH_SPU0), 0);
+        assert_eq!(r.hw.intc.stat & 1 << IOP_INT_DMA, 0);
+        assert_eq!(r.hw.next_spu_dma_due(), None);
+    }
+
+    #[test]
+    fn pending_spu_dma_survives_a_savestate() {
+        let mut r = Rig::new();
+        r.with(|v| {
+            v.write32(0x1F80_10C0, 0x5000);
+            v.write32(0x1F80_10C4, 0x0001_0010);
+            v.write32(0x1F80_10C8, IOP_CHCR_START | 0x201);
+        });
+        r.run_dma();
+        let due = r.hw.next_spu_dma_due().expect("transfer scheduled");
+        let mut w = Writer::new();
+        r.hw.save(&mut w);
+        let mut hw = IopHw::new();
+        hw.load(&mut Reader::new(&w.buf)).unwrap();
+        assert_eq!(hw.next_spu_dma_due(), Some(due));
+        assert_ne!(hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0);
+        hw.now = due;
+        let mut sif = Sif::new();
+        let mut pads = [Pad::new(), Pad::new()];
+        let mut ctx = IopCtx {
+            ee_ram: &[],
+            sif: &mut sif,
+            rom: &[],
+            rom1: &[],
+            rom2: &[],
+            cdvd: None,
+            disc: None,
+            pads: &mut pads,
+        };
+        hw.dma_run(&mut ctx);
+        assert_eq!(hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0);
     }
 
     #[test]

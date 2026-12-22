@@ -24,7 +24,7 @@ use unit::Core;
 pub const CYCLES_PER_SAMPLE: u64 = 768;
 
 const MAGIC: &[u8] = b"AP2SPU2";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 const VOL_BASE: u32 = 0x760;
 const VOL_STRIDE: u32 = 0x28;
@@ -118,6 +118,11 @@ impl Spu2 {
         self.cores[core & 1].adma_on()
     }
 
+    /// STATX bits for a manual DMA: in flight, finished, or cancelled.
+    pub fn set_manual_dma(&mut self, core: usize, busy: bool, done: bool) {
+        self.cores[core & 1].set_manual_dma(busy, done);
+    }
+
     /// True while the core's auto-DMA input wants another 512-halfword
     /// block (a free input half-buffer and less than one block queued). The
     /// DMA side can pace auto-DMA transfers on it.
@@ -193,7 +198,7 @@ impl Spu2 {
             return Err("spu2: not an SPU2 state".into());
         }
         let ver = r.u32().map_err(e)?;
-        if ver != VERSION {
+        if ver != 1 && ver != VERSION {
             return Err(format!("spu2: state version {ver}, expected {VERSION}"));
         }
         let mut next = Spu2::new();
@@ -205,6 +210,9 @@ impl Spu2 {
         }
         for c in next.cores.iter_mut() {
             c.load(r)?;
+            if ver >= 2 {
+                c.load_dma(r)?;
+            }
         }
         r.u16s_into(&mut next.shared).map_err(e)?;
         next.cycles = r.u64().map_err(e)?;

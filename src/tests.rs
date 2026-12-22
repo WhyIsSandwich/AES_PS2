@@ -382,6 +382,52 @@ fn video_setup_reports_completion_after_command() {
     assert_eq!(b.read16(0x1A00_0006) & 4, 4);
 }
 
+/// DMA with the IPU's conversion time passing between `step`-slot calls.
+fn run_ipu_dma(b: &mut Bus, s: &mut [u8], step: u64) -> u64 {
+    let mut moved = 0;
+    loop {
+        let n = b.dma_run(s, step);
+        moved += n;
+        if n == 0 {
+            if !b.ipu.converting() {
+                return moved;
+            }
+            b.ipu_tick(crate::ipu::CSC_MB_BUSCLK);
+            let n = b.dma_run(s, step);
+            if n == 0 {
+                return moved;
+            }
+            moved += n;
+        }
+    }
+}
+
+/// Final Fantasy X restarts CSC into the strip its PATH3 upload has just
+/// begun to read; conversion must not outrun the upload.
+#[test]
+fn ipu_csc_takes_time_per_macroblock() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    b.write32(IPU_CMD, 0x7000_0002);
+    for (c, a, n) in [(CH_IPU_TO, 0x1000, 48), (CH_IPU_FROM, 0x2000, 128)] {
+        b.dmac.write(CH_BASE[c] + MADR, a);
+        b.dmac.write(CH_BASE[c] + QWC, n);
+        start(&mut b, c, 0);
+    }
+    run_dma(&mut b, &mut s);
+    b.ipu_tick(crate::ipu::CSC_MB_BUSCLK - 1);
+    run_dma(&mut b, &mut s);
+    assert_eq!(b.dmac.ch[CH_IPU_FROM].madr, 0x2000);
+    b.ipu_tick(1);
+    run_dma(&mut b, &mut s);
+    assert_eq!(b.dmac.ch[CH_IPU_FROM].madr, 0x2400);
+    assert_ne!(b.read32(IPU_CMD + 16) >> 31, 0);
+    b.ipu_tick(crate::ipu::CSC_MB_BUSCLK);
+    run_dma(&mut b, &mut s);
+    assert!(!b.dmac.ch[CH_IPU_FROM].running());
+    assert_eq!(b.read32(IPU_CMD + 16) >> 31, 0);
+}
+
 #[test]
 fn ipu_csc_runs_both_dma_channels_and_raises_irq() {
     let mut b = dma_bus();
@@ -395,7 +441,7 @@ fn ipu_csc_runs_both_dma_channels_and_raises_irq() {
         b.dmac.write(CH_BASE[c] + QWC, n);
         start(&mut b, c, 0);
     }
-    assert_eq!(run_dma(&mut b, &mut s), 88);
+    assert_eq!(run_ipu_dma(&mut b, &mut s, 10_000), 88);
     assert!(b.ram[0x2000..0x2400].chunks_exact(4).all(|p| p == [255, 255, 255, 128]));
     assert_ne!(b.intc.stat & (1 << INT_IPU), 0);
     assert_eq!(b.read32(IPU_CMD + 16) >> 31, 0);
@@ -420,11 +466,7 @@ fn ipu_output_in_bulk_matches_single_quadwords() {
             b.dmac.write(CH_BASE[c] + QWC, n);
             start(&mut b, c, 0);
         }
-        let moved = if single {
-            std::iter::from_fn(|| Some(b.dma_run(&mut s, 1)).filter(|&n| n != 0)).sum()
-        } else {
-            run_dma(&mut b, &mut s)
-        };
+        let moved = run_ipu_dma(&mut b, &mut s, if single { 1 } else { 10_000 });
         let ch = &b.dmac.ch[CH_IPU_FROM];
         let regs = (ch.chcr, ch.madr, ch.qwc, b.dmac.stat, b.intc.stat);
         let ctrl = b.read32(IPU_CMD + 16);
@@ -450,6 +492,51 @@ fn ipu_intra_macroblock_survives_mid_decode_snapshot() {
         assert_eq!(p.bus.read128(IPU_OUT_FIFO), 0x0080_0080_0080_0080_0080_0080_0080_0080);
     }
     assert_eq!(p.bus.read32(IPU_CMD + 16) & 0x8000_ff00, 0xbf00);
+}
+
+fn ipu_fifo_bits(bits: u64, n: u32) -> u128 {
+    let mut q = 0u128;
+    for i in 0..n {
+        let bit = ((bits >> (n - 1 - i)) & 1) as u128;
+        q |= bit << (8 * (i / 8) + (7 - i % 8));
+    }
+    q
+}
+
+#[test]
+fn ipu_bdec_raw16_packs_the_first_sample_in_the_low_halfword() {
+    let mut p = Ps2::new();
+    // Intra BDEC, Q=8, DC reset. Y0 is DC 128 plus a +1 AC so the first
+    // row is not uniform; the other blocks are DC 128 + EOB.
+    p.bus.write32(IPU_CMD, 0x2c08_0000);
+    // Y0: luma DC size 0 (100), AC run 0 / +1 (110), EOB (10).
+    // Y1-Y3: 10010. Cb/Cr: 0010.
+    let bits = 0b10011010_10010_10010_10010_0010_0010u64;
+    p.bus.write128(IPU_IN_FIFO, ipu_fifo_bits(bits, 31));
+    let q0 = p.bus.read128(IPU_OUT_FIFO);
+    assert_eq!(q0 as u16, 131, "sample 0 sits in the low halfword");
+    assert_eq!((q0 >> 112) as u16, 125, "sample 7 sits in the high halfword");
+    let q1 = p.bus.read128(IPU_OUT_FIFO);
+    assert_eq!(q1 as u16, 0x0080, "right-hand 8x8 stays at DC 128");
+    assert_eq!((q1 >> 112) as u16, 0x0080);
+}
+
+#[test]
+fn ipu_csc_rgb32_keeps_a_dark_pixel_beside_white() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    b.ram[0x1000..0x1100].fill(235);
+    b.ram[0x1000] = 16;
+    b.ram[0x1100..0x1180].fill(128);
+    b.write32(IPU_CMD, 0x7000_0001);
+    for (c, a, n) in [(CH_IPU_TO, 0x1000, 24), (CH_IPU_FROM, 0x2000, 64)] {
+        b.dmac.write(CH_BASE[c] + MADR, a);
+        b.dmac.write(CH_BASE[c] + QWC, n);
+        start(&mut b, c, 0);
+    }
+    assert_eq!(run_ipu_dma(&mut b, &mut s, 10_000), 88);
+    assert_eq!(&b.ram[0x2000..0x2004], &[0, 0, 0, 128]);
+    assert_eq!(&b.ram[0x2004..0x2008], &[255, 255, 255, 128]);
 }
 
 #[test]
@@ -510,6 +597,39 @@ fn normal_mode_moves_qwc_quadwords_and_sets_cis() {
     assert_eq!((ch.qwc, ch.madr, ch.sadr), (0, 0x1030, 0x130));
     assert!(!ch.running());
     assert_eq!(b.dmac.stat & STAT_CIS, 1 << CH_SPR_TO);
+}
+
+#[test]
+fn busy_tospr_kick_finishes_the_live_copy_then_starts_the_next() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    for i in 0..4 {
+        put_qw(&mut b.ram, 0x1000 + 16 * i, data(10 * i));
+        put_qw(&mut b.ram, 0x2000 + 16 * i, data(100 + 10 * i));
+    }
+    b.dmac.write(CH_BASE[CH_SPR_TO] + MADR, 0x1000);
+    b.dmac.write(CH_BASE[CH_SPR_TO] + QWC, 4);
+    b.dmac.write(CH_BASE[CH_SPR_TO] + SADR, 0x100);
+    start(&mut b, CH_SPR_TO, 0);
+    assert_eq!(b.dma_run(&mut s, 1), 1);
+    assert!(b.dmac.ch[CH_SPR_TO].running());
+    b.dmac.write(CH_BASE[CH_SPR_TO] + MADR, 0x2000);
+    b.dmac.write(CH_BASE[CH_SPR_TO] + QWC, 2);
+    b.dmac.write(CH_BASE[CH_SPR_TO] + SADR, 0x200);
+    start(&mut b, CH_SPR_TO, 0);
+    assert_eq!(b.dmac.ch[CH_SPR_TO].madr, 0x1010, "live MADR stays on the first copy");
+    // The queued program survives a savestate.
+    let mut w = aruan_snap::Writer::new();
+    b.dmac.save(&mut w);
+    b.dmac = Default::default();
+    b.dmac.load(&mut aruan_snap::Reader::new(&w.buf)).unwrap();
+    assert_eq!(run_dma(&mut b, &mut s), 5);
+    for i in 0..4 {
+        assert_eq!(get_qw(&s, 0x100 + 16 * i), data(10 * i));
+    }
+    assert_eq!(get_qw(&s, 0x200), data(100));
+    assert_eq!(get_qw(&s, 0x210), data(110));
+    assert!(!b.dmac.ch[CH_SPR_TO].running());
 }
 
 #[test]
@@ -2460,14 +2580,14 @@ fn savestate_round_trip_continues_frame_for_frame() {
 fn state_preserves_a_pending_sif_reply_and_reads_legacy_states() {
     let mut p = Ps2::new();
     let legacy = p.save_state();
-    assert_eq!(&legacy[8..12], &4u32.to_le_bytes());
+    assert_eq!(&legacy[8..12], &6u32.to_le_bytes());
     let line = 0x9000;
     let b = &mut p.bus;
     b.dcache.cache_op(0x18, line, &mut b.ram);
     b.ram.write_span(line as usize, 16).fill(0x11);
     assert!(b.dcache.sif0(line, &[0x22; 16], &b.ram));
     let state = p.save_state();
-    assert_eq!(&state[8..12], &5u32.to_le_bytes());
+    assert_eq!(&state[8..12], &6u32.to_le_bytes());
     let mut restored = Ps2::new();
     assert!(restored.load_state(&state[..state.len() - 1]).is_err());
     restored.load_state(&state).unwrap();

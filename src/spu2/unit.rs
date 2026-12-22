@@ -103,6 +103,10 @@ pub(super) struct Core {
     in_pos: u32,
     /// The input half not being played has been consumed (free to fill).
     in_free: bool,
+    /// A manual DMA is in flight: STATX bit 10 set, bit 7 clear.
+    dma_busy: bool,
+    /// The last manual DMA finished: STATX bit 7 stays set until the next one.
+    dma_done: bool,
 }
 
 impl Core {
@@ -123,7 +127,15 @@ impl Core {
             adma: VecDeque::new(),
             in_pos: 0,
             in_free: true,
+            dma_busy: false,
+            dma_done: false,
         }
+    }
+
+    /// Marks a manual DMA in flight, finished, or cancelled.
+    pub(super) fn set_manual_dma(&mut self, busy: bool, done: bool) {
+        self.dma_busy = busy;
+        self.dma_done = done && !busy;
     }
 
     #[inline]
@@ -198,12 +210,19 @@ impl Core {
         }
     }
 
-    /// Assumption (SPU2): the PS1 status layout. Transfers complete at once,
-    /// so the busy / request bits read idle; bit 6 = this core's IRQ flag,
-    /// bits 5-0 = ATTR bits 5-0, bit 7 = ATTR bit 5.
+    /// Assumption (SPU2): the PS1 status layout. Bit 6 = this core's IRQ flag,
+    /// bits 5-0 = ATTR bits 5-0, bit 7 = ATTR bit 5 while no manual DMA has
+    /// run. A manual transfer sets bit 10 and clears bit 7; finishing it
+    /// sets bit 7 and clears bit 10. libsd waits on both bits.
     fn statx(&self, mem: &SoundMem) -> u16 {
         let a = self.attr();
-        (a & 0x3F) | (mem.irq_flag[self.idx] as u16) << 6 | ((a >> 5) & 1) << 7
+        let mut s = (a & 0x3F) | (mem.irq_flag[self.idx] as u16) << 6 | ((a >> 5) & 1) << 7;
+        if self.dma_busy {
+            s = (s | 0x400) & !0x80;
+        } else if self.dma_done {
+            s = (s | 0x80) & !0x400;
+        }
+        s
     }
 
     pub fn write(&mut self, off: u32, v: u16, mem: &mut SoundMem) {
@@ -478,6 +497,8 @@ impl Core {
         w.u16s(&q);
         w.u32(self.in_pos);
         w.bool(self.in_free);
+        w.bool(self.dma_busy);
+        w.bool(self.dma_done);
     }
 
     pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
@@ -508,6 +529,13 @@ impl Core {
             return Err("spu2 core: bad input position".into());
         }
         self.in_free = r.bool().map_err(e)?;
+        Ok(())
+    }
+
+    pub fn load_dma(&mut self, r: &mut Reader) -> Result<(), String> {
+        let e = |x: String| format!("spu2 core: {x}");
+        self.dma_busy = r.bool().map_err(e)?;
+        self.dma_done = r.bool().map_err(e)?;
         Ok(())
     }
 }

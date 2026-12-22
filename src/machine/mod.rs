@@ -74,6 +74,8 @@ pub const IOP_DIV: u64 = 8;
 /// unit up to date, and cuts the EE's native runs). A shorter interval
 /// stays in force wherever a device needs it (the VIF1 FIFO deadline).
 pub const QUANTUM: u64 = 1024;
+/// DMA slots per turn while the IPU converts colours.
+const IPU_STEP_SLOTS: u64 = 32;
 /// The interval for a machine running the real BIOS. With 1024 its boot
 /// stalls before the logo (measured, SCPH-39001: the EE and the IOP both
 /// end up in their idle loops and never get further); with 128 it boots
@@ -115,7 +117,10 @@ const STATE_MAGIC: &[u8; 8] = b"APS2ST01";
 /// 2: the RDRAM controller, CDVD, SIO2 and SPU2 joined the state.
 /// 5: dirty EE lines can hold a different SIF0 reply in main memory.
 /// Version 4 had only the EE view, so it starts with no lines tracked.
-const STATE_VERSION: u32 = 5;
+/// 6: manual SPU2 DMA finish cycles.
+const STATE_VERSION: u32 = 6;
+/// Savestates before manual SPU2 DMA timing. Version 5 also stored dirty lines.
+const STATE_VERSION_LINES: u32 = 5;
 
 /// Host time per block, for the front end's Auto resolution logic.
 /// Every field is nanoseconds except `frames`.
@@ -1154,7 +1159,7 @@ impl Ps2 {
         let vu_visible = b.vu1.running()
             && b.intc.mask & ((1 << intc::INT_VU1) | (1 << intc::INT_GS)) != 0;
         if limit <= end || end.saturating_sub(now) != self.quantum()
-            || b.vu0.running() || vu_visible || b.dma_requests() != 0
+            || b.vu0.running() || vu_visible || b.dma_requests() != 0 || b.ipu.converting()
             || !b.vif0.no_work() || !b.vif1.no_work() || b.gif.queued()
             || b.gif.vif_mask != b.vif1.mskpath3 || b.vif0.irq || b.vif1.irq
             || b.sif.sbus_to_ee || !b.sif.fifo1.is_empty() || b.gs.irq() != self.gs_irq
@@ -1356,6 +1361,20 @@ impl Ps2 {
         b.dmac.frac += dt * dmac::QW_PER_BUSCLK;
         let slots = b.dmac.frac / crate::timer::EE_PER_BUSCLK;
         b.dmac.frac %= crate::timer::EE_PER_BUSCLK;
+        // Conversion time passes alongside the DMA slots. Granting a whole
+        // slice of it up front would let CSC overtake a PATH3 upload that
+        // started first (Final Fantasy X reuses the strip buffer).
+        let mut left = slots;
+        while left > IPU_STEP_SLOTS && self.bus.ipu.converting() {
+            self.pump_slots(IPU_STEP_SLOTS);
+            left -= IPU_STEP_SLOTS;
+        }
+        self.pump_slots(left);
+    }
+
+    fn pump_slots(&mut self, slots: u64) {
+        let b = &mut self.bus;
+        b.ipu_tick(slots / dmac::QW_PER_BUSCLK);
         // VIF FIFO writes, active DMA, XGKICK and queued GS work wake
         // the pump. Avoid servicing empty devices on each EE slice.
         let requests = b.dma_requests();
@@ -1646,8 +1665,7 @@ impl Ps2 {
         for &b in STATE_MAGIC {
             w.u8(b);
         }
-        let tracked = self.bus.dcache.len() != 0;
-        w.u32(if tracked { STATE_VERSION } else { 4 });
+        w.u32(STATE_VERSION);
         self.ee.save(&mut w);
         self.bus.save(&mut w);
         self.iop.save(&mut w);
@@ -1668,7 +1686,7 @@ impl Ps2 {
             }
             None => w.bool(false),
         }
-        if tracked { self.bus.dcache.save(&mut w); }
+        self.bus.dcache.save(&mut w);
         w.buf
     }
 
@@ -1681,7 +1699,7 @@ impl Ps2 {
         }
         let mut r = Reader::new(&data[8..]);
         let v = r.u32()?;
-        if !matches!(v, 4 | STATE_VERSION) {
+        if !matches!(v, 4 | STATE_VERSION_LINES | STATE_VERSION) {
             return Err(format!("AruanPS2 savestate version {v} is not supported"));
         }
         let mut ee = Ee::new();
@@ -1689,7 +1707,11 @@ impl Ps2 {
         let mut bus = Bus::new();
         bus.load(&mut r)?;
         let mut iop = self.iop.clone_box();
-        iop.load(&mut r)?;
+        if v >= STATE_VERSION {
+            iop.load(&mut r)?;
+        } else {
+            iop.load_legacy(&mut r)?;
+        }
         let mut pads = [Pad::new(), Pad::new()];
         for p in pads.iter_mut() {
             p.load(&mut r)?;
@@ -1715,7 +1737,7 @@ impl Ps2 {
             }
             (true, None) => return Err("savestate needs the HLE layer".into()),
         };
-        if v >= 5 {
+        if v >= STATE_VERSION_LINES {
             bus.dcache.load(&mut r)?;
         }
         if r.remaining() != 0 {

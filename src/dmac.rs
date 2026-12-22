@@ -155,6 +155,17 @@ pub struct Channel {
     il: u32,
     /// A stall has already been reported in D_STAT.SIS.
     sis_seen: bool,
+    /// Busy writes are collecting a later program in the pend_* fields.
+    held: bool,
+    /// A later kick arrived while this channel was still running. The live
+    /// transfer keeps its registers; the queued values start when it ends.
+    pending: bool,
+    pend_chcr: u32,
+    pend_madr: u32,
+    pend_qwc: u32,
+    pend_tadr: u32,
+    pend_sadr: u32,
+    pend_asr: [u32; 2],
 }
 
 impl Channel {
@@ -253,11 +264,32 @@ impl Dmac {
     }
 
     fn finish(&mut self, c: usize) {
-        let ch = &mut self.ch[c];
-        ch.chcr &= !CHCR_STR;
-        self.started &= !(1 << c);
-        ch.phase = Phase::Off;
-        self.stat |= 1 << c;
+        let restart = self.ch[c].pending;
+        {
+            let ch = &mut self.ch[c];
+            ch.chcr &= !CHCR_STR;
+            self.started &= !(1 << c);
+            ch.phase = Phase::Off;
+            self.stat |= 1 << c;
+        }
+        if !restart {
+            self.ch[c].held = false;
+        }
+        if restart {
+            let ch = &mut self.ch[c];
+            ch.held = false;
+            ch.pending = false;
+            ch.chcr = ch.pend_chcr;
+            ch.madr = ch.pend_madr;
+            ch.qwc = ch.pend_qwc;
+            ch.tadr = ch.pend_tadr;
+            ch.sadr = ch.pend_sadr;
+            ch.asr = ch.pend_asr;
+            if ch.running() {
+                self.started |= 1 << c;
+                self.start(c);
+            }
+        }
     }
 
     /// A channel was enabled (STR 0 -> 1): pick up where its registers
@@ -362,6 +394,44 @@ impl Dmac {
         let Some(c) = channel_of(addr) else {
             return false;
         };
+        let running = self.ch[c].running();
+        // Address, count, and CHCR fields other than STR are writable only
+        // while the channel is stopped. A second kick while STR is set is
+        // held until the live transfer ends, then started with those values.
+        if running {
+            let ch = &mut self.ch[c];
+            if !ch.held {
+                ch.pend_chcr = ch.chcr;
+                ch.pend_madr = ch.madr;
+                ch.pend_qwc = ch.qwc;
+                ch.pend_tadr = ch.tadr;
+                ch.pend_sadr = ch.sadr;
+                ch.pend_asr = ch.asr;
+                ch.held = true;
+            }
+            match addr & 0xF0 {
+                CHCR => {
+                    if v & CHCR_STR == 0 {
+                        ch.held = false;
+                        ch.pending = false;
+                        ch.chcr = v;
+                        self.started &= !(1 << c);
+                        ch.phase = Phase::Off;
+                    } else {
+                        ch.pend_chcr = v;
+                        ch.pending = true;
+                    }
+                }
+                MADR => ch.pend_madr = v & 0xFFFF_FFF0,
+                QWC => ch.pend_qwc = v & 0xFFFF,
+                TADR => ch.pend_tadr = v & 0xFFFF_FFF0,
+                ASR0 => ch.pend_asr[0] = v & 0xFFFF_FFF0,
+                ASR1 => ch.pend_asr[1] = v & 0xFFFF_FFF0,
+                SADR => ch.pend_sadr = v & 0x3FF0,
+                _ => {}
+            }
+            return false;
+        }
         let ch = &mut self.ch[c];
         match addr & 0xF0 {
             CHCR => {
@@ -400,7 +470,17 @@ impl Dmac {
             w.bool(ch.stall_ctl);
             w.bool(ch.in_ring);
             w.u32(ch.il);
-            w.bool(ch.sis_seen);
+            // Bits 1 and 2 announce a held program; states without one keep
+            // the old layout.
+            w.u8(ch.sis_seen as u8 | (ch.held as u8) << 1 | (ch.pending as u8) << 2);
+            if ch.held {
+                for v in [
+                    ch.pend_chcr, ch.pend_madr, ch.pend_qwc, ch.pend_tadr,
+                    ch.pend_asr[0], ch.pend_asr[1], ch.pend_sadr,
+                ] {
+                    w.u32(v);
+                }
+            }
         }
         for v in [
             self.ctrl,
@@ -436,7 +516,18 @@ impl Dmac {
             ch.stall_ctl = r.bool()?;
             ch.in_ring = r.bool()?;
             ch.il = r.u32()?;
-            ch.sis_seen = r.bool()?;
+            let flags = r.u8()?;
+            ch.sis_seen = flags & 1 != 0;
+            ch.held = flags & 2 != 0;
+            ch.pending = ch.held && flags & 4 != 0;
+            if ch.held {
+                ch.pend_chcr = r.u32()?;
+                ch.pend_madr = r.u32()?;
+                ch.pend_qwc = r.u32()? & 0xFFFF;
+                ch.pend_tadr = r.u32()?;
+                ch.pend_asr = [r.u32()?, r.u32()?];
+                ch.pend_sadr = r.u32()? & 0x3FF0;
+            }
         }
         self.ctrl = r.u32()?;
         self.stat = r.u32()?;
@@ -596,6 +687,14 @@ impl Bus {
         if active & (1 << CH_SIF0) != 0 && self.sif.fifo0.len() < 4 {
             let ch = &self.dmac.ch[CH_SIF0];
             if ch.phase == Phase::Tag || ch.qwc != 0 { active &= !(1 << CH_SIF0); }
+        }
+        // from-IPU sleeps while the decoder is waiting for input. Tags and
+        // a finished block still run; new FIFO data clears the wait.
+        if active & (1 << CH_IPU_FROM) != 0 && self.ipu.from_waiting() {
+            let ch = &self.dmac.ch[CH_IPU_FROM];
+            if ch.phase == Phase::Data && ch.qwc != 0 {
+                active &= !(1 << CH_IPU_FROM);
+            }
         }
         active
     }

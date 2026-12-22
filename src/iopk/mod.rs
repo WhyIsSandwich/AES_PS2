@@ -160,7 +160,7 @@ pub const MODSTART_PRIORITY: u32 = 8;
 pub const MODSTART_STACK: u32 = 0x4000;
 
 pub const STATE_MAGIC: u32 = 0x4B50_4F49; // "IOPK"
-pub const STATE_VERSION: u32 = 4;
+pub const STATE_VERSION: u32 = 5;
 
 // Thread states / wait types (ps2sdk thbase.h).
 pub const THS_RUN: u32 = 0x01;
@@ -1804,6 +1804,15 @@ impl IopKernel {
         }
     }
 
+    /// An idle kernel must wake when a manual SPU2 DMA finishes.
+    fn spu_dma_limit(&self, t: u64) -> u64 {
+        match self.iop.hw.next_spu_dma_due() {
+            Some(due) if due > self.iop.cpu.cycles => t.min(due),
+            Some(_) => self.iop.cpu.cycles,
+            None => t,
+        }
+    }
+
     fn idle(&self) -> bool {
         self.k.current.is_none() && !self.in_intr()
     }
@@ -1931,11 +1940,15 @@ impl IopSide for IopKernel {
         // A sleeping CPU cannot change the hardware until an interrupt
         // or a kernel deadline. Keep the same device retirement time.
         if self.idle() && until < self.next_due && !self.iop.hw.intc.pending() {
-            self.idle_until(until);
+            self.idle_until(self.spu_dma_limit(until));
         }
         while self.iop.cpu.cycles < until {
+            self.iop.hw.now = self.iop.cpu.cycles;
+            if self.iop.hw.spu_dma_ready() {
+                self.iop.hw.dma_run(ctx);
+            }
             if self.idle() {
-                let t = until.min(self.next_event_due());
+                let t = self.spu_dma_limit(until.min(self.next_event_due()));
                 if !self.iop.hw.intc.pending() {
                     self.idle_until(t);
                 }
@@ -1951,6 +1964,7 @@ impl IopSide for IopKernel {
                     hw: &mut self.iop.hw,
                     ctx,
                 });
+                self.iop.hw.now = self.iop.cpu.cycles;
                 self.iop.hw.dma_run(ctx);
             }
             if !self.in_intr() && self.ints_enabled() && self.iop.hw.intc.pending() {
@@ -2014,7 +2028,7 @@ impl IopSide for IopKernel {
         // Persistent media belongs to the live session. Restore only the
         // serial cursor and file handles, never roll the image back.
         n.iop.hw.sio2.cards = std::mem::take(&mut self.iop.hw.sio2.cards);
-        n.iop.hw.load(r)?;
+        n.iop.hw.load_timed(r, version >= 5)?;
         n.k = Ks::get(r)?;
         if version >= 3 { n.card_service = card_rpc::Service::get(r)?; }
         if version >= 4 { n.card_known = <[bool; 2]>::get(r)?; }
