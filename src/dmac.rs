@@ -400,6 +400,12 @@ impl Dmac {
         // held until the live transfer ends, then started with those values.
         if running {
             let ch = &mut self.ch[c];
+            // Writing back the live CHCR (including the current chain tag)
+            // leaves STR set. Replaying the remaining QWC would duplicate
+            // part of a packet. A staged transfer can reuse the same CHCR.
+            if !ch.held && addr & 0xF0 == CHCR && v == ch.chcr {
+                return false;
+            }
             if !ch.held {
                 ch.pend_chcr = ch.chcr;
                 ch.pend_madr = ch.madr;

@@ -600,6 +600,27 @@ fn normal_mode_moves_qwc_quadwords_and_sets_cis() {
 }
 
 #[test]
+fn writing_live_chcr_back_does_not_repeat_a_gif_chain() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    put_qw(&mut b.ram, 0x1000, tag(TAG_CNT, 2, 0, false, [0; 2]));
+    put_qw(&mut b.ram, 0x1010, data(1));
+    put_qw(&mut b.ram, 0x1020, data(2));
+    put_qw(&mut b.ram, 0x1030, tag(TAG_END, 0, 0, false, [0; 2]));
+    let base = CH_BASE[CH_GIF];
+    b.dmac.write(base + TADR, 0x1000);
+    start(&mut b, CH_GIF, MOD_CHAIN << 2 | CHCR_DIR);
+    assert_eq!(b.dma_run(&mut s, 2), 2);
+    // The guest reads and writes back STR and the current CNT tag mid-packet.
+    let live = b.dmac.read(base + CHCR);
+    assert_eq!(live, 0x1000_0105);
+    b.dmac.write(base + CHCR, live);
+    run_dma(&mut b, &mut s);
+    assert_eq!(b.gif.p3.iter().copied().collect::<Vec<_>>(), vec![data(1), data(2)]);
+    assert!(!b.dmac.ch[CH_GIF].running());
+}
+
+#[test]
 fn busy_tospr_kick_finishes_the_live_copy_then_starts_the_next() {
     let mut b = dma_bus();
     let mut s = spr();
