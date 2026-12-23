@@ -1121,6 +1121,10 @@ impl Ps2 {
         // Service the VIF1 stream at most one 16-QW FIFO ahead of
         // the EE. Otherwise a producer reusing a small DMA buffer can
         // overwrite its contents before the first transfer sees them.
+        // SIF1 sources are often reused as soon as the next guest store.
+        // Keep the EE within one FIFO of the transfer, as with VIF1.
+        let sif_busy = self.bus.dmac.ch[dmac::CH_SIF1].running()
+            || self.bus.hle.as_ref().is_some_and(|h| h.sif_busy());
         let quantum = if self.bus.dmac.ch[dmac::CH_VIF1].running() {
             let b=&self.bus;
             // When the FIFO is full and the head command waits for
@@ -1132,6 +1136,8 @@ impl Ps2 {
             } else {
                 crate::vif::VIF1_FIFO_QW as u64 * crate::timer::EE_PER_BUSCLK
             }
+        } else if sif_busy {
+            (crate::sif::SIF_FIFO_WORDS as u64 / 4) * crate::timer::EE_PER_BUSCLK
         } else {
             self.quantum()
         };
@@ -1500,6 +1506,17 @@ impl Ps2 {
                 slots -= used;
                 progress |= used > 0;
             }
+            // SIF1 FIFO is only 8 quadwords. Drain it here so a transfer
+            // larger than the FIFO can finish in this pump, before the EE
+            // reuses a later DMA source (FFX battle-results cmd 0x27).
+            if !self.bus.sif.fifo1.is_empty() {
+                let before = self.bus.sif.fifo1.len();
+                self.drain_sif1();
+                progress |= self.bus.sif.fifo1.len() < before;
+            }
+            if !self.bus.dmac.ch[dmac::CH_SIF1].running() {
+                progress |= self.pump_ee_sif();
+            }
             progress |= vif_run(&mut self.bus, 0);
             let b = &mut self.bus;
             if !(b.vu1.running() && b.vif1.waiting_on_vector()) {
@@ -1516,18 +1533,42 @@ impl Ps2 {
         }
     }
 
-    fn run_iop(&mut self, now: u64) {
-        let b = &mut self.bus;
-        let mut ctx = IopCtx {
-            ee_ram: &b.ram,
-            sif: &mut b.sif,
-            rom: &b.rom,
-            rom1: &b.rom1,
-            rom2: &b.rom2,
-            cdvd: Some(&mut b.cdvd),
-            disc: self.disc.as_mut(),
-            pads: &mut self.pads,
+    fn iop_ctx<'a>(
+        bus: &'a mut Bus,
+        disc: Option<&'a mut Disc>,
+        pads: &'a mut [Pad; 2],
+    ) -> IopCtx<'a> {
+        IopCtx {
+            ee_ram: &bus.ram,
+            sif: &mut bus.sif,
+            rom: &bus.rom,
+            rom1: &bus.rom1,
+            rom2: &bus.rom2,
+            cdvd: Some(&mut bus.cdvd),
+            disc,
+            pads,
+        }
+    }
+
+    fn drain_sif1(&mut self) {
+        let mut ctx = Self::iop_ctx(&mut self.bus, self.disc.as_mut(), &mut self.pads);
+        self.iop.drain_sif1(&mut ctx);
+    }
+
+    fn pump_ee_sif(&mut self) -> bool {
+        let Some(mut h) = self.bus.hle.take() else {
+            return false;
         };
+        let idle = !self.bus.dmac.ch[dmac::CH_SIF1].running();
+        h.sif_service(&mut self.bus);
+        if self.bus.hle.is_none() {
+            self.bus.hle = Some(h);
+        }
+        idle && self.bus.dmac.ch[dmac::CH_SIF1].running()
+    }
+
+    fn run_iop(&mut self, now: u64) {
+        let mut ctx = Self::iop_ctx(&mut self.bus, self.disc.as_mut(), &mut self.pads);
         #[cfg(target_arch="x86_64")]
         self.iop.run_scheduled(now/IOP_DIV,&mut ctx);
         #[cfg(not(target_arch="x86_64"))]

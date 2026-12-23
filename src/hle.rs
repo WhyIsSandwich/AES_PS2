@@ -44,6 +44,12 @@ pub trait EeHle: Send {
     fn block_budget(&self, _cpu: &EeRegs) -> u64 { 0 }
     /// Start of each vertical blank (after the machine raised VBON).
     fn vblank(&mut self, _bus: &mut Bus) {}
+    /// Starts the next queued SIF1 list after channel 6 goes idle.
+    fn sif_service(&mut self, _bus: &mut Bus) {}
+    /// True while a SIF1 list is running or waiting to start.
+    fn sif_busy(&self) -> bool {
+        false
+    }
     fn save(&self, _w: &mut Writer) {}
     fn load(&mut self, _r: &mut Reader) -> Result<(), String> {
         Ok(())

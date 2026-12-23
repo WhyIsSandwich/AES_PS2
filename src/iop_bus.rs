@@ -178,6 +178,10 @@ pub trait IopSide: Send {
     fn as_real(&mut self) -> Option<&mut RealIop> {
         None
     }
+    /// Takes waiting SIF1 FIFO data into IOP memory so EE DMA can continue
+    /// in the same pump. Hardware drains that FIFO with IOP DMA while the
+    /// EE channel is still running.
+    fn drain_sif1(&mut self, _ctx: &mut IopCtx) {}
 }
 
 // ---- interrupt controller -------------------------------------------
@@ -1462,6 +1466,10 @@ impl RealIop {
 }
 
 impl IopSide for RealIop {
+    fn drain_sif1(&mut self, ctx: &mut IopCtx) {
+        self.hw.dma_run(ctx);
+    }
+
     #[cfg(target_arch="x86_64")]
     fn run_scheduled(&mut self,until:u64,ctx:&mut IopCtx) { self.scheduled(until,ctx); }
     #[cfg(target_arch="x86_64")]

@@ -2146,6 +2146,14 @@ impl Kernel {
 }
 
 impl EeHle for Kernel {
+    fn sif_service(&mut self, bus: &mut Bus) {
+        self.sif_pump(bus);
+    }
+
+    fn sif_busy(&self) -> bool {
+        self.sif_active != 0 || !self.sif_queue.is_empty()
+    }
+
     fn block_budget(&self, cpu: &EeRegs) -> u64 {
         if cpu.pc & 0xFFFF_E000 == 0x8000_0000 {
             0

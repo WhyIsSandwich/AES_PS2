@@ -1902,6 +1902,12 @@ impl IopKernel {
 }
 
 impl IopSide for IopKernel {
+    fn drain_sif1(&mut self, ctx: &mut IopCtx) {
+        if !ctx.sif.fifo1.is_empty() {
+            self.sif_receive(ctx);
+        }
+    }
+
     #[cfg(target_arch="x86_64")]
     fn idle_cycles(&self) -> u64 {
         // Kernel events run *before* device retirement. Preserve their last

@@ -1403,6 +1403,10 @@ impl IopHle {
 }
 
 impl IopSide for IopHle {
+    fn drain_sif1(&mut self, ctx: &mut IopCtx) {
+        self.receive(ctx);
+    }
+
     fn fifo_signalling(&self) -> bool { true }
 
     fn run(&mut self, until: u64, ctx: &mut IopCtx) {
