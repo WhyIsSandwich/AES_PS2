@@ -362,16 +362,51 @@ pub fn rsqrt(a: u32, b: u32) -> Div {
     } else {
         (mb, eb_u)
     };
-    const K: i32 = 14;
-    let n = (((ma as u128) * (ma as u128)) << (2 * K)) / mbp as u128;
-    let x = isqrt(n);
-    let p = 127 - x.leading_zeros() as i32;
-    let mant = (x >> (p - 23)) as u64;
-    let v = pack(sa, p + ea_u - bp / 2 - K + 127, mant).v;
+    let (e, mant) = root_quotient(ma, mbp);
+    let v = pack(sa, e + ea_u - bp / 2 + 127, mant).v;
     Div {
         v,
         invalid,
         div0: false,
+    }
+}
+
+/// `a / sqrt(b)` of a 24-bit and a 25-bit integer: the exponent of its
+/// leading bit and its first 24 bits. The host's result, rounded twice, is
+/// off by less than 2 units of its 53rd bit: its first 24 bits are the exact
+/// ones unless the other 29 are that close to a carry or a borrow.
+#[inline]
+fn root_quotient(a: u64, b: u64) -> (i32, u64) {
+    let bits = (a as f64 / (b as f64).sqrt()).to_bits();
+    if (4..(1 << 29) - 4).contains(&(bits & ((1 << 29) - 1))) {
+        return ((bits >> 52) as i32 - 1023, (bits >> 29 & 0x7F_FFFF) | 0x80_0000);
+    }
+    root_quotient_exact(a, b)
+}
+
+#[cold]
+fn root_quotient_exact(a: u64, b: u64) -> (i32, u64) {
+    const K: i32 = 14;
+    let x = isqrt((((a as u128) * (a as u128)) << (2 * K)) / b as u128);
+    let p = 127 - x.leading_zeros() as i32;
+    (p - K, (x >> (p - 23)) as u64)
+}
+
+#[test]
+fn root_quotients_equal_the_integer_ones() {
+    let check = |a: u64, b: u64| assert_eq!(root_quotient(a, b), root_quotient_exact(a, b), "{a} {b}");
+    // Perfect squares and their neighbours: on and beside the boundaries.
+    for r in (2897..5792u64).step_by(7) {
+        for b in [r * r - 1, r * r, r * r + 1] {
+            for a in [1 << 23, (1 << 23) + 1, 3 << 22, r << 11, (r << 11) + 1, (1 << 24) - 1] {
+                if (1 << 23..1 << 25).contains(&b) && (1 << 23..1 << 24).contains(&a) { check(a, b); }
+            }
+        }
+    }
+    let mut x = 1u64;
+    for _ in 0..400_000 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        check(1 << 23 | x >> 41, (1 << 23 | (x >> 17 & 0x7F_FFFF)) << (x >> 16 & 1));
     }
 }
 

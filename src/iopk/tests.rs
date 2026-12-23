@@ -237,6 +237,8 @@ const SD_SET_PARAM: u32 = 5;
 const SD_SET_ADDR: u32 = 9;
 const CD_READ: u32 = 6;
 const CD_SYNC: u32 = 11;
+const CD_GET_READ_POS: u32 = 44;
+const SECR_AUTH_CARD: u32 = 6;
 
 /// Data area layout: +0 log count, +4.. log entries, +0x80 scratch.
 const LOG: u32 = DATA;
@@ -1366,6 +1368,112 @@ fn cdvdman_reads_sectors_with_the_drive_timing() {
 }
 
 #[test]
+fn cdvdman_tells_how_far_a_running_read_is() {
+    // A thread reads three sectors and logs sceCdGetReadPos every 100 us.
+    let mut a = Asm::new();
+    a.imports("thbase", &[CREATE_THREAD, START_THREAD, DELAY_THREAD]);
+    a.imports("cdvdman", &[CD_READ, CD_GET_READ_POS]);
+    let append = emit_append(&mut a);
+    let th = a.at();
+    a.prologue();
+    a.li(A0, 20);
+    a.li(A1, 3);
+    a.li(A2, 0x0019_0000);
+    a.la(A3, SCRATCH + 0x90);
+    a.call("cdvdman", CD_READ);
+    let again = a.at();
+    a.call("cdvdman", CD_GET_READ_POS);
+    a.addu(A0, V0, ZERO);
+    a.jal(append);
+    a.li(A0, 100);
+    a.call("thbase", DELAY_THREAD);
+    a.beq_back(ZERO, ZERO, again);
+    let entry = a.at();
+    a.prologue();
+    emit_spawn(&mut a, th, 20, 0, 0);
+    a.li(V0, 0);
+    a.epilogue();
+    let mut r = Rig::new();
+    r.disc = Some(temp_disc("pos", 64));
+    let id = r.start(&a.irx("cdpos", entry));
+    // Past the seek, with the counter of the log reset now and then.
+    let mut seen = Vec::new();
+    let at = r.base(id) + LOG;
+    for _ in 0..(crate::cdvd::SEEK_CYCLES + 4 * IOP_HZ * 2048 / crate::cdvd::CD_RATE) / 50_000 + 1 {
+        r.run(50_000);
+        seen.extend(r.log(id));
+        r.k.w32(at, 0);
+    }
+    assert!(seen.is_sorted_by(|a, b| a <= b || *b == 0), "{seen:?}");
+    seen.dedup();
+    assert_eq!(seen, [0, 2048, 4096, 0], "bytes in the buffer, 0 once it is over");
+}
+
+#[test]
+fn a_card_passes_its_authentication_when_it_is_in() {
+    let mut a = Asm::new();
+    a.imports("secrman", &[SECR_AUTH_CARD]);
+    let append = emit_append(&mut a);
+    let entry = a.at();
+    a.prologue();
+    for (port, slot) in [(2, 0), (3, 0), (2, 1), (0, 0)] {
+        a.li(A0, port);
+        a.li(A1, slot);
+        a.li(A2, 0);
+        a.call("secrman", SECR_AUTH_CARD);
+        a.addu(A0, V0, ZERO);
+        a.jal(append);
+    }
+    a.li(V0, 1);
+    a.epilogue();
+    let mut r = Rig::new();
+    let card = crate::memcard::Card::formatted(Default::default());
+    r.k.iop.hw.sio2.insert_card(0, card);
+    let id = r.start(&a.irx("auth", entry));
+    r.run(10_000);
+    assert_eq!(r.log(id), [1, 0, 0, 0]);
+}
+
+#[test]
+fn a_waiting_disc_read_leaves_the_cpu_on_native_blocks() {
+    // A module that starts a read and then only counts.
+    let mut a = Asm::new();
+    a.imports("cdvdman", &[CD_READ]);
+    let entry = a.at();
+    a.prologue();
+    a.li(A0, 7);
+    a.li(A1, 3);
+    a.li(A2, 0x0018_0000);
+    a.li(A3, 0);
+    a.call("cdvdman", CD_READ);
+    let again = a.at();
+    a.addiu(S0, S0, 1);
+    a.beq_back(ZERO, ZERO, again);
+    let mut r = Rig::new();
+    r.disc = Some(temp_disc("park", 32));
+    r.start(&a.irx("park", entry));
+    r.run(20_000);
+    let ch = |r: &Rig| r.k.iop.hw.dma.ch[crate::iop_bus::IOP_CH_CDVD].chcr & crate::iop_bus::IOP_CHCR_START;
+    assert_ne!(ch(&r), 0, "channel 3 waits for the drive");
+    let mut ctx = IopCtx {
+        ee_ram: &[],
+        sif: &mut r.sif,
+        rom: &[],
+        rom1: &[],
+        rom2: &[],
+        cdvd: Some(&mut r.cd),
+        disc: r.disc.as_mut(),
+        pads: &mut r.pads,
+    };
+    assert!(r.k.iop.hw.dma_busy(), "looked at again in the next slice");
+    assert!(r.k.iop.hw.dma_park(&mut ctx) && !r.k.iop.hw.dma_busy(), "but not within one");
+    r.k.iop.hw.dma_unpark();
+    r.run(crate::cdvd::SEEK_CYCLES + 4 * IOP_HZ * 2048 / crate::cdvd::CD_RATE);
+    assert_eq!(ch(&r), 0);
+    assert_eq!(r.k.r8(0x0018_0000 + 2 * 2048), 9);
+}
+
+#[test]
 fn cdvdman_reads_go_through_the_drive_registers_and_channel_3() {
     let mut a = Asm::new();
     a.imports("cdvdman", &[CD_READ]);
@@ -1394,19 +1502,23 @@ fn cdvdman_reads_go_through_the_drive_registers_and_channel_3() {
 /// entries, later ones over earlier ones).
 fn ee_bytes(r: &Rig, addr: u32, n: u32) -> Vec<u8> {
     let mut m = std::collections::BTreeMap::new();
-    for b in r.blocks() {
-        let d: Vec<u8> = b.2.iter().flat_map(|w| w.to_le_bytes()).collect();
-        if b.0 == crate::kernel::K_PATCH {
-            for i in 0..b.2[0] as usize {
-                let e = 4 + 8 * i;
-                let (a, len) = (b.2[e], b.2[e + 1]);
-                for k in 0..len {
-                    m.insert(a + k, d[4 * (e + 4) + k as usize]);
-                }
-            }
+    // The kernel applies the fix-up mailbox at the channel's interrupt; a
+    // second mailbox before that replaces the first.
+    let mut mailbox: Option<Vec<u32>> = None;
+    for (to, irq, words) in r.blocks() {
+        if to == crate::kernel::K_PATCH {
+            mailbox = Some(words);
         } else {
-            for (i, v) in d.into_iter().enumerate() {
-                m.insert(b.0 + i as u32, v);
+            for (i, v) in words.iter().flat_map(|w| w.to_le_bytes()).enumerate() {
+                m.insert(to + i as u32, v);
+            }
+        }
+        if irq && let Some(b) = mailbox.take() {
+            for e in b[4..].chunks_exact(8).take(b[0] as usize) {
+                let d = e[4..].iter().flat_map(|w| w.to_le_bytes());
+                for (k, v) in d.take(e[1] as usize).enumerate() {
+                    m.insert(e[0] + k as u32, v);
+                }
             }
         }
     }
@@ -1552,12 +1664,25 @@ fn extended_fileio_signals_only_after_the_read_and_preserves_short_requests() {
     call(&mut r, sd, 4, &[10, result, 4, fd, 32, 0], 4);
     r.run(RPC_LATENCY + 200);
     check(&r, 32);
+    // Devil May Cry 2's library sends one unused word more.
+    call(&mut r, sd, 4, &[10, result, 4, fd, 0, 2, 0], 4);
+    r.run(RPC_LATENCY + 200);
+    check(&r, 8192);
+    call(&mut r, sd, 4, &[10, result, 4, fd, 32, 0, 0], 4);
+    r.run(RPC_LATENCY + 200);
+    check(&r, 32);
     call(&mut r, sd, 2, &[10, result, 4, fd, 0x20_0000, 128, 0xdead_beef], 4);
     r.run(RPC_LATENCY + 200);
     assert!(!r.blocks().iter().any(|b| b.0 == mail));
     r.run(crate::cdvd::SEEK_CYCLES + 2 * IOP_HZ * 2048 / crate::cdvd::CD_RATE + RPC_LATENCY);
     check(&r, 128);
     assert_eq!(ee_bytes(&r, 0x20_0000, 128), vec![3; 128]);
+    // Eight bytes to an unaligned address: only the fix-up mailbox carries
+    // them, and the result word uses that mailbox too.
+    call(&mut r, sd, 2, &[10, result, 4, fd, 0x20_0008, 8, 0xdead_beef], 4);
+    r.run(crate::cdvd::SEEK_CYCLES + 2 * IOP_HZ * 2048 / crate::cdvd::CD_RATE + RPC_LATENCY);
+    check(&r, 8);
+    assert_eq!(ee_bytes(&r, 0x20_0008, 8), vec![3; 8]);
     call(&mut r, sd, 1, &[10, result, 4, fd], 4);
     r.run(RPC_LATENCY + 200);
     check(&r, 0);

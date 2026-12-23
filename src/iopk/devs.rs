@@ -252,6 +252,22 @@ impl IopKernel {
         }
     }
 
+    /// sceCdGetReadPos: the bytes a module's running sceCdRead has put into
+    /// its buffer; 0 without one. Measured on Dead or Alive 2 Hardcore's
+    /// sound driver, which takes the buffer chunk by chunk as the value
+    /// passes each chunk's end, and repeats a finished read until
+    /// `sceCdGetError() + sceCdGetReadPos()` is 0.
+    fn cd_read_pos(&self) -> u32 {
+        let c = &self.k.cd;
+        match (c.read, c.jobs.front()) {
+            (Some(_), Some(j)) if j.module && !j.ee && j.bs != 0 => {
+                let at = self.iop.hw.dma.ch[crate::iop_bus::IOP_CH_CDVD].madr;
+                at.wrapping_sub(j.dst).min(j.sectors * j.bs)
+            }
+            _ => 0,
+        }
+    }
+
     /// The first queued read ended: its answer, then the next read.
     fn cd_finish(&mut self, ctx: &mut IopCtx) {
         let Some(j) = self.k.cd.jobs.pop_front() else {
@@ -560,7 +576,10 @@ impl IopKernel {
                 self.w32(a1, lb.unwrap_or(0));
                 self.ret(1);
             }
-            "sceCdGetReadPos" => self.ret(self.k.cd.next_lba.wrapping_mul(2048)),
+            "sceCdGetReadPos" => {
+                let v = self.cd_read_pos();
+                self.ret(v);
+            }
             "sceCdRI"
             | "sceCdRM"
             | "sceCdRV"

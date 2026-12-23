@@ -91,13 +91,24 @@ impl Reverb {
     }
 
     fn fir(hist: &[i32; TAPS], head: usize) -> i64 {
-        let mut acc = 0i64;
-        for (k, &c) in REVERB_FIR.iter().enumerate() {
-            if c != 0 {
-                acc += c as i64 * hist[(head + k) % TAPS] as i64;
+        // Half-band: besides the middle tap only the even ones count, and
+        // they mirror each other.
+        const MIDDLE: usize = TAPS / 2;
+        const {
+            let mut k = 0;
+            while k < TAPS {
+                assert!(REVERB_FIR[k] == REVERB_FIR[TAPS - 1 - k]);
+                assert!(k % 2 == 0 || k == MIDDLE || REVERB_FIR[k] == 0);
+                k += 1;
             }
         }
-        acc
+        let at = |k: usize| {
+            let i = head + k;
+            hist[if i < TAPS { i } else { i - TAPS }] as i64
+        };
+        (0..MIDDLE).step_by(2).fold(REVERB_FIR[MIDDLE] as i64 * at(MIDDLE), |acc, k| {
+            acc + REVERB_FIR[k] as i64 * (at(k) + at(TAPS - 1 - k))
+        })
     }
 
     /// One output-rate tick. `wet` is the core's reverb input (L, R);
@@ -249,5 +260,24 @@ impl Reverb {
         self.head = head;
         self.odd = r.bool().map_err(e)?;
         Ok(())
+    }
+}
+
+/// The filter against its definition, wherever the history begins.
+#[test]
+fn the_folded_filter_matches_every_tap() {
+    let mut x = 0x2545_F491u32;
+    let mut hist = [0; TAPS];
+    for round in 0..200 {
+        for h in &mut hist {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *h = if round % 2 == 0 { x as i32 } else { x as i16 as i32 };
+        }
+        for head in 0..TAPS {
+            let want: i64 = (0..TAPS).map(|k| REVERB_FIR[k] as i64 * hist[(head + k) % TAPS] as i64).sum();
+            assert_eq!(Reverb::fir(&hist, head), want);
+        }
     }
 }

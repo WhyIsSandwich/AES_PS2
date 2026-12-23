@@ -33,10 +33,12 @@ fn stored_cop0(rd: u8) -> bool {
         | ERROREPC)
 }
 use dynasmrt::{
-    AssemblyOffset, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm, VecAssembler, x64::X64Relocation, mmap::MutableBuffer,
+    AssemblyOffset, DynasmApi, DynasmLabelApi, dynasm, VecAssembler, x64::X64Relocation,
 };
 mod alloc;
 mod chain;
+mod direct;
+use crate::code;
 // Only the primary way is directly reachable from generated code.
 // Cover a 256 KiB instruction footprint before folding higher bits.
 // A conflict here exits a native chain even when the second way hits.
@@ -44,7 +46,13 @@ const SIZE: usize = 1 << 16;
 const WAYS: usize = 2;
 const HASH_SHIFT: u8 = 2 + SIZE.trailing_zeros() as u8;
 const VISITS: usize = 1 << 18;
-const ADMIT: u8 = 16;
+/// Visits an address collects before it is worth translating. Reached by a
+/// jump or the end of a block it counts [`ARRIVED`]; where a time slice
+/// merely stopped in the middle of a block, it counts one.
+const ADMIT: u8 = 128;
+/// Device accesses at one place in a block before it is split there.
+const CUTS: u8 = 32;
+const ARRIVED: u8 = 8;
 const EE_HOT: u8 = 4;
 
 #[inline]
@@ -82,7 +90,6 @@ struct Prefix {
 }
 // Position-independent native blocks share pages to improve instruction
 // TLB locality. Only this machine can invoke the code, synchronously.
-// A slab is writable only during compilation, never during execution.
 use std::sync::Arc;
 struct Native {
     // Host address of the optional guarded entry in this same slab.
@@ -92,16 +99,17 @@ struct Native {
     _lease: Arc<()>,
 }
 struct Slab {
-    code: Option<ExecutableBuffer>,
+    code: Option<code::Slab>,
     lease: Arc<()>,
 }
 #[derive(Default)]
 struct Arena { macros: crate::vujit::MacroCache, driver: Option<Native>, links_lost:bool, slabs: Vec<Slab>, current: usize }
 impl Arena {
+    /// Bytes per slab: what hosts map at least.
+    const SLAB: usize = 65536;
     fn install(&mut self, bytes: Vec<u8>) -> Option<Native> {
-        const SIZE: usize = 16384;
         let fits = self.slabs.get(self.current).and_then(|s| s.code.as_ref())
-            .is_some_and(|c| c.len().next_multiple_of(16) + bytes.len() <= c.size());
+            .is_some_and(|c| c.fits(bytes.len()));
         let index = if fits {
             self.current
         } else {
@@ -118,24 +126,23 @@ impl Arena {
         let slab = &mut self.slabs[index];
         // A failed protection change can invalidate cached entry pointers.
         // Fall back to offset-based lookup permanently in that case.
-        let old=slab.code.as_ref().map(|b|b.as_ptr());
+        let old=slab.code.as_ref().map(|b|b.base());
         let lost=self.links_lost;
         self.links_lost=true;
-        let mut buf = match slab.code.take() {
-            Some(code) => code.make_mut().ok()?,
-            None => MutableBuffer::new(SIZE.max(bytes.len())).ok()?,
+        let buf = match slab.code.take() {
+            Some(code) => code,
+            None => code::Slab::new(Self::SLAB.max(bytes.len()))?,
         };
-        let start = buf.len().next_multiple_of(16);
-        buf.set_len(start + bytes.len());
-        buf[start..].copy_from_slice(&bytes);
-        slab.code = Some(buf.make_exec().ok()?);
-        self.links_lost=lost || old.is_some_and(|p|p!=slab.code.as_ref().unwrap().as_ptr());
+        let (buf, start) = buf.push(&bytes)?;
+        self.links_lost=lost || old.is_some_and(|p|p!=buf.base());
+        slab.code = Some(buf);
         Some(Native { link:0, slab: index, offset: AssemblyOffset(start), _lease: slab.lease.clone() })
     }
 
     #[inline]
     fn address(&self, native: &Native) -> Option<*const u8> {
-        Some(self.slabs[native.slab].code.as_ref()?.ptr(native.offset))
+        // SAFETY: `offset` lies in this slab.
+        Some(unsafe { self.slabs[native.slab].code.as_ref()?.base().add(native.offset.0) })
     }
 }
 #[derive(Clone,Copy)]
@@ -219,6 +226,9 @@ struct Block {
     // Optional direct continuation. Source bytes before and after the
     // delay slot live on independently translated guest pages.
     continuation: Option<(usize,u32)>,
+    /// Physical pages of the code and of the continuation (or the code
+    /// again), which the linked form checks.
+    place: [u32;2],
     scalar: bool,
     timed: Option<(u32,Timed)>,
     prefixes: Vec<Prefix>,
@@ -235,10 +245,37 @@ struct Block {
     cop0: bool,
     fpu_first: [u8; 32],
     vu: bool,
-    interlock: bool,
-    upper: Vec<aruanps2_vu::Macro>,
-    /// `upper` compiled, when every operation is an upper-pipe macro.
-    upper_native: Option<Arc<crate::vujit::MacroCode>>,
+    /// The first operation that waits for a running VU0 program.
+    interlock: Option<u32>,
+    /// Where a device access ended it lately, and how often.
+    cuts: (u32, u8),
+    /// Ends in a store to a device, which only the dispatcher makes.
+    device: bool,
+    /// The VU macros after the last scalar instruction. Linked code keeps the
+    /// address of the box.
+    upper: Box<Macros>,
+}
+
+/// A run of VU0 macros.
+#[derive(Default)]
+struct Macros {
+    ops: Vec<aruanps2_vu::Macro>,
+    /// Compiled in the background, when the compiler knows every operation.
+    native: Option<Arc<crate::vujit::MacroCode>>,
+}
+
+impl Macros {
+    fn len(&self) -> usize { self.ops.len() }
+    fn is_empty(&self) -> bool { self.ops.is_empty() }
+
+    /// Issues operations while the clock is below `budget`: how many, and the
+    /// cycles they took. The last one can stall past it.
+    fn run(&self, vu: &mut aruanps2_vu::Vu, budget: u32) -> (u32, u32) {
+        match self.native.as_ref().and_then(|s| s.get()).and_then(Option::as_ref) {
+            Some(run) => run.run(vu, budget),
+            None => vu.issue_run(&self.ops, budget),
+        }
+    }
 }
 #[derive(Default)]
 #[repr(C)]
@@ -294,12 +331,19 @@ pub struct Cache {
     // Cold PCs should not displace executable blocks. Use a compact
     // saturating admission table before spending a way on a new address.
     visits: Box<[u8]>,
+    /// The interpreter jumped to this address (odd: it did not jump).
+    pub(crate) arrived: u32,
+    /// The last window met code not translated yet.
+    cold: bool,
     pool: Option<&'static Pool>,
     spill: Spill,
     stats: Option<Stats>,
     arena: Arena,
     entries: Box<[Entry]>,
     enabled: bool,
+    direct: direct::Direct,
+    /// The mapping (`Ee::native_map_id`) all links rely on.
+    map: u64,
 }
 // Short blocks dominate dispatch. Avoid a library call for their byte
 // guard, while still catching self-modification and page remaps.
@@ -336,7 +380,7 @@ impl Drop for Cache {
         }
         // Never let an empty temporary machine displace a useful arena.
         // Cap retained executable memory at 32 MiB per processor.
-        if count == 0 || self.arena.slabs.len() > 2048 { return; }
+        if count == 0 || self.arena.slabs.len() > 512 { return; }
         let warm = Warm { visits: std::mem::take(&mut self.visits), arena:std::mem::take(&mut self.arena),
             entries:std::mem::take(&mut self.entries), spill:std::mem::take(&mut self.spill) };
         if let Ok(mut idle) = pool.lock() {
@@ -365,7 +409,7 @@ impl Cache {
             if let Some(s) = &mut stats {
                 s.restored = w.entries.iter().filter(|e|e.block.is_some()).count()+w.spill.len();
             }
-            return Self { visits: w.visits, arena:w.arena,entries:w.entries,spill:w.spill,enabled:true,pool:Some(pool),stats };
+            return Self { direct: direct::Direct::new(), map: 0, visits: w.visits, arrived: 1, cold: false, arena:w.arena,entries:w.entries,spill:w.spill,enabled:true,pool:Some(pool),stats };
         }
         let mut c = Self::new();
         c.pool = Some(pool);
@@ -377,15 +421,33 @@ impl Cache {
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
     }
+    pub fn enabled(&self) -> bool { self.enabled }
     pub fn new() -> Self {
         Self {
             visits: vec![0; VISITS].into_boxed_slice(),
+            arrived: 1,
+            cold: false,
             pool:None, spill:Spill::new(), stats:None,
             arena: Arena::default(),
             entries: (0..SIZE * WAYS).map(|_| Entry::default()).collect(),
             enabled: std::env::var_os("ARUANPS2_INTERPRETER").is_none(),
+            direct: direct::Direct::new(),
+            map: 0,
         }
     }
+    /// The window just left met cold code: step on without asking again
+    /// until a jump or an address with a translation. Asking at every
+    /// instruction would count, and in the end translate, each of them.
+    #[inline]
+    pub(crate) fn take_cold(&mut self) -> bool { std::mem::take(&mut self.cold) }
+
+    /// Whether `pc` has a translation at hand.
+    #[inline]
+    pub(crate) fn translated(&self, pc: u32) -> bool {
+        let slot = cache_index(pc);
+        (0..WAYS).any(|n| self.entries.get(slot + n * SIZE).is_some_and(|e| e.pc == pc && e.block.is_some()))
+    }
+
     // Keep the most recent block in the first way. A direct-mapped
     // table discarded native code whenever two hot loops shared a slot.
     #[inline]
@@ -521,7 +583,9 @@ impl Cache {
         // three KiB of duplicate scratch space off the dispatch stack.
         let mut poll = std::mem::MaybeUninit::uninit();
         let mut chain_samples = [std::mem::MaybeUninit::<[u32; 18]>::uninit(); MAX];
+        let mut resumed = std::mem::replace(&mut self.arrived, 1) != pc;
         'blocks: loop {
+            let weight = if std::mem::take(&mut resumed) { 1 } else { ARRIVED };
             // Every dispatch path, including a return from a native chain,
             // must yield before executing a built-in kernel trampoline.
             // A chain can arrive here with a nonzero budget from its caller.
@@ -558,13 +622,19 @@ impl Cache {
             if self.entries[slot].pc != pc {
                 let key = visit_index(pc);
                 if self.visits[key] < ADMIT {
-                    self.visits[key] += 1;
+                    self.visits[key] += weight.min(ADMIT - self.visits[key]);
+                    self.cold = true;
                     break 'blocks;
                 }
                 self.promote(slot, pc);
             }
             if attempt && self.entries[slot].link!=0 && !self.arena.links_lost
-                && b.ram.len()>=crate::bus::RAM_SIZE {
+                && b.ram.len()>=crate::bus::RAM_SIZE && let Some(map)=cpu.native_map_id() {
+                if self.map!=map {
+                    // Links know where their code was, not that it still is.
+                    self.map=map;
+                    b.ram.invalidate_all();
+                }
                 if self.arena.driver.is_none() {
                     self.arena.driver=chain::driver(&mut self.arena);
                     if self.arena.driver.is_none(){self.arena.links_lost=true;}
@@ -584,9 +654,18 @@ impl Cache {
                         *busy = w.begin_ee(&mut b.vu1, &mut b.gif, end, b.micro_gen[1]);
                     }
                 }
+                let owner=std::ptr::from_mut(cpu);
                 let regs=std::ptr::addr_of_mut!(cpu.r).wrapping_byte_add(std::mem::offset_of!(EeRegs,gpr)).cast();
                 let mut hilo = *cpu.native_hilo_clocks();
+                let (pages,mask)=cpu.native_mapping();
+                let ram=b.ram.jit_ptr();
+                let direct=std::ptr::from_mut(self.direct.enter(&b.ram,direct::Key {
+                    map, segments:mask, ram:ram as usize, scratch:cpu.scratchpad.as_ptr() as usize }));
+                let pages=pages.as_ptr();
+                // SAFETY: just made from a reference.
+                let table=unsafe { (*direct).table() };
                 let extra=chain::Banks {
+                    direct, pages, segments:mask, ram, stamps:b.ram.stamps(),
                     hilo: &raw mut hilo,
                     scratch:cpu.scratchpad.as_mut_ptr(),
                     trace:b.trace.is_some() || (*horizon > end && (*busy || b.vu1.running())),
@@ -596,13 +675,13 @@ impl Cache {
                     gif:&raw const b.dmac.ch[crate::dmac::CH_GIF].chcr,
                     tag:&raw const b.dmac.ch[crate::dmac::CH_GIF].tadr,
                     bus:std::ptr::from_mut(b),
+                    cpu:owner,
                     samples:chain_samples.as_mut_ptr(),
                     poll: &raw mut poll,
                     crossing:*horizon > end,
                     deadline:cpu.cycles + (ran_total + stalls + budget) as u64,
                     stalls:std::cell::Cell::new(0),
                 };
-                let (pages,mask)=cpu.native_mapping();
                 let vector=cpu.cop0[aruanps2_ee::reg::STATUS] & aruanps2_ee::status::CU2 != 0
                     && !b.vu0.running();
                 let mode=mask as u32 | ((cpu.block_fpu_available(u32::MAX,ran_total+stalls) as u32)<<8) | ((vector as u32)<<9)
@@ -614,7 +693,7 @@ impl Cache {
                 // modifying state. A miss returns at the unexecuted instruction.
                 let packed=unsafe {
                     let enter:chain::Run=std::mem::transmute(ptr);
-                    enter(regs,b.ram.jit_ptr(),self.entries.as_ptr(),pages.as_ptr(),pc,budget,mode,b.ram.stamps(),b.vu0.vf.as_mut_ptr(),&extra,self.entries[slot].link)
+                    enter(regs,self.entries.as_ptr(),table,pc,budget,mode,b.ram.stamps(),b.vu0.vf.as_mut_ptr(),&extra,self.entries[slot].link)
                 };
                 *cpu.native_hilo_clocks() = hilo;
                 let left=(packed>>32) as u32;
@@ -645,6 +724,7 @@ impl Cache {
             let e = &mut self.entries[slot];
             if e.hot < EE_HOT {
                 e.hot += 1;
+                self.cold = true;
                 break 'blocks;
             }
             if e.hot == 255 {
@@ -660,7 +740,31 @@ impl Cache {
                 } else { None };
                 let Some(bytes) = bytes.filter(|x|x.len()>=4) else {break};
                 let w = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-                if !matches!(w>>26,0|9|16) {break;}
+                if !matches!(w>>26,0|9|16) {
+                    // The scheduler would take one interpreted step here and
+                    // open a new window. Take it (and a branch's delay slot)
+                    // now: same operation, clock and event checks, without
+                    // leaving. VU0, a VU1 job or a window past the service
+                    // point need the scheduler.
+                    if *busy || b.vu0.running() || *horizon > end { break; }
+                    if ran_total != 0 {
+                        b.now = cpu.cycles + (ran_total + stalls) as u64 - 1;
+                        cpu.retire_timed_block(ran_total, ran_total + stalls, pc);
+                        ran_total = 0;
+                        stalls = 0;
+                    }
+                    for _ in 0..2 {
+                        if cpu.cycles >= end || b.kick { return true; }
+                        cpu.step(b);
+                        if !cpu.in_delay || b.vu0.running() { break; }
+                    }
+                    if cpu.cycles >= end || b.kick || cpu.in_delay || b.vu0.running() { return true; }
+                    pc = cpu.pc;
+                    last_va = pc ^ 4096;
+                    budget = 0;
+                    attempt = true;
+                    continue;
+                }
                 let nop = pc & 4095 < 4092 && bytes.get(4..8)==Some(&[0;4]);
                 if ran_total!=0 {
                     b.now=cpu.cycles+(ran_total+stalls) as u64-1;
@@ -706,9 +810,9 @@ impl Cache {
             let Some(bytes) = bytes else { break };
             if e.block.is_none() {
                 self.visits[visit_index(pc)] = ADMIT;
-                let ordinary = measured(&mut self.stats,&mut self.arena,pc, bytes, Target::Ee);
+                let ordinary = measured(&mut self.stats,&mut self.arena,pc, a, bytes, Target::Ee);
                 e.block = ordinary.map(|head| {
-                    if let Some(mut joined) = join_call(&mut self.arena,cpu,b,pc,&head) {
+                    if let Some(mut joined) = join_call(&mut self.arena,cpu,b,pc,a,&head) {
                         // Retain the already compiled caller when the next
                         // event leaves no budget for its continuation.
                         let n = head.words.len()/4;
@@ -717,7 +821,6 @@ impl Cache {
                         Box::new(joined)
                     } else { Box::new(head) }
                 });
-                e.link=e.block.as_ref().and_then(|b|b.code.as_ref()).map_or(0,|c|c.link);
                 if e.block.is_none() {
                     e.hot = 255;
                     break 'blocks;
@@ -737,6 +840,7 @@ impl Cache {
                 e.stamps[0]=stamp;
             }
             let mut other_page=u32::MAX;
+            let mut place=[a & !4095;2];
             if let Some((n,target))=block.continuation {
                 let Some((pa,tail))=call_target(cpu,b,target) else {break};
                 let stamp=if pa<RAM_WINDOW_END {
@@ -750,9 +854,21 @@ impl Cache {
                     }
                     e.stamps[1]=stamp;
                 }
+                place[1]=pa & !4095;
             }
+            // Only now both versions are those of the code compared, at the
+            // place the linked form looks for them.
+            e.link=match &block.code {
+                Some(c) if place==block.place && !block.device && cpu.native_map_id().is_some() => c.link,
+                _ => 0,
+            };
             let count = (block.words.len() / 4 - block.upper.len()) as u32;
-            if block.interlock && b.vu0.running() { break; }
+            // While VU0 runs a program native code goes as far as the first
+            // operation that waits for its end.
+            if let Some(at) = block.interlock && b.vu0.running() {
+                if at == 0 { break; }
+                if cut_at.is_none_or(|(p, n)| p != pc || n > at) { cut_at = Some((pc, at)); }
+            }
             if block.cop0 && !cpu.native_cop0_usable() {
                 break 'blocks;
             }
@@ -880,7 +996,7 @@ impl Cache {
                     prefix.hits = if forced.is_some() || first { 64 } else { prefix.hits + 1 };
                     if prefix.hits == 64 {
                         // compile drops a branch lacking its delay slot.
-                        prefix.native = measured(&mut self.stats,&mut self.arena,pc, &bytes[..budget as usize * 4], Target::Prefix).map(Box::new);
+                        prefix.native = measured(&mut self.stats,&mut self.arena,pc, a, &bytes[..budget as usize * 4], Target::Prefix).map(Box::new);
                     }
                 }
                 // A previously compiled shorter prefix is also safe:
@@ -899,7 +1015,7 @@ impl Cache {
             let ram = (b.ram.jit_ptr(), b.ram.len());
             let spr_bank = (cpu.scratchpad.as_mut_ptr(), cpu.scratchpad.len());
             let iop_bank = (b.iop_ram.as_mut_ptr(), b.iop_ram.len());
-            let mut cut = None;
+            let (mut cut, mut stored) = (None, false);
             'operands: for (index,(dst, m)) in offsets.iter_mut().zip(&block.access).enumerate() {
                 let va = cpu.gpr32(m.base as usize).wrapping_add(m.offset);
                 // Quadword loads and stores discard the low four address bits.
@@ -949,6 +1065,7 @@ impl Cache {
                             let after = m.at as u32 + 1;
                             if after < count {
                                 cut = Some(after);
+                                stored = true;
                                 break 'operands;
                             }
                             if after != count || m.span != m.size as u16 || block.stream
@@ -1017,6 +1134,22 @@ impl Cache {
             }
             if let Some(at) = cut {
                 if at >= 1 && at < count {
+                    // A register write in the middle of its block costs two
+                    // looks at the block every time. One that keeps doing so
+                    // is translated anew, up to there.
+                    let e = &mut self.entries[slot];
+                    if let Some(whole) = e.block.as_deref_mut().filter(|w| !w.repeat && !w.stream) {
+                        if whole.cuts.0 != at { whole.cuts = (at, 0); }
+                        whole.cuts.1 = whole.cuts.1.saturating_add(1);
+                        if whole.cuts.1 == CUTS && whole.continuation.is_none_or(|(n, _)| at as usize <= n)
+                            && let Some(mut head) = measured(&mut self.stats, &mut self.arena, pc, a, &whole.words[..at as usize * 4], Target::Ee)
+                        {
+                            head.device = stored;
+                            e.block = Some(Box::new(head));
+                            e.link = 0;
+                            continue 'blocks;
+                        }
+                    }
                     cut_at = Some((pc, at));
                     continue 'blocks;
                 }
@@ -1124,11 +1257,8 @@ impl Cache {
             // the last instruction's pipeline stall just like step_until.
             if !block.upper.is_empty() {
                 let now = cpu.cycles + (ran_total + stalls) as u64;
-                b.vu0.cycle = b.vu0.cycle.max(now);
-                let (issued,cost)=match block.upper_native.as_ref().and_then(|s| s.get()).and_then(Option::as_ref) {
-                    Some(run) => run.run(&mut b.vu0,budget),
-                    None => b.vu0.issue_run(&block.upper,budget),
-                };
+                b.vu0.advance(now);
+                let (issued,cost)=block.upper.run(&mut b.vu0,budget);
                 stalls += cost-issued;
                 ran_total += issued;
                 pc = pc.wrapping_add(4*issued);
@@ -1257,7 +1387,7 @@ impl Cache {
         };
         let Some(bytes) = bytes else { return false };
         if e.block.is_none() {
-            e.block = measured(&mut self.stats,&mut self.arena,pc, bytes, Target::Iop).map(Box::new);
+            e.block = measured(&mut self.stats,&mut self.arena,pc, pc, bytes, Target::Iop).map(Box::new);
             if e.block.is_none() {
                 e.hot = 255;
                 return false;
@@ -1281,7 +1411,7 @@ impl Cache {
             if p.hits < 64 {
                 p.hits += 1;
                 if p.hits == 64 {
-                    p.native = measured(&mut self.stats,&mut self.arena,pc,&bytes[..budget as usize*4],Target::Iop).map(Box::new);
+                    p.native = measured(&mut self.stats,&mut self.arena,pc,pc,&bytes[..budget as usize*4],Target::Iop).map(Box::new);
                 }
             }
             let Some(short) = p.native.as_deref() else { return false };
@@ -1476,10 +1606,11 @@ fn span_end(cpu: &Ee, va: u32, pa: u32, m: &Access) -> Option<u32> {
 #[derive(Clone, Copy)]
 enum Target { Ee, Prefix, Iop }
 
-fn measured(stats: &mut Option<Stats>, arena: &mut Arena, pc: u32, bytes: &[u8], target: Target) -> Option<Block> {
-    let Some(s) = stats else { return compile_path(arena,pc,bytes,target,None) };
+/// `pa` is the physical address of `pc`.
+fn measured(stats: &mut Option<Stats>, arena: &mut Arena, pc: u32, pa: u32, bytes: &[u8], target: Target) -> Option<Block> {
+    let Some(s) = stats else { return compile_path(arena,pc,[pa;2],bytes,target,None) };
     let start = std::time::Instant::now();
-    let result = compile_path(arena,pc,bytes,target,None);
+    let result = compile_path(arena,pc,[pa;2],bytes,target,None);
     s.elapsed += start.elapsed();
     s.compiled += result.is_some() as u64;
     result
@@ -1500,24 +1631,25 @@ fn call_target<'a>(cpu:&Ee, b:&'a Bus, target:u32) -> Option<(u32,&'a [u8])> {
 // Compile at most one call across a delay slot. Use the same entry
 // register analysis for operands on both sides. A slow or dependent
 // load still ends the trace, and a short budget uses a caller prefix.
-fn join_call(arena:&mut Arena,cpu:&Ee,b:&Bus,pc:u32,head:&Block)->Option<Block> {
+fn join_call(arena:&mut Arena,cpu:&Ee,b:&Bus,pc:u32,pa:u32,head:&Block)->Option<Block> {
     let n = head.words.len()/4;
     if !head.scalar || n<2 || n+2>MAX { return None; }
     let br=decode(u32::from_le_bytes(head.words[n*4-8..n*4-4].try_into().ok()?));
     if !matches!(br.op,Op::Jal|Op::J) {return None;}
     let target=(pc.wrapping_add(n as u32*4-4)&0xf0000000)|(br.imm<<2);
     if target & 0xffff_e000 == 0x8000_0000 || target == pc {return None;}
-    let (_,bytes)=call_target(cpu,b,target)?;
+    let (other,bytes)=call_target(cpu,b,target)?;
     let mut source=head.words.clone();
     source.extend_from_slice(&bytes[..bytes.len().min((MAX-n)*4)]);
-    let joined=compile_path(arena,pc,&source,Target::Ee,Some((n,target)))?;
+    let joined=compile_path(arena,pc,[pa,other],&source,Target::Ee,Some((n,target)))?;
     (joined.scalar && joined.words.len()>=head.words.len()+8).then_some(joined)
 }
 
 #[cold]
-fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], target:Target,
+fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Target,
                 continuation:Option<(usize,u32)>) -> Option<Block> {
     let iop = matches!(target, Target::Iop);
+    let place = at.map(|pa| pa & !4095);
     // Short prefixes are called through their parent only. No cache
     // entry can jump to them, so omit the second guarded body.
     let link = matches!(target, Target::Ee);
@@ -1608,7 +1740,11 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], target:Target,
         }
         // Stores cannot alias this code page. Keep the arithmetic and
         // return branch of a store sequence together, but stop at padding.
-        if after_store && !has_branch && i.raw == 0 {
+        // A NOP right before a branch is a compiler's load delay, not
+        // padding: a spin counter kept on the stack must stay one loop.
+        if after_store && !has_branch && i.raw == 0 && (iop
+            || !bytes.get((ops.len() + 1) * 4..).and_then(|b| b.first_chunk())
+                .is_some_and(|w| branch(decode(u32::from_le_bytes(*w)).op))) {
             break;
         }
         let mut store = false;
@@ -1690,14 +1826,14 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], target:Target,
         exits &= !(1 << ops.len());
         has_branch = true;
     }
-    let mut upper = Vec::new();
+    let mut upper = Macros::default();
     let mut upper_raw = Vec::new();
     if !iop && exits == 0 && !has_branch && !matches!(timed, Some((_, Timed::Divider(_))))
         && !ops.iter().any(|i| trapping(i.op)) {
         for word in bytes[ops.len()*4..].chunks_exact(4) {
             let raw = u32::from_le_bytes(word.try_into().ok()?);
             let Some(op) = aruanps2_vu::decode_macro(raw) else { break };
-            upper.push(op);
+            upper.ops.push(op);
             upper_raw.push(raw);
         }
     }
@@ -1708,16 +1844,15 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], target:Target,
     if ops.len() < 2 && timed.is_none() && upper.is_empty() && !single {
         return None;
     }
-    let upper_native = arena.macros.compile(&upper_raw);
-    // Only completed translations have a stable address. The owning Arc
-    // stays in this block, including while the entry is in the spill map.
-    let macros = upper_native.as_ref().and_then(|s| s.get()).and_then(Option::as_ref);
+    upper.native = arena.macros.compile(&upper_raw);
+    let upper = Box::new(upper);
+    let macros = (!upper.is_empty()).then_some(&*upper);
     if ops.is_empty() {
         let code = if link && let Some(run) = macros {
             let mut a = VecAssembler::<X64Relocation>::new(0);
             let next = pc.wrapping_add(4 * upper.len() as u32);
-            chain::emit(&mut a,pc,&[],&[],None,Some((next,next)),false,false,false,false,
-                false,false,false,None,None,Some(run),None,false).and_then(|at| {
+            chain::Link { pc,at:place,successor:Some((next,next)),macros:Some(run),..Default::default() }
+                .emit(&mut a).and_then(|at| {
                     let mut code = arena.install(a.finalize().ok()?)?;
                     code.link = arena.address(&code)?.wrapping_add(at) as usize;
                     Some(code)
@@ -1725,17 +1860,19 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], target:Target,
         } else { None };
         return Some(Block {
             continuation: None,
+            place,
             scalar:false,
             timed:None,
             prefixes: Vec::new(),
-            interlock: true,
+            interlock: Some(0),
+            cuts: (0, 0),
+            device: false,
             vu: true,
             fpu: false,
             cop0: false,
             fpu_first: [u8::MAX; 32],
             code,
             words: bytes[..upper.len() * 4].to_vec(),
-            upper_native,
             upper,
             access,
             repeat: false,
@@ -1828,7 +1965,126 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], target:Target,
             m.step = delta as i16;
             true
         });
+    // A register-only loop with no writes cannot change its condition.
+    // Once taken back to the start, consume whole iterations up to the
+    // scheduler deadline. Annulled slots still leave via the annul path.
+    // RAM polling is also stable when each changed input is overwritten
+    // before use. RAM, scratchpad and device clocks stay fixed in a slice.
+    let mut defined = 1u32;
+    let inert = (timed.is_none() || vu_poll) && exits == 0 && !access.iter().any(|m| m.store) && repeat && ops.iter().all(|i| {
+        if uses_fpu(i.op) || trapping(i.op) || packed(i.op)
+            || matches!(i.op, Op::Qmtc2 | Op::Qmfc2 | Op::Lqc2 | Op::Movz | Op::Movn)
+            || unaligned(i.op) {
+            return false;
+        }
+        // CFC2 consumes only the sampled control word. Repeated reads
+        // in this slice redefine rt before a mask or branch uses it.
+        if i.op == Op::Cfc2 {
+            defined |= 1u32 << i.rt;
+            return true;
+        }
+        let mut reads = 1u32 << i.rs;
+        if memory(i.op).is_none() && i.op != Op::Lui {
+            reads |= 1u32 << i.rt;
+        }
+        // A load only reads the low 32 bits of its base register.
+        if memory(i.op).is_some() && loop_base.is_some() { reads = 0; }
+        let stable = reads & written & !defined == 0;
+        defined |= 1u32 << dest(*i).unwrap();
+        stable
+    });
+    let scalar_block = !iop && timed.is_none() && upper.is_empty() && !repeat && !stream
+            && !ops.iter().any(|i|
+                matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
+    let vector = ops.iter().any(|i|matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
+    let fpu = ops.iter().any(|i|uses_fpu(i.op));
+    let cop0 = ops.iter().any(|i| matches!(i.op, Op::Cache | Op::Mfc0));
+    // Stable memory addresses can be guarded once for all iterations.
+    // Exits with partial issue or a likely delay slot still use the
+    // standalone path so their fractional trip can be retired precisely.
+    let whole = exits == 0 && !ops.iter().any(|i| trapping(i.op) || likely(i.op));
+    // Any other loop chains one trip at a time: a trip that leaves early
+    // returns its prefix like a straight block, and a full trip jumps to
+    // its own entry again under the same budget.
+    let trips = repeat && (inert || whole);
+    // A reservation is safe after the operand guards only when every
+    // path issues the timed instruction and retires the whole block.
+    let hilo = match timed {
+        Some((at,Timed::HiLo {pipe, latency})) if whole && upper.is_empty() => Some((at,pipe,latency)),
+        _ => None,
+    };
+    // The same holds for a divide, which always ends its block.
+    let divider = match timed {
+        Some((_,Timed::Divider(word))) if whole => Some(word),
+        _ => None,
+    };
+    // Mirror the operand checks of fpu_issue, including fd and
+    // unused fields. Only the first use can incur a pending wait.
+    let mut fpu_first = [u8::MAX; 32];
+    for (n, i) in ops.iter().enumerate().rev() {
+        match i.op {
+            Op::Swc1 => fpu_first[i.rt as usize] = n as u8,
+            Op::Mfc1 => fpu_first[i.rd as usize] = n as u8,
+            op if arithmetic(op) || matches!(op, Op::MovS | Op::AbsS | Op::NegS) => {
+                for r in [i.rd, i.rt, i.sa] { fpu_first[r as usize] = n as u8; }
+            }
+            _ => {}
+        }
+    }
+    let fpu = fpu || matches!(timed, Some((_, Timed::Divider(_))));
+    let uses = (fpu && whole && !repeat && hilo.is_none())
+        .then_some((&fpu_first, (ops.len() + upper.len()) as u32));
+    let pc_at = |n:usize| match continuation {
+        Some((split,to)) if n >= split => to.wrapping_add((n-split) as u32 * 4),
+        _ => pc.wrapping_add(n as u32 * 4),
+    };
+    let cop2 = match timed {
+        Some((_, Timed::Cop2(rd))) if !repeat && !inert => Some(rd as u32),
+        _ => None,
+    };
+    let linked = if link && (timed.is_none() || hilo.is_some() || divider.is_some() || cop2.is_some()) && !stream {
+        let successor = if !has_branch {
+            let next = pc_at(ops.len() + upper.len());
+            Some((next, next))
+        } else {
+            let br = ops[ops.len()-2];
+            let delay = pc_at(ops.len()-2).wrapping_add(4);
+            match br.op {
+                Op::Jr | Op::Jalr => None,
+                Op::J | Op::Jal => {
+                    let target = (delay & 0xf000_0000) | (br.imm << 2);
+                    Some((target, target))
+                }
+                _ => Some((delay.wrapping_add(br.imm << 2), delay.wrapping_add(4))),
+            }
+        };
+        // Only scalar paths with stable reads and no side effects outside
+        // the GPR bank can participate in a linked polling cycle.
+        let read_only = scalar_block && !fpu && !cop0 && !access.iter().any(|m| m.store)
+            && !ops.iter().any(|i| packed(i.op) || trapping(i.op)
+                || matches!(i.op, Op::Mfsa | Op::Mtsa | Op::Mtsab | Op::Mtsah));
+        Some(chain::Link { pc,at:place,count:ops.len() as i32,access:&access,split:continuation,successor,
+            partial:exits!=0 || ops.iter().any(|i|trapping(i.op)),likely:ops.iter().any(|i|likely(i.op)),
+            fpu,cop0,vector,inert,repeat:trips && !inert,loop_base:loop_base.filter(|_| trips),
+            macros,hilo,read_only,uses,divider,cop2 })
+    } else {None};
     let mut a = VecAssembler::<X64Relocation>::new(0);
+    // The linked form of a scalar block without early exits is one straight
+    // line: its guards, the body, its way on. The body then runs with a trip
+    // count of zero, which a standalone call never asks for. Everything else
+    // calls the body.
+    let tail_link = link && timed.is_none() && upper.is_empty() && !repeat && !stream
+        && exits == 0 && ops.iter().all(|i| !trapping(i.op) && !likely(i.op)
+            && !matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
+    let mut entry = None;
+    let guards = linked.filter(|_| tail_link).and_then(|l| {
+        let at = a.offset().0;
+        let guards = l.guards(&mut a)?;
+        entry = Some(at);
+        dynasm!(a; .arch x64; xor edx,edx; xor r9d,r9d);
+        Some(guards)
+    });
+    let start = a.offset().0;
     let mut slot = 0i32;
     // RAX retains the last scalar write-through result until an emitter
     // consumes it. Every exit still has a fully materialized register file.
@@ -1852,10 +2108,6 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], target:Target,
             ; movsxd rax,eax; mov [rcx+reg],rax; mov eax,pc as i32
             ; mov edx,exit; cmovz eax,edx; shl r9,32; or rax,r9; ret);
     }
-    let pc_at = |n:usize| match continuation {
-        Some((split,to)) if n >= split => to.wrapping_add((n-split) as u32 * 4),
-        _ => pc.wrapping_add(n as u32 * 4),
-    };
     if exits != 0 {
         allocated_until = alloc::linked(&mut a, pc, &ops, exits, access.len() == 1,
                                         &mut slot, &displacements);
@@ -2457,45 +2709,13 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], target:Target,
         let addr = pc_at(ops.len()) as i32;
         dynasm!(a;mov r10d,addr)
     }
-    // Standalone calls always request one or more trips. A zero trip
-    // count is reserved for a tail jump from the native chain guard.
-    // These scalar bodies have no stack arguments or early returns.
-    let tail_link = link && timed.is_none() && upper.is_empty() && !repeat && !stream
-        && exits == 0 && ops.iter().all(|i| !trapping(i.op) && !likely(i.op)
-            && !matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
-    let tail = tail_link.then(|| a.new_dynamic_label());
-    if let Some(label) = tail {
-        dynasm!(a;test r9d,r9d;jz =>label);
+    if let Some(guards) = guards {
+        dynasm!(a;test r9d,r9d;jnz >alone;mov esi,r10d);
+        linked.as_ref().unwrap().leave(&mut a,guards);
+        dynasm!(a;alone:);
     }
     dynasm!(a;dec r9d);
-    // A register-only loop with no writes cannot change its condition.
-    // Once taken back to the start, consume whole iterations up to the
-    // scheduler deadline. Annulled slots still leave via the annul path.
-    // RAM polling is also stable when each changed input is overwritten
-    // before use. RAM, scratchpad and device clocks stay fixed in a slice.
-    let mut defined = 1u32;
-    let inert = (timed.is_none() || vu_poll) && exits == 0 && !access.iter().any(|m| m.store) && !dependent_load && repeat && ops.iter().all(|i| {
-        if uses_fpu(i.op) || trapping(i.op) || packed(i.op)
-            || matches!(i.op, Op::Qmtc2 | Op::Qmfc2 | Op::Lqc2 | Op::Movz | Op::Movn)
-            || unaligned(i.op) {
-            return false;
-        }
-        // CFC2 consumes only the sampled control word. Repeated reads
-        // in this slice redefine rt before a mask or branch uses it.
-        if i.op == Op::Cfc2 {
-            defined |= 1u32 << i.rt;
-            return true;
-        }
-        let mut reads = 1u32 << i.rs;
-        if memory(i.op).is_none() && i.op != Op::Lui {
-            reads |= 1u32 << i.rt;
-        }
-        // A load only reads the low 32 bits of its base register.
-        if memory(i.op).is_some() && loop_base.is_some() { reads = 0; }
-        let stable = reads & written & !defined == 0;
-        defined |= 1u32 << dest(*i).unwrap();
-        stable
-    });
+    let inert = inert && !dependent_load;
     if inert {
         dynasm!(a;cmp r10d,pc as i32;jne >done;xor r9d,r9d;done:);
     } else if count_loop && repeat {
@@ -2524,86 +2744,28 @@ fn compile_path(arena: &mut Arena, pc:u32, bytes:&[u8], target:Target,
     if ops.iter().any(|i| likely(i.op)) {
         dynasm!(a;annul:;dec r9d;bts r9d,31;mov eax,r10d;shl r9,32;or rax,r9;ret);
     }
-    let scalar_block = !iop && timed.is_none() && upper.is_empty() && !repeat && !stream
-            && !ops.iter().any(|i|
-                matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
-    let vector = ops.iter().any(|i|matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
-    let fpu = ops.iter().any(|i|uses_fpu(i.op));
-    let cop0 = ops.iter().any(|i| matches!(i.op, Op::Cache | Op::Mfc0));
-    // Stable memory addresses can be guarded once for all iterations.
-    // Exits with partial issue or a likely delay slot still use the
-    // standalone path so their fractional trip can be retired precisely.
-    let whole = exits == 0 && !ops.iter().any(|i| trapping(i.op) || likely(i.op));
-    // Any other loop chains one trip at a time: a trip that leaves early
-    // returns its prefix like a straight block, and a full trip jumps to
-    // its own entry again under the same budget.
-    let trips = repeat && (inert || whole);
-    // A reservation is safe after the operand guards only when every
-    // path issues the timed instruction and retires the whole block.
-    let hilo = match timed {
-        Some((at,Timed::HiLo {pipe, latency})) if whole && upper.is_empty() => Some((at,pipe,latency)),
-        _ => None,
-    };
-    let entry = if link && (timed.is_none() || hilo.is_some()) && (upper.is_empty() || macros.is_some()) && !stream {
-        let successor = if !has_branch {
-            let next = pc_at(ops.len() + upper.len());
-            Some((next, next))
-        } else {
-            let br = ops[ops.len()-2];
-            let delay = pc_at(ops.len()-2).wrapping_add(4);
-            match br.op {
-                Op::Jr | Op::Jalr => None,
-                Op::J | Op::Jal => {
-                    let target = (delay & 0xf000_0000) | (br.imm << 2);
-                    Some((target, target))
-                }
-                _ => Some((delay.wrapping_add(br.imm << 2), delay.wrapping_add(4))),
-            }
-        };
-        // Only scalar paths with stable reads and no side effects outside
-        // the GPR bank can participate in a linked polling cycle.
-        let read_only = scalar_block && !fpu && !cop0 && !access.iter().any(|m| m.store)
-            && !ops.iter().any(|i| packed(i.op) || trapping(i.op)
-                || matches!(i.op, Op::Mfsa | Op::Mtsa | Op::Mtsab | Op::Mtsah));
-        chain::emit(&mut a,pc,&bytes[..ops.len()*4],&access,continuation,successor,
-            exits!=0 || ops.iter().any(|i|trapping(i.op)),ops.iter().any(|i|likely(i.op)),fpu,cop0,vector,inert,trips && !inert,loop_base.filter(|_| trips),tail,macros,hilo,read_only)
-    } else {None};
-    // A non-linkable PC can still have a standalone translation.
-    if entry.is_none() && let Some(label)=tail {
-        dynasm!(a;=>label;ud2);
-    }
+    if let Some(l) = linked.filter(|_| !tail_link) { entry = l.emit(&mut a); }
     let mut native=arena.install(a.finalize().ok()?)?;
     if let Some(at)=entry {
         native.link=arena.address(&native)?.wrapping_add(at) as usize;
     }
+    native.offset.0 += start;
     Some(Block {
         continuation,
+        place,
         scalar:scalar_block,
         timed,
         prefixes: Vec::new(),
-        interlock: !upper.is_empty() || ops.iter().any(|i| matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Cfc2) && i.raw & 1 != 0),
+        interlock: ops.iter().position(|i| matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Cfc2) && i.raw & 1 != 0)
+            .or((!upper.is_empty()).then_some(ops.len())).map(|at| at as u32),
         vu: !upper.is_empty() || vector || matches!(timed, Some((_, Timed::Cop2(_)))),
-        fpu: matches!(timed, Some((_, Timed::Divider(_)))) || fpu,
+        fpu,
         cop0,
-        fpu_first: {
-            // Mirror the operand checks of fpu_issue, including fd and
-            // unused fields. Only the first use can incur a pending wait.
-            let mut first = [u8::MAX; 32];
-            for (n, i) in ops.iter().enumerate().rev() {
-                match i.op {
-                    Op::Swc1 => first[i.rt as usize] = n as u8,
-                    Op::Mfc1 => first[i.rd as usize] = n as u8,
-                    op if arithmetic(op) || matches!(op, Op::MovS | Op::AbsS | Op::NegS) => {
-                        for r in [i.rd, i.rt, i.sa] { first[r as usize] = n as u8; }
-                    }
-                    _ => {}
-                }
-            }
-            first
-        },
+        fpu_first,
+        cuts: (0, 0),
+        device: false,
         code: Some(native),
         words: bytes[..(ops.len()+upper.len()) * 4].to_vec(),
-        upper_native,
         upper,
         access,
         repeat,
@@ -2619,6 +2781,20 @@ mod tests {
     use aruanps2_ee::{EeBus, reg};
     const COLLISION_STRIDE: u32 = (1 << HASH_SHIFT) + 4;
 
+    /// A CPU past its reset, as a kernel leaves it: Status.ERL is clear, so
+    /// chains are allowed, and the TLB maps the device registers.
+    fn running() -> Ee {
+        let mut e = Ee::new();
+        e.cop0[reg::STATUS] &= !aruanps2_ee::status::ERL;
+        for (n, page) in [0x1000_0000u32, 0x1200_0000].into_iter().enumerate() {
+            // Two pages of 16 MiB, valid and writable.
+            let lo = |pa: u32| pa >> 12 << 6 | 6;
+            e.tlb[46 + n] = aruanps2_ee::TlbEntry { mask: 0x01ff_e000, hi: page, lo0: lo(page), lo1: lo(page + 0x100_0000), g: true };
+        }
+        e.refresh();
+        e
+    }
+
     #[test]
     fn native_mmio_store_retires_once_before_rechecking_devices() {
         let start=0x80004000;
@@ -2628,7 +2804,7 @@ mod tests {
             c.enabled=true;
             c.entry(start).hot=12;
             let (mut b,mut reference)=(Bus::new(),Bus::new());
-            let (mut fast,mut slow)=(Ee::new(),Ee::new());
+            let (mut fast,mut slow)=(running(),running());
             for e in [&mut fast,&mut slow] {
                 e.jump(start);
                 e.gpr[1]=0xa0000000 | reg;
@@ -2658,7 +2834,7 @@ mod tests {
         let mut c=Cache::new();
         c.enabled=true;
         let mut b=Bus::new();
-        let mut e=Ee::new();
+        let mut e=running();
         let start=0x80004000;
         c.entry(start).hot=12;
         for (i,w) in [0x2421ffff,0x1420_fffe,0].into_iter().enumerate() {
@@ -2686,7 +2862,7 @@ mod tests {
         let mut c=Cache::new();
         c.enabled=true;
         let mut b=Bus::new();
-        let mut e=Ee::new();
+        let mut e=running();
         let start=0x80004000;
         c.entry(start).hot=12;
         for (i,w) in [0x24210001,0x1420_0001,0,12].into_iter().enumerate() {
@@ -2694,7 +2870,7 @@ mod tests {
         }
         let mut worker=crate::vujit::Worker::open().unwrap();
         // Warm the guarded chain entry to start the worker on dispatch.
-        let mut warm=Ee::new();
+        let mut warm=running();
         warm.jump(start);
         c.run(&mut warm,&mut b,1024);
         assert_ne!(c.entry(start).link,0);
@@ -2719,7 +2895,7 @@ mod tests {
         for (i,w) in words.iter().enumerate() { b.write32(0x4000+i as u32*4,*w); }
         b.write32(0x4000+words.len() as u32*4,0xc);
         for second in [0x80006000,0x80007000] {
-            let mut cpu=Ee::new();
+            let mut cpu=running();
             cpu.jump(start);
             cpu.gpr[1]=0x80006000;
             cpu.gpr[2]=second;
@@ -2742,9 +2918,12 @@ mod tests {
             &raw const b.dmac.ch[0].chcr, &raw const b.dmac.ch[0].tadr);
         let access = |offset: u32, size: u8, span: u16| Access { base: 1, offset, size, span, step: 0, store: false, at: 0, unaligned: false };
         let read = |crossing: bool, b: &mut Bus, slots: &mut [std::mem::MaybeUninit<[u32; 18]>; MAX], va: u32, m: Access, i: usize| {
-            let banks = chain::Banks { scratch: std::ptr::null_mut(), trace: false, busy: false, intc, vif, gif, tag,
+            let mut pages = vec![0; 1 << 20];
+            pages[(va >> 12) as usize] = (va & !4095) | 1;
+            let banks = chain::Banks { direct: std::ptr::null_mut(), pages: pages.as_ptr(), segments: 0xff, ram: std::ptr::null_mut(),
+                stamps: std::ptr::null(), cpu: std::ptr::null_mut(), scratch: std::ptr::null_mut(), trace: false, busy: false, intc, vif, gif, tag,
                 bus: std::ptr::from_mut(b), samples: slots.as_mut_ptr(), poll: std::ptr::null_mut(), crossing, hilo:std::ptr::null_mut(), deadline:0, stalls:std::cell::Cell::new(0) };
-            chain::special(&banks, va, (va & !4095) | 1, chain::mode(&m, i) as u32)
+            chain::special(&banks, va, chain::mode(&m, i) as u32)
         };
         let p = read(false, &mut b, &mut slots, 0x1000_2000, access(0, 8, 8), 0);
         assert!(!p.is_null(), "IPU_CMD read in a chain");
@@ -2768,7 +2947,7 @@ mod tests {
         let mut b=Bus::new();
         let mut c=Cache::new();
         c.enabled=true;
-        let mut e=Ee::new();
+        let mut e=running();
         e.cop0[reg::STATUS]=0; // ERL bypasses TLB entries in kuseg.
         e.tlb[0]=aruanps2_ee::TlbEntry{mask:0x6000,hi:0x70000000,lo0:0x80000006,lo1:0,g:true};
         e.refresh();
@@ -2815,7 +2994,7 @@ mod tests {
             }
         }
         let fresh = || {
-            let mut e = Ee::new();
+            let mut e = running();
             e.jump(start);
             e.gpr[1] = 0x80006000;
             e.gpr[4] = 0x80004100;
@@ -2853,7 +3032,7 @@ mod tests {
         let mut b = Bus::new();
         let mut c = Cache::new();
         c.enabled = true;
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(0x80004000);
         cpu.gpr[1] = 0x80006000;
         cpu.gpr[4] = 0x80004100;
@@ -2878,7 +3057,7 @@ mod tests {
         let start = 0x80004000;
         let mut b = Bus::new();
         let mut c = Cache::new();
-        let mut e = Ee::new();
+        let mut e = running();
         c.enabled = true;
         c.entry(start).hot = 12;
         // LW I_STAT, BEQ to the load, LUI to restore its base.
@@ -2913,8 +3092,8 @@ mod tests {
             *c.entry(start) = Entry { pc: start, hot: 12, ..Entry::default() };
             for n in [12, 27] {
                 b.iop_ram[0]=n;
-                let mut fast=Ee::new();
-                let mut slow=Ee::new();
+                let mut fast=running();
+                let mut slow=running();
                 for cpu in [&mut fast,&mut slow] { cpu.jump(start); cpu.gpr[1]=addr; }
                 assert!(c.run(&mut fast,&mut b,2));
                 slow.step(&mut b);
@@ -2948,7 +3127,7 @@ mod tests {
         let mut b=Bus::new();
         let mut c=Cache::new();
         c.enabled=true;
-        let mut cpu=Ee::new();
+        let mut cpu=running();
         let start=0x80004000;
         b.hle=Some(Box::new(Kernel::new()));
         b.write32(0x4000,0x03e00008); // jr ra
@@ -2985,15 +3164,15 @@ mod tests {
         c.entry(start).hot = 12;
         c.entry(start + 8).hot = 255;
         c.entry(start + 12).hot = 12;
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         cpu.gpr[2] = 7;
         // Game code runs with the kernel's Status (no boot vectors).
         cpu.cop0[reg::STATUS] = crate::kernel::STATUS_GAME & !aruanps2_ee::status::IE;
         cpu.refresh();
-        let mut check = Ee::new();
+        let mut check = running();
         check.r = cpu.r.clone();
-        assert!(c.run(&mut cpu, &mut b, 100));
+        assert!(c.run(&mut cpu, &mut b, 1000));
         assert_eq!(cpu.pc, start + 20, "the window must go on after the call");
         while check.pc != start + 20 { check.step(&mut reference); }
         assert_same_ee(&cpu, &check);
@@ -3006,7 +3185,7 @@ mod tests {
         let mut b=Bus::new();
         let mut c=Cache::new();
         c.enabled=true;
-        let mut cpu=Ee::new();
+        let mut cpu=running();
         let start=0x80004000;
         // LQC2 vf1,0(a0); SQC2 vf1,16(a0); LWC1 f3,0(a0); SWC1 f3,32(a0).
         for (i,word) in [0xd8810000,0xf8810010,0xc4830000,0xe4830020,12].into_iter().enumerate() {
@@ -3042,7 +3221,7 @@ mod tests {
         let mut b=Bus::new();
         let mut c=Cache::new();
         c.enabled=true;
-        let mut cpu=Ee::new();
+        let mut cpu=running();
         let start=0x80004ff4;
         // SW v0,0(sp); ADDIU sp,sp,4096; ADDIU v1,zero,8.
         for (off,word) in [(0x4ff4,0xafa20000),(0x4ff8,0x27bd1000),(0x4ffc,0x24030008),
@@ -3073,7 +3252,7 @@ mod tests {
         let mut b=Bus::new();
         let mut c=Cache::new();
         c.enabled=true;
-        let mut cpu=Ee::new();
+        let mut cpu=running();
         let start=0x80004000;
         c.entry(start).hot=12;
         for (off,word) in [(0x4000,0x2402000a),(0x4004,0x08001800),(0x4008,0x24420005),
@@ -3100,7 +3279,7 @@ mod tests {
         b.write32(0x5000,0x24420004);
         b.write32(0x5004,0x24420008);
         b.write32(0x5008,0xc);
-        let mut cpu=Ee::new();
+        let mut cpu=running();
         cpu.jump(start);
         c.entry(start).hot=12;
         assert!(c.run(&mut cpu,&mut b,2));
@@ -3131,7 +3310,7 @@ mod tests {
         b.write32(0x6000, 0x24430001);
         b.write32(0x6004, 0x03e00008);
         b.write32(0x6008, 0x24640001);
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         c.entry(start).hot=12;
         assert!(c.run(&mut cpu,&mut b,5));
@@ -3180,7 +3359,7 @@ mod tests {
         let mut b=Bus::new();
         let mut c=Cache::new();
         c.enabled=true;
-        let mut cpu=Ee::new();
+        let mut cpu=running();
         cpu.jump(start);
         cpu.gpr[1]=1;
         for (n,w) in [0x14200004,0x24020007,0x24430001,0x24640002,12,
@@ -3202,7 +3381,7 @@ mod tests {
             let mut c = Cache::new();
             c.enabled = true;
             c.entry(start).hot = 12;
-            let mut cpu = Ee::new();
+            let mut cpu = running();
             cpu.jump(start);
             cpu.r.gpr[1] = taken as u128;
             for (n,w) in [0x14200004,0x24020007,0x24430001,0x24640002,12].into_iter().enumerate() {
@@ -3226,7 +3405,7 @@ mod tests {
                 let mut c = Cache::new();
                 c.enabled = true;
                 c.entry(start).hot = 12;
-                let mut cpu = Ee::new();
+                let mut cpu = running();
                 cpu.jump(start);
                 cpu.r.gpr[1] = one;
                 cpu.r.gpr[3] = three;
@@ -3251,7 +3430,7 @@ mod tests {
         let mut c=Cache::new();
         c.enabled=true;
         c.entry(start).hot=12;
-        let mut cpu=Ee::new();
+        let mut cpu=running();
         cpu.jump(start);
         cpu.gpr[1]=7;
         cpu.gpr[4]=0x80006000;
@@ -3277,7 +3456,7 @@ mod tests {
             let mut c = Cache::new();
             c.enabled = true;
             c.entry(start).hot = 12;
-            let mut cpu = Ee::new();
+            let mut cpu = running();
             cpu.jump(start);
             cpu.r.gpr[1] = value as u128;
             for (n,w) in [opcode,0x24210001,0x24220007,0x24430001,12].into_iter().enumerate() {
@@ -3298,7 +3477,7 @@ mod tests {
         let mut c = Cache::new();
         c.enabled = true;
         c.entry(start).hot = 12;
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         cpu.gpr[2] = 0xa0003ff0;
         // Descending pairs of source words, ascending destination pairs.
@@ -3327,7 +3506,7 @@ mod tests {
         let mut c = Cache::new();
         c.enabled = true;
         c.entry(start).hot = 12;
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         cpu.gpr[1] = 0x80006000;
         cpu.gpr[2] = 0x80006004;
@@ -3351,7 +3530,7 @@ mod tests {
             let mut c = Cache::new();
             c.enabled = true;
             c.entry(start).hot = 12;
-            let mut cpu = Ee::new();
+            let mut cpu = running();
             cpu.jump(start);
             let edge = if delta > 0 { 0x4000 } else { 0x4ffc };
             cpu.r.gpr[1] = (0xa0000000u32 + edge).wrapping_sub((delta*4) as u32) as u128;
@@ -3377,7 +3556,7 @@ mod tests {
             let mut c=Cache::new();
             c.enabled=true;
             c.entry(start).hot=12;
-            let mut cpu=Ee::new();
+            let mut cpu=running();
             cpu.jump(start);
             cpu.r.gpr[1]=0x80006000;
             b.write32(0x6000,taken as u32);
@@ -3398,7 +3577,7 @@ mod tests {
 
     #[test]
     fn native_translation_matches_fault_checked_path() {
-        let cpu = Ee::new();
+        let cpu = running();
         for va in [0,0x70000001,0x80000000,0x9fffffff,0xbfc00010,0xffffffff] {
             for store in [true,false] {
                 assert_eq!(cpu.native_address(va,store),cpu.block_data_address(va,store));
@@ -3412,8 +3591,8 @@ mod tests {
         let mut b = Bus::new();
         let mut c = Cache::new();
         c.enabled = true;
-        let mut cpu = Ee::new();
-        let mut reference = Ee::new();
+        let mut cpu = running();
+        let mut reference = running();
         let mut seed = 193u32;
         for pass in 0..192 {
             cpu.jump(start);
@@ -3452,7 +3631,7 @@ mod tests {
         c.enabled=true;
         c.entry(start).hot=12;
         let mut b=Bus::new();
-        let mut cpu=Ee::new();
+        let mut cpu=running();
         cpu.jump(start);
         cpu.r.gpr[1]=0x80006000;
         b.write32(0x6000,0x7fff_ffff);
@@ -3468,7 +3647,7 @@ mod tests {
     #[test]
     fn direct_window_checks_page_and_code_alias() {
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         let mut c = Cache::new();
         c.enabled = true;
         let start = 0x80004000;
@@ -3498,12 +3677,12 @@ mod tests {
     #[test]
     fn slab_reuse_preserves_live_blocks() {
         let mut a = Arena::default();
-        let first = a.install(vec![0xc3; 16384]).unwrap();
+        let first = a.install(vec![0xc3; Arena::SLAB]).unwrap();
         let second = a.install(vec![0xc3]).unwrap();
         assert_ne!(first.slab,second.slab);
         let slot = first.slab;
         drop(first);
-        let third = a.install(vec![0xc3;16380]).unwrap();
+        let third = a.install(vec![0xc3;Arena::SLAB-4]).unwrap();
         assert_eq!(third.slab,slot);
         assert!(a.address(&second).is_some());
         assert!(a.address(&third).is_some());
@@ -3516,7 +3695,7 @@ mod tests {
         c.enabled = true;
         c.entry(start).hot = 12;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         cpu.r.gpr[1] = 0x80001000;
         b.write32(0,0x24210004);
@@ -3544,7 +3723,7 @@ mod tests {
             cpu.r.gpr[2] = 0x8000_5000;
         };
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         setup(&mut b, &mut cpu);
         let mut c = Cache::new();
         c.enabled = true;
@@ -3564,7 +3743,7 @@ mod tests {
             }
         }
         let mut rb = Bus::new();
-        let mut reference = Ee::new();
+        let mut reference = running();
         setup(&mut rb, &mut reference);
         while reference.pc != start + 12 {
             reference.step(&mut rb);
@@ -3599,7 +3778,7 @@ mod tests {
                         cpu.r.gpr[2] = (0x8000_5018 + k) as i32 as i64 as u64 as u128;
                         cpu.r.gpr[3] = value;
                     };
-                    let (mut b, mut cpu) = (Bus::new(), Ee::new());
+                    let (mut b, mut cpu) = (Bus::new(), running());
                     setup(&mut b, &mut cpu);
                     let mut c = Cache::new();
                     c.enabled = true;
@@ -3609,7 +3788,7 @@ mod tests {
                     let slot = cache_index(start);
                     assert!(c.entries[slot].block.is_some(), "not compiled: op {op:X}");
                     assert_eq!(cpu.pc, start + 8, "not native: op {op:X} k {k} imm {imm:X}");
-                    let (mut rb, mut reference) = (Bus::new(), Ee::new());
+                    let (mut rb, mut reference) = (Bus::new(), running());
                     setup(&mut rb, &mut reference);
                     while reference.pc != start + 8 {
                         reference.step(&mut rb);
@@ -3648,7 +3827,7 @@ mod tests {
                 cpu.r.gpr[4] = if taken { 0 } else { u64::MAX as u128 };
             };
             let stop = if taken { start + 24 } else { start + 12 };
-            let (mut b, mut cpu) = (Bus::new(), Ee::new());
+            let (mut b, mut cpu) = (Bus::new(), running());
             setup(&mut b, &mut cpu);
             let mut c = Cache::new();
             c.enabled = true;
@@ -3663,7 +3842,7 @@ mod tests {
                 guard += 1;
                 assert!(guard < 64, "op {op:X} taken {taken} pc {:08X}", cpu.pc);
             }
-            let (mut rb, mut reference) = (Bus::new(), Ee::new());
+            let (mut rb, mut reference) = (Bus::new(), running());
             setup(&mut rb, &mut reference);
             while reference.pc != stop {
                 reference.step(&mut rb);
@@ -3706,7 +3885,7 @@ mod tests {
                     cpu.r.gpr[6] = 0x5555_5555_5555_5555_AAAA_AAAA_AAAA_AAAA;
                     cpu.r.gpr[7] = 0x8000_5010u32 as i32 as i64 as u64 as u128;
                 };
-                let (mut b, mut cpu) = (Bus::new(), Ee::new());
+                let (mut b, mut cpu) = (Bus::new(), running());
                 setup(&mut b, &mut cpu);
                 let mut c = Cache::new();
                 c.enabled = true;
@@ -3714,7 +3893,7 @@ mod tests {
                 let end = cpu.cycles + 32;
                 assert!(c.run(&mut cpu, &mut b, end), "program {p} k {k}");
                 assert_eq!(cpu.pc, stop, "not native: program {p} k {k}");
-                let (mut rb, mut reference) = (Bus::new(), Ee::new());
+                let (mut rb, mut reference) = (Bus::new(), running());
                 setup(&mut rb, &mut reference);
                 while reference.pc != stop {
                     reference.step(&mut rb);
@@ -3750,7 +3929,7 @@ mod tests {
                     cpu.r.gpr[3] = 0x1122_3344_5566_7788;
                     cpu.r.gpr[31] = (start + 20) as i32 as i64 as u64 as u128;
                 };
-                let (mut b, mut cpu) = (Bus::new(), Ee::new());
+                let (mut b, mut cpu) = (Bus::new(), running());
                 setup(&mut b, &mut cpu);
                 let mut c = Cache::new();
                 c.enabled = true;
@@ -3759,7 +3938,7 @@ mod tests {
                 assert!(c.run(&mut cpu, &mut b, end));
                 // The block ran natively through the jump and its delay slot.
                 assert_eq!(cpu.pc, start + 20, "jump {jump:08X} op {op:X}");
-                let (mut rb, mut reference) = (Bus::new(), Ee::new());
+                let (mut rb, mut reference) = (Bus::new(), running());
                 setup(&mut rb, &mut reference);
                 while reference.pc != start + 20 {
                     reference.step(&mut rb);
@@ -3780,8 +3959,8 @@ mod tests {
         c.entry(start).hot = 12;
         let mut b = Bus::new();
         let mut reference = Bus::new();
-        let mut cpu = Ee::new();
-        let mut check = Ee::new();
+        let mut cpu = running();
+        let mut check = running();
         for (e, bus) in [(&mut cpu,&mut b),(&mut check,&mut reference)] {
             e.jump(start);
             e.cop0[reg::STATUS] |= aruanps2_ee::status::CU2;
@@ -3800,6 +3979,155 @@ mod tests {
         assert_eq!(b.vu0.vf,reference.vu0.vf);
     }
 
+    /// A caller at 0x4000 that calls the user page 0x0010_0000 for ever:
+    /// the callee adds the constant in its page to r2.
+    fn calling_user_code() -> (Bus, Ee, impl Fn(&mut Ee, u32)) {
+        let mut b = Bus::new();
+        for (i, w) in [0x0c040000u32, 0x24630001, 0x08001000, 0].into_iter().enumerate() {
+            b.write32(0x4000 + 4 * i as u32, w); // jal; addiu r3,1; j caller
+        }
+        for (page, w) in [(0x20000, 0x24420001u32), (0x30000, 0x24420100)] {
+            b.write32(page, w); // addiu r2,r2,1 or 0x100
+            b.write32(page + 4, 0xac820000); // sw r2,0(r4)
+            b.write32(page + 8, 0x03e00008); // jr ra
+            b.write32(page + 12, 0);
+        }
+        let map = |e: &mut Ee, pa: u32| {
+            // `jal` and `j` stay in their 256 MiB: both run at user addresses.
+            let lo = |pa: u32| pa >> 12 << 6 | 6;
+            e.tlb[0] = aruanps2_ee::TlbEntry { mask: 0, hi: 0x10_0000, lo0: lo(pa), lo1: lo(pa + 0x1000), g: true };
+            e.tlb[1] = aruanps2_ee::TlbEntry { mask: 0, hi: 0x4000, lo0: lo(0x4000), lo1: lo(0x5000), g: true };
+            e.refresh();
+        };
+        let mut e = running();
+        map(&mut e, 0x20000);
+        e.gpr[4] = 0x8005_0000;
+        e.jump(0x4000);
+        (b, e, map)
+    }
+
+    #[test]
+    fn links_look_again_when_the_mapping_changes() {
+        let (mut b, mut e, map) = calling_user_code();
+        let mut c = Cache::new();
+        c.enabled = true;
+        let mut go = |e: &mut Ee, b: &mut Bus| {
+            let end = e.cycles + 800;
+            while e.cycles < end { if !c.run(e, b, end) { e.step(b); } }
+            c.entries[cache_index(0x10_0000)].link
+        };
+        for _ in 0..40 { go(&mut e, &mut b); }
+        // The same address, other code: no byte of RAM changed.
+        for (pa, step) in [(0x30000, 0x100), (0x20000, 1), (0x30000, 0x100)] {
+            map(&mut e, pa);
+            e.jump(0x4000);
+            let (r2, r3) = (e.gpr[2], e.gpr[3]);
+            go(&mut e, &mut b);
+            assert_eq!(e.gpr[2] - r2, (e.gpr[3] - r3) * step, "{pa:x}");
+        }
+        map(&mut e, 0x20000);
+        e.jump(0x4000);
+        assert_ne!(go(&mut e, &mut b), 0, "linked again at its own place");
+    }
+
+    #[test]
+    fn linked_code_in_user_mode_cannot_reach_kernel_addresses() {
+        let (mut b, mut e, _) = calling_user_code();
+        let mut c = Cache::new();
+        c.enabled = true;
+        let mut go = |e: &mut Ee, b: &mut Bus, cycles: u64| {
+            let end = e.cycles + cycles;
+            while e.cycles < end { if !c.run(e, b, end) { e.step(b); } }
+        };
+        // The callee alone, returning to itself: first in kernel mode with a
+        // kernel address, then in user mode with one of its own.
+        e.gpr[31] = 0x10_0000;
+        e.jump(0x10_0000);
+        for _ in 0..40 { go(&mut e, &mut b, 800); }
+        assert_ne!(b.read32(0x50000), 0);
+        e.cop0[reg::STATUS] |= aruanps2_ee::status::KSU_USER;
+        e.gpr[4] = 0x5800;
+        e.refresh();
+        for _ in 0..4 { go(&mut e, &mut b, 800); }
+        assert_ne!(b.read32(0x5800), 0);
+        b.write32(0x50000, 7);
+        e.gpr[4] = 0x8005_0000;
+        e.jump(0x10_0000);
+        go(&mut e, &mut b, 8);
+        assert_eq!(b.read32(0x50000), 7);
+        assert_ne!(e.cop0[reg::STATUS] & aruanps2_ee::status::EXL, 0, "an address error");
+    }
+
+    #[test]
+    fn links_checked_under_erl_do_not_count_without_it() {
+        let (mut b, mut e, map) = calling_user_code();
+        let mut c = Cache::new();
+        c.enabled = true;
+        let mut go = |e: &mut Ee, b: &mut Bus| {
+            let end = e.cycles + 800;
+            while e.cycles < end { if !c.run(e, b, end) { e.step(b); } }
+        };
+        // Under ERL user addresses are physical ones: other code again.
+        b.write32(0x10_0000, 0x24421000); // addiu r2,r2,0x1000
+        b.write32(0x10_0004, 0x03e00008);
+        b.write32(0x10_0008, 0);
+        b.write32(0x6_0000, 0x4086_6000); // mtc0 r6,Status: both tables stay
+        let erl = |e: &mut Ee, b: &mut Bus, on: bool| {
+            let status = e.cop0[reg::STATUS] & !aruanps2_ee::status::ERL;
+            e.gpr[6] = (status | if on { aruanps2_ee::status::ERL } else { 0 }) as u128;
+            e.jump(0x8006_0000);
+            e.step(b);
+            assert_eq!(e.native_map_id().is_none(), on);
+        };
+        map(&mut e, 0x10_0000);
+        for _ in 0..40 { go(&mut e, &mut b); }
+        // From now on ERL chooses between two mappings that both stay.
+        map(&mut e, 0x20000);
+        for on in [false, true, false, true, false] {
+            erl(&mut e, &mut b, on);
+            e.jump(0x4000);
+            let (r2, r3) = (e.gpr[2], e.gpr[3]);
+            for _ in 0..4 { go(&mut e, &mut b); }
+            assert_eq!(e.gpr[2] - r2, (e.gpr[3] - r3) * if on { 0x1000 } else { 1 }, "ERL {on}");
+        }
+    }
+
+    #[test]
+    fn a_page_written_by_linked_code_can_become_code() {
+        let (mut b, mut e, _) = calling_user_code();
+        let mut c = Cache::new();
+        c.enabled = true;
+        let mut go = |e: &mut Ee, b: &mut Bus, cycles: u64| {
+            let end = e.cycles + cycles;
+            while e.cycles < end { if !c.run(e, b, end) { e.step(b); } }
+        };
+        // The callee, returning to itself, writes to 0x50000 until it is
+        // linked and the page has a table entry.
+        e.gpr[31] = 0x10_0000;
+        e.jump(0x10_0000);
+        for _ in 0..40 { go(&mut e, &mut b, 800); }
+        for n in 0..4u128 {
+            // Code there, next to the word written: li r5,n; j self.
+            b.write32(0x50000 + 4, 0x24050010 + n as u32);
+            b.write32(0x50000 + 8, 0x08014001);
+            b.write32(0x50000 + 12, 0);
+            e.jump(0x8005_0004);
+            for _ in 0..40 { go(&mut e, &mut b, 90); }
+            assert_eq!(e.gpr[5], 0x10 + n);
+            // The callee now replaces that instruction itself.
+            e.gpr[2] = 0x24050070 + n;
+            e.gpr[4] = 0x8005_0004;
+            e.jump(0x10_0000);
+            e.gpr[31] = 0x8005_0004;
+            for _ in 0..3 { go(&mut e, &mut b, 90); }
+            assert_eq!(e.gpr[5], 0x71 + n, "round {n}");
+            e.gpr[4] = 0x8005_0000;
+            e.gpr[31] = 0x10_0000;
+            e.jump(0x10_0000);
+            for _ in 0..4 { go(&mut e, &mut b, 800); }
+        }
+    }
+
     #[test]
     fn poll_reloaded_base_requires_matching_first_address() {
         let start = 0x80000000;
@@ -3807,12 +4135,12 @@ mod tests {
         c.enabled = true;
         c.entry(start).hot = 12;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
-        cpu.gpr[1] = 0x20000;
+        cpu.gpr[1] = 0x80020000;
         b.write32(0, 0x8c220000); // lw r2,0(r1)
         b.write32(4, 0x1040fffe); // beq r2,zero,start
-        b.write32(8, 0x3c010001); // lui r1,1
+        b.write32(8, 0x3c018001); // lui r1,0x8001
         b.write32(0x10000, 42);
         assert!(c.run(&mut cpu, &mut b, 90));
         assert_eq!((cpu.pc, cpu.cycles, cpu.gpr[2]), (start + 12, 6, 42));
@@ -3829,7 +4157,7 @@ mod tests {
         c.enabled = true;
         c.entry(start).hot = 12;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.gpr[1] = 0x1000f000;
         cpu.gpr[4] = 0x1000f010;
         b.intc.raise(crate::intc::INT_VBON);
@@ -3863,8 +4191,8 @@ mod tests {
             c.entry(start).hot = 12;
             let mut b = Bus::new();
             let mut reference = Bus::new();
-            let mut cpu = Ee::new();
-            let mut check = Ee::new();
+            let mut cpu = running();
+            let mut check = running();
             for (e, bus) in [(&mut cpu, &mut b), (&mut check, &mut reference)] {
                 e.jump(start);
                 e.gpr[1] = crate::bus::IPU_CMD as u128;
@@ -3891,7 +4219,7 @@ mod tests {
             c.enabled = true;
             c.entry(start).hot = 12;
             let mut b = Bus::new();
-            let mut cpu = Ee::new();
+            let mut cpu = running();
             cpu.jump(start);
             cpu.gpr[1] = crate::bus::IPU_CMD as u128;
             cpu.gpr[2] = 0x1111_2222_3333_4444;
@@ -3908,6 +4236,37 @@ mod tests {
             assert_eq!(b.read64(0x1008), 0x1212_2323_3434_4545);
             assert_eq!(cpu.gpr[2], 0x1313_2424_3535_4646);
         }
+    }
+
+    #[test]
+    fn a_block_cut_at_a_register_write_every_time_is_split_there() {
+        // addiu r4; sw r5,0x10(r1): GIF_CTRL; addiu r4 x2; j 0x40; nop
+        // 0x40: j start; nop
+        let start = 0x80000000;
+        let mut c = Cache::new();
+        c.enabled = true;
+        c.entry(start).hot = 12;
+        let mut b = Bus::new();
+        let mut cpu = running();
+        cpu.jump(start);
+        cpu.gpr[1] = 0x1000_2ff0;
+        for (i, w) in [0x24840001, 0xac250010, 0x24840001, 0x24840001, 0x08000010, 0].into_iter().enumerate() {
+            b.write32(i as u32 * 4, w);
+        }
+        b.write32(0x40, 0x08000000);
+        let mut dispatches = Vec::new();
+        for turn in 0..4 * CUTS as u64 {
+            let (from, mut n) = (cpu.cycles, 0);
+            while cpu.cycles < from + 8 {
+                if !c.run(&mut cpu, &mut b, from + 8) { cpu.step(&mut b); }
+                n += 1;
+            }
+            dispatches.push(n);
+            assert_eq!((cpu.pc, cpu.gpr[4] as u64), (start, 3 * (turn + 1)));
+        }
+        let head = c.entry(start).block.as_deref().unwrap();
+        assert_eq!((head.words.len(), head.device), (2 * 4, true), "the block ends behind the write");
+        assert!(dispatches.last() < dispatches.iter().skip(20).next(), "{dispatches:?}");
     }
 
     #[test]
@@ -3928,7 +4287,7 @@ mod tests {
                 c.enabled = true;
                 c.entry(start).hot = 12;
                 let mut b = Bus::new();
-                let mut cpu = Ee::new();
+                let mut cpu = running();
                 cpu.jump(start);
                 cpu.gpr[1] = base as u128;
                 cpu.gpr[2] = 0x1234_5678;
@@ -3953,13 +4312,42 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_span_follows_each_page_to_its_own_place() {
+        let mut b = Bus::new();
+        // lw r2,0xf00(r1); lw r3,0x1100(r1); j self; addiu r4,r4,1
+        for (i, w) in [0x8c220f00u32, 0x8c231100, 0x08001000, 0x24840001].into_iter().enumerate() {
+            b.write32(0x4000 + 4 * i as u32, w);
+        }
+        let mut e = running();
+        // Two neighbouring user pages that are none in RAM.
+        let lo = |pa: u32| pa >> 12 << 6 | 6;
+        e.tlb[0] = aruanps2_ee::TlbEntry { mask: 0, hi: 0x20_0000, lo0: lo(0x5_0000), lo1: lo(0x7_0000), g: true };
+        e.refresh();
+        for (at, v) in [(0x5_0000, 1), (0x5_0200, 2), (0x5_0f00, 3), (0x5_1100, 4), (0x7_0100, 5)] { b.write32(at, v); }
+        let mut c = Cache::new();
+        c.enabled = true;
+        let mut go = |e: &mut Ee, b: &mut Bus| {
+            let end = e.cycles + 800;
+            while e.cycles < end { if !c.run(e, b, end) { e.step(b); } }
+        };
+        // Within the first page until the block is linked, then across.
+        e.gpr[1] = 0x1f_f100;
+        e.jump(0x8000_4000);
+        for _ in 0..40 { go(&mut e, &mut b); }
+        assert_eq!((e.gpr[2], e.gpr[3]), (1, 2));
+        e.gpr[1] = 0x20_0000;
+        go(&mut e, &mut b);
+        assert_eq!((e.gpr[2], e.gpr[3]), (3, 5));
+    }
+
+    #[test]
     fn status_poll_folds_lui_and_observes_next_interrupt() {
         let start = 0x80000000;
         let mut c = Cache::new();
         c.enabled = true;
         c.entry(start).hot = 12;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         b.write32(0, 0x3c011001); // lui r1,0x1001
         b.write32(4, 0x8c22f000); // lw r2,-4096(r1)
@@ -3980,7 +4368,7 @@ mod tests {
             c.enabled = true;
             c.entry(start).hot = 12;
             let mut b = Bus::new();
-            let mut cpu = Ee::new();
+            let mut cpu = running();
             cpu.jump(start);
             cpu.gpr[1] = 0x80001000;
             b.write32(0, 0x8c220000); // lw r2,0(r1)
@@ -4006,8 +4394,8 @@ mod tests {
             b.write32(4, 0x45000003 | (branch << 16));
             b.write32(8, 0x24210001);
             for x in [0x80000000, 0xbf800000, 1, 0xff800000] {
-                let mut native = Ee::new();
-                let mut reference = Ee::new();
+                let mut native = running();
+                let mut reference = running();
                 for cpu in [&mut native, &mut reference] {
                     cpu.jump(start);
                     cpu.cop0[reg::STATUS] |= aruanps2_ee::status::CU1;
@@ -4031,7 +4419,7 @@ mod tests {
         for word in [0, 0x2421ffff, 0x34220004, 0x3c028000, 12] {
             b.write32(0x4000, 0x10000009);
             b.write32(0x4004, word);
-            let (mut fast, mut slow) = (Ee::new(), Ee::new());
+            let (mut fast, mut slow) = (running(), running());
             for e in [&mut fast, &mut slow] {
                 e.jump(0x80004000);
                 e.gpr[1] = 1 << 109;
@@ -4049,8 +4437,8 @@ mod tests {
     fn short_ee_prefix_needs_no_link_target() {
         let mut arena = Arena::default();
         let bytes = [0x2421_0001u32, 0x2421_0001].map(u32::to_le_bytes).concat();
-        let prefix = measured(&mut None, &mut arena, 0x8000_4000, &bytes, Target::Prefix).unwrap();
-        let full = measured(&mut None, &mut arena, 0x8000_4000, &bytes, Target::Ee).unwrap();
+        let prefix = measured(&mut None, &mut arena, 0x8000_4000, 0x4000, &bytes, Target::Prefix).unwrap();
+        let full = measured(&mut None, &mut arena, 0x8000_4000, 0x4000, &bytes, Target::Ee).unwrap();
         assert_eq!(prefix.code.unwrap().link, 0);
         assert_ne!(full.code.unwrap().link, 0);
     }
@@ -4061,7 +4449,7 @@ mod tests {
         let mut cache = Cache::new();
         cache.enabled = true;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         for i in 0..8 { b.write32(i * 4, 0x24210001); } // addiu r1,r1,1
         b.write32(32, 12);
         cache.entry(start).hot = EE_HOT;
@@ -4080,12 +4468,12 @@ mod tests {
         let mut c = Cache::new();
         c.enabled = true;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         b.write32(0, 0x24210001); // addiu r1,r1,1
         b.write32(4, 0x24210001);
         b.write32(8, 0x1000fffd);
         b.write32(12, 0x24210001);
-        for _ in 0..90 {
+        for _ in 0..ADMIT as u32 + 90 {
             cpu.jump(start);
             let end = cpu.cycles + 3;
             cpu.gpr[1] = 0;
@@ -4120,7 +4508,7 @@ mod tests {
                 for (i, op) in [word, 0x24630001, bank | 0x2012, 0x24850001, 12].into_iter().enumerate() {
                     bus.write32(0x4000 + i as u32 * 4, op);
                 }
-                let (mut fast, mut slow) = (Ee::new(), Ee::new());
+                let (mut fast, mut slow) = (running(), running());
                 for cpu in [&mut fast, &mut slow] {
                     cpu.jump(pc);
                     cpu.gpr[1] = n as u128;
@@ -4158,7 +4546,7 @@ mod tests {
             b.write32(0x4014, 12);
             *cache.entry(start) = Entry { pc: start, hot: 12, ..Default::default() };
             for input in [0, 1, i32::MAX] {
-                let (mut fast, mut slow) = (Ee::new(), Ee::new());
+                let (mut fast, mut slow) = (running(), running());
                 for e in [&mut fast, &mut slow] {
                     e.jump(start);
                     e.gpr[1] = input as u128;
@@ -4191,7 +4579,7 @@ mod tests {
             }
             b.write32(0x4008 + gap*4, 0x44041800);
             b.write32(0x400c + gap*4, 12);
-            let (mut fast, mut slow) = (Ee::new(), Ee::new());
+            let (mut fast, mut slow) = (running(), running());
             for e in [&mut fast, &mut slow] {
                 e.jump(start);
                 e.cop0[reg::STATUS] |= aruanps2_ee::status::CU1;
@@ -4221,7 +4609,7 @@ mod tests {
         *cache.entry(pc) = Entry { pc, hot: 12, ..Default::default() };
         for x in [0u64, !0, 0xffff_ffff_0000_0000, 0x8000_0000_7fff_ffff,
                   0x7fff_fffc_ffff_fffe, 0x00ff_0000_f000_0001, 0x4000_0000_0000_0002] {
-            let (mut fast, mut slow) = (Ee::new(), Ee::new());
+            let (mut fast, mut slow) = (running(), running());
             for e in [&mut fast, &mut slow] {
                 e.jump(pc);
                 e.gpr[1] = (0x12345678u128 << 64) | x as u128;
@@ -4243,7 +4631,7 @@ mod tests {
             b.write32(0x4000 + 4*i as u32, w);
         }
         cache.entry(start).hot = 12;
-        let (mut fast, mut slow) = (Ee::new(), Ee::new());
+        let (mut fast, mut slow) = (running(), running());
         for e in [&mut fast, &mut slow] {
             e.jump(start);
             e.cop0[reg::STATUS] |= aruanps2_ee::status::CU2;
@@ -4269,7 +4657,7 @@ mod tests {
         b.write32(0x4008, 0x20420001); // addi r2,r2,1
         b.write32(0x400c, 12);
         *cache.entry(start) = Entry { pc: start, hot: 12, ..Default::default() };
-        let (mut fast, mut slow) = (Ee::new(), Ee::new());
+        let (mut fast, mut slow) = (running(), running());
         for e in [&mut fast, &mut slow] {
             e.jump(start);
             e.cop0[reg::STATUS] |= aruanps2_ee::status::CU2;
@@ -4297,7 +4685,7 @@ mod tests {
         *cache.entry(pc) = Entry { pc, hot: 12, ..Default::default() };
         for v in [17, 0x8001, 0xffff] {
             b.ctc2(5, v);
-            let (mut fast, mut slow) = (Ee::new(), Ee::new());
+            let (mut fast, mut slow) = (running(), running());
             for e in [&mut fast, &mut slow] {
                 e.jump(pc);
                 e.cop0[reg::STATUS] |= aruanps2_ee::status::CU2;
@@ -4310,13 +4698,43 @@ mod tests {
             slow.step(&mut b);
             assert_same_ee(&fast, &slow);
         }
-        let mut disabled = Ee::new();
+        let mut disabled = running();
         disabled.jump(pc);
         disabled.cop0[reg::STATUS] &= !aruanps2_ee::status::CU2;
         assert!(!cache.run(&mut disabled, &mut b, 2));
         disabled.cop0[reg::STATUS] |= aruanps2_ee::status::CU2;
         b.vu0.start(0);
         assert!(!cache.run(&mut disabled, &mut b, 2), "interlock while VU0 runs");
+    }
+
+    #[test]
+    fn a_block_runs_up_to_its_interlock_while_vu0_runs() {
+        let pc = 0x80004000;
+        let mut b = Bus::new();
+        let mut cache = Cache::new();
+        cache.enabled = true;
+        // Cold Fear: matrix set-up between VCALLMS and the QMFC2.I that
+        // waits for the program.
+        for (i, word) in [0x24A50001u32, 0x24A60002, 0x8CA70000, 0x24E80003, 0x4822B801, 0x24490001, 12].into_iter().enumerate() {
+            b.write32(0x4000 + 4 * i as u32, word);
+        }
+        *cache.entry(pc) = Entry { pc, hot: 12, ..Default::default() };
+        for running_vu0 in [false, true] {
+            let (mut fast, mut slow) = (running(), running());
+            for e in [&mut fast, &mut slow] {
+                e.jump(pc);
+                e.gpr[5] = 0x8000_4FFF;
+                e.cop0[reg::STATUS] |= aruanps2_ee::status::CU2;
+            }
+            if running_vu0 { b.vu0.start(0); }
+            let steps = if running_vu0 { 4 } else { 6 };
+            let end = fast.cycles + 100;
+            let mut horizon = end;
+            cache.run_window(&mut fast, &mut b, end, &mut horizon);
+            assert_eq!(fast.pc, pc + 4 * steps, "VU0 running: {running_vu0}");
+            for _ in 0..steps { slow.step(&mut b); }
+            assert_same_ee(&fast, &slow);
+        }
     }
 
     #[test]
@@ -4330,7 +4748,7 @@ mod tests {
                 for (i, word) in [0x44811000, 0x460208c0 | op, 0x460208c3, 12].into_iter().enumerate() {
                     bus.write32(0x4000 + i as u32 * 4, word);
                 }
-                let (mut fast, mut slow) = (Ee::new(), Ee::new());
+                let (mut fast, mut slow) = (running(), running());
                 for cpu in [&mut fast, &mut slow] {
                     cpu.jump(pc);
                     cpu.cop0[reg::STATUS] |= aruanps2_ee::status::CU1;
@@ -4362,7 +4780,7 @@ mod tests {
                 jit.entry(start).hot = 12;
                 jit.entry(start+8).hot = 12;
                 for budget in std::iter::once(64).chain(2..50) {
-                    let (mut fast,mut reference) = (Ee::new(),Ee::new());
+                    let (mut fast,mut reference) = (running(),running());
                     for e in [&mut fast,&mut reference] {
                         e.jump(start);
                         e.gpr[1] = 92;
@@ -4402,7 +4820,7 @@ mod tests {
             b.write32(0x4008,0x24640001);
             b.write32(0x400c,0x0000000c);
             *c.entry(start)=Entry{pc:start,hot:12,..Default::default()};
-            let (mut fast,mut slow)=(Ee::new(),Ee::new());
+            let (mut fast,mut slow)=(running(),running());
             for e in [&mut fast,&mut slow] {
                 e.jump(start);
                 e.gpr[1]=0x80000003;
@@ -4433,12 +4851,12 @@ mod tests {
         cache.enabled = true;
         cache.entry(start).hot = 12;
         for exit in [6, 90] {
-            let mut fast = Ee::new();
+            let mut fast = running();
             fast.jump(start);
             fast.cop0[reg::COUNT] = u32::MAX - 2;
             fast.cop0[reg::COMPARE] = 15;
             fast.gpr[9] = exit;
-            let mut reference = Ee::new();
+            let mut reference = running();
             reference.r = fast.r.clone();
             assert!(cache.run(&mut fast, &mut b, 60));
             assert!(cache.entry(start).block.as_ref().unwrap().repeat);
@@ -4459,12 +4877,12 @@ mod tests {
         let mut cache = Cache::new();
         cache.enabled = true;
         cache.entry(start).hot = 12;
-        let mut fast = Ee::new();
+        let mut fast = running();
         fast.gpr[11] = 0xb000f000;
         for x in [0,1] {
             fast.jump(start);
             fast.gpr[8]=x;
-            let mut reference = Ee::new();
+            let mut reference = running();
             reference.r = fast.r.clone();
             let end = fast.cycles + 32;
             assert!(cache.run(&mut fast,&mut b,end));
@@ -4486,7 +4904,7 @@ mod tests {
         c.enabled=true;
         c.entry(start).hot=12;
         for (initial,expected,cycles,next) in [(0,-4,12,0),(1,0,3,12),(4,0,12,12),(5,1,12,0)] {
-            let mut cpu=Ee::new();
+            let mut cpu=running();
             cpu.jump(start);
             cpu.gpr[1]=(9u128<<64)|initial;
             cpu.cop0[reg::COMPARE]=cpu.cop0[reg::COUNT].wrapping_add(12);
@@ -4508,7 +4926,7 @@ mod tests {
         cache.enabled = true;
         cache.entry(start).hot = 12;
         for (counter, budget) in [(12, 17), (2, 55), (27, 82), (65535,65535)] {
-            let mut cpu = Ee::new();
+            let mut cpu = running();
             cpu.jump(start);
             cpu.gpr[1] = counter;
             assert!(cache.run(&mut cpu, &mut b, budget));
@@ -4528,7 +4946,7 @@ mod tests {
         c.enabled = true;
         c.entry(start).hot = 12;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         b.write32(24, 0x1000fff9);
         assert!(c.run(&mut cpu, &mut b, 127));
@@ -4544,7 +4962,7 @@ mod tests {
         c.enabled = true;
         c.entry(start).hot = 12;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         cpu.gpr[1] = 0x7fffffff;
         b.write32(0, 0x24420001);
@@ -4566,7 +4984,7 @@ mod tests {
         c.entry(start).hot = 12;
         c.entry(start + 16).hot = 12;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         cpu.gpr[1] = 0x7fffffff;
         b.write32(0x4000, 0x10000003);
@@ -4594,8 +5012,8 @@ mod tests {
                 if !packed(decode(raw).op) { continue; }
                 b.write32(0, raw);
                 *c.entry(start) = Entry { pc: start, hot: 12, ..Default::default() };
-                let mut cpu = Ee::new();
-                let mut check = Ee::new();
+                let mut cpu = running();
+                let mut check = running();
                 for e in [&mut cpu, &mut check] {
                     e.jump(start);
                     e.gpr[1] = 0x80007fff0000ffff7f0080ff12345678;
@@ -4638,8 +5056,8 @@ mod tests {
             let mut c = Cache::new();
             c.enabled = true;
             *c.entry(start) = Entry { pc: start, hot: 12, ..Default::default() };
-            let mut cpu = Ee::new();
-            let mut check = Ee::new();
+            let mut cpu = running();
+            let mut check = running();
             for e in [&mut cpu, &mut check] {
                 e.jump(start);
                 e.gpr[1] = 0x80007fff0000ffff7f0080ff12345678;
@@ -4667,7 +5085,7 @@ mod tests {
         // coprocessor-unusable exception, never run natively.
         let mut c = Cache::new();
         c.enabled = true;
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         *c.entry(start) = Entry { pc: start, hot: 12, ..Default::default() };
         assert!(c.run(&mut cpu, &mut b, 11));
@@ -4681,6 +5099,41 @@ mod tests {
         assert_eq!((cpu.pc, cpu.cycles), (start + 8, before), "user-mode CACHE ran natively");
         cpu.step(&mut b);
         assert_eq!((cpu.cop0[aruanps2_ee::reg::CAUSE] >> 2) & 31, 11);
+    }
+
+    #[test]
+    fn a_stack_counter_with_a_load_delay_nop_is_one_native_loop() {
+        // lw r2,4(r29); addiu r2,-1; sw r2,4(r29); lw r3,4(r29); nop;
+        // bne r3,r5,start; nop; SYSCALL. The NOP after the reload ended the
+        // block, so each trip left native code twice.
+        let start = 0x80100000;
+        let program = [0x8fa20004u32, 0x2442ffff, 0xafa20004, 0x8fa30004, 0, 0x1465fffa, 0, 0x0000000c];
+        let mut b = Bus::new();
+        for (n, w) in program.iter().enumerate() { b.write32(0x100000 + n as u32 * 4, *w); }
+        let mut c = Cache::new();
+        c.enabled = true;
+        *c.entry(start) = Entry { pc: start, hot: 12, ..Default::default() };
+        let prepare = |e: &mut Ee, b: &mut Bus| {
+            e.jump(start);
+            e.gpr[29] = 0x80200000;
+            e.gpr[5] = u64::MAX as u128;
+            b.write32(0x200004, 40);
+        };
+        // The first visit compiles the loop, the second runs it to its end.
+        // A budget that ends inside a trip must stop at the same place.
+        for budget in [400, 400, 100] {
+            let (mut cpu, mut check) = (running(), running());
+            prepare(&mut cpu, &mut b);
+            assert!(c.run(&mut cpu, &mut b, budget));
+            let left = b.read32(0x200004);
+            prepare(&mut check, &mut b);
+            while check.cycles < cpu.cycles { check.step(&mut b); }
+            assert_eq!(b.read32(0x200004), left);
+            assert_same_ee(&cpu, &check);
+            if budget == 400 { assert_eq!((cpu.pc, cpu.cycles, left), (start + 28, 41 * 7, u32::MAX)); }
+        }
+        let block = c.entry(start).block.as_ref().unwrap();
+        assert!(block.repeat && block.words.len() == 28, "the whole trip is one loop");
     }
 
     #[test]
@@ -4703,15 +5156,15 @@ mod tests {
             e.gpr[5] = 0;
         };
         // The first visit compiles the loop.
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         prepare(&mut cpu);
         c.run(&mut cpu, &mut b, 400);
         let block = c.entry(start).block.as_ref().unwrap();
         assert!(block.repeat && block.linked, "a loop with an internal exit");
         assert_ne!(c.entry(start).link, 0, "the loop must be chainable");
         // The second run enters through the chain.
-        let mut cpu = Ee::new();
-        let mut check = Ee::new();
+        let mut cpu = running();
+        let mut check = running();
         prepare(&mut cpu);
         prepare(&mut check);
         assert!(c.run(&mut cpu, &mut b, 400));
@@ -4742,7 +5195,7 @@ mod tests {
         let (mut b, mut reference) = (Bus::new(), Bus::new());
         let mut c = Cache::new();
         c.enabled = true;
-        let (mut cpu, mut check) = (Ee::new(), Ee::new());
+        let (mut cpu, mut check) = (running(), running());
         setup(&mut b, &mut c, &mut cpu, STATUS_GAME & !EIE);
         setup(&mut reference, &mut Cache::new(), &mut check, STATUS_GAME & !EIE);
         assert!(c.run(&mut cpu, &mut b, 100));
@@ -4753,7 +5206,7 @@ mod tests {
         let mut b = Bus::new();
         let mut c = Cache::new();
         c.enabled = true;
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         setup(&mut b, &mut c, &mut cpu, STATUS_GAME & !EIE);
         b.intc.mask = 1 << crate::intc::INT_VBON;
         b.intc.raise(crate::intc::INT_VBON);
@@ -4778,8 +5231,8 @@ mod tests {
         let mut c = Cache::new();
         c.enabled = true;
         *c.entry(start) = Entry { pc: start, hot: 12, ..Default::default() };
-        let mut cpu = Ee::new();
-        let mut check = Ee::new();
+        let mut cpu = running();
+        let mut check = running();
         for e in [&mut cpu, &mut check] {
             e.jump(start);
             e.gpr[2] = 0xaaaa_bbbb_cccc_dddd_eeee_ffff_1111_2222;
@@ -4816,7 +5269,7 @@ mod tests {
     fn idle_arena_reuses_translations_and_rejects_replaced_code() {
         static TEST: Pool=Pool::new(None);
         let mut b=Bus::new();
-        let mut cpu=Ee::new();
+        let mut cpu=running();
         let start=0x80000000;
         for i in 0..8 {
             let pc=start+i*COLLISION_STRIDE;
@@ -4856,7 +5309,7 @@ mod tests {
     fn cold_collisions_leave_native_entry_resident() {
         let start = 0x80004000;
         let mut bus = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         let mut cache = Cache::new();
         cache.enabled = true;
         bus.write32(0x4000, 0x24020001);
@@ -4894,8 +5347,8 @@ mod tests {
         let mut c = Cache::new();
         c.enabled = true;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
-        let mut check = Ee::new();
+        let mut cpu = running();
+        let mut check = running();
         let start = 0x80000000;
         for e in [&mut cpu, &mut check] {
             e.jump(start);
@@ -4933,7 +5386,7 @@ mod tests {
         c.entry(start).hot = 12;
         c.entry(start + 8).hot = 12;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         cpu.cop0[reg::COMPARE] = 4;
         // Two pairs of branch and delay slot, then back to the start.
@@ -4956,7 +5409,7 @@ mod tests {
             c.enabled = true;
             c.entry(start).hot = 12;
             let mut b = Bus::new();
-            let mut cpu = Ee::new();
+            let mut cpu = running();
             cpu.jump(start);
             cpu.gpr[1] = u128::from(taken);
             b.write32(0, 0x54200002); // bnel r1,r0,+2
@@ -4975,8 +5428,8 @@ mod tests {
         c.enabled = true;
         c.entry(start).hot = 12;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
-        let mut check = Ee::new();
+        let mut cpu = running();
+        let mut check = running();
         for e in [&mut cpu, &mut check] {
             e.jump(start);
             e.gpr[1] = 0x80001000;
@@ -5024,8 +5477,8 @@ mod tests {
         c.enabled = true;
         c.entry(start).hot = 12;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
-        let mut check = Ee::new();
+        let mut cpu = running();
+        let mut check = running();
         for e in [&mut cpu, &mut check] {
             e.jump(start);
             e.gpr[1] = 0x80001007;
@@ -5063,7 +5516,7 @@ mod tests {
         let mut c = Cache::new();
         c.enabled = true;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         b.write32(0, 0x8c220000);
         b.write32(4, 0x24420001);
         b.write32(8, 0xac220004);
@@ -5091,7 +5544,7 @@ mod tests {
         let mut c = Cache::new();
         c.enabled = true;
         c.entry(start).hot = 12;
-        let mut cpu = Ee::new();
+        let mut cpu = running();
         cpu.jump(start);
         cpu.cop0[reg::STATUS] |= aruanps2_ee::status::CU1;
         cpu.fpr[1] = 0xc1234567;
@@ -5112,8 +5565,8 @@ mod tests {
         let mut c=Cache::new();
         c.enabled=true;
         c.entry(start).hot=12;
-        let mut cpu=Ee::new();
-        let mut other=Ee::new();
+        let mut cpu=running();
+        let mut other=running();
         for (n,(op,s,t,d)) in [(2,1,2,3),(0,3,2,4),(24,4,3,0),(28,3,4,5),
             (1,5,4,5),(29,5,6,7),(30,7,5,0),(31,1,3,0)].into_iter().enumerate() {
             b.write32(0x4000+n as u32*4,0x46000000 | t<<16 | s<<11 | d<<6 | op);
@@ -5157,8 +5610,8 @@ mod tests {
             c.entry(start + 4*(prefix+2)).hot = 12;
             // Populate the entry before trying every cut through the run.
             for budget in [16, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16] {
-                let mut a = Ee::new();
-                let mut r = Ee::new();
+                let mut a = running();
+                let mut r = running();
                 for (cpu,bus) in [(&mut a,&mut b),(&mut r,&mut reference)] {
                     cpu.jump(start);
                     cpu.cop0[reg::STATUS] |= CU2;
@@ -5178,7 +5631,7 @@ mod tests {
                 assert_same_ee(&a,&r);
                 assert_eq!((b.vu0.cycle, b.vu0.vf), (reference.vu0.cycle, reference.vu0.vf));
             }
-            let mut a = Ee::new();
+            let mut a = running();
             a.jump(start);
             assert!(!c.run(&mut a,&mut b,20));
             a.cop0[reg::STATUS] |= CU2;
@@ -5211,7 +5664,7 @@ mod tests {
                     if load { words.push(LW); }
                     words.extend([ADD_S, ADDIU, VADD, VMUL, 0]);
                     let mut buses = [Bus::new(), Bus::new()];
-                    let mut cpus = [Ee::new(), Ee::new()];
+                    let mut cpus = [running(), running()];
                     for (b, e) in buses.iter_mut().zip(cpus.iter_mut()) {
                         for (n, &w) in words.iter().enumerate() { b.write32(0x4000 + 4 * n as u32, w); }
                         b.write32(0x1000, 0x1234_5678);
@@ -5249,14 +5702,256 @@ mod tests {
         }
     }
 
+    /// Divides end their block inside a native chain and later blocks wait
+    /// for the result there: random runs of DIV.S / SQRT.S / RSQRT.S, their
+    /// consumers and unrelated work, split by branches, at every budget and
+    /// with zero, denormal and huge operands, against single steps.
+    #[test]
+    fn chained_divides_and_waits_match_the_interpreter() {
+        let start = 0x8000_4000u32;
+        let mut seed = 0x8EBC_6AF0_9C88_C6E3u64;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let mut chained = 0;
+        for trial in 0..60 {
+            let mut words = Vec::new();
+            while words.len() < 28 {
+                let r = next();
+                let (fs, ft, fd) = (1 + (r >> 8) as u32 % 5, 1 + (r >> 12) as u32 % 5, 1 + (r >> 16) as u32 % 5);
+                let fpu = |funct: u32| 0x4600_0000 | ft << 16 | fs << 11 | fd << 6 | funct;
+                match r % 13 {
+                    0 | 1 => words.push(fpu(3)),
+                    2 => words.push(fpu(4) & !(31 << 11)),
+                    3 => words.push(fpu(0x16)),
+                    4 => words.push(fpu(0)),
+                    5 => words.push(fpu(2)),
+                    6 => words.push(0x4400_0000 | (12 + ft) << 16 | fs << 11), // mfc1
+                    7 => words.push(0xe541_0000 | ft << 16 | (r >> 20) as u32 % 8 * 4), // swc1 f,n(r10)
+                    // b +1 (the delay slot goes on to the next block).
+                    8 => words.extend([0x1000_0001, 0x2508_0001]),
+                    // add.s f6,f6,f6 leaves the result pending for the next block.
+                    9 => words.extend([fpu(3), 0x4606_3180, 0x1000_0001, 0x2508_0001, 0x440c_0000 | fd << 11]),
+                    _ => words.push(0x2508_0001 | (r >> 24) as u32 % 3 << 21 | 8 << 21),
+                }
+            }
+            words.push(0x0000_000c);
+            let mut c = Cache::new();
+            c.enabled = true;
+            let mut buses = [Bus::new(), Bus::new()];
+            for b in &mut buses {
+                for (n, &w) in words.iter().enumerate() { b.write32(0x4000 + 4 * n as u32, w); }
+            }
+            let end = start + 4 * (words.len() as u32 - 1);
+            for pc in (start..end).step_by(4) { c.entry(pc).hot = 12; }
+            let regs: [u32; 6] = std::array::from_fn(|_| {
+                let r = next();
+                [0, 1, 0x7fff_ffff, 0x8000_0000, 0xbf80_0000, 0x4040_0000 + (r >> 40) as u32, 0x3e00_0001, 0x4110_0000][r as usize % 8]
+            });
+            for budget in std::iter::once(400).chain(2..70) {
+                let mut cpus = [running(), running()];
+                for (e, b) in cpus.iter_mut().zip(&mut buses) {
+                    e.jump(start);
+                    e.cop0[reg::STATUS] |= aruanps2_ee::status::CU1;
+                    for r in 0..6 { e.fpr[r + 1] = regs[r]; }
+                    e.set_gpr32(10, 0x8000_1000);
+                    for n in 0..8 { b.write32(0x1000 + 4 * n, 0); }
+                }
+                let [fast, slow] = &mut cpus;
+                let [b0, b1] = &mut buses;
+                c.entry(end).hot = 0;
+                c.run(fast, b0, budget);
+                let mut issued = 0;
+                for _ in 0..80 {
+                    if slow.pc == fast.pc && slow.cycles >= fast.cycles { break; }
+                    issued = slow.cycles;
+                    slow.step(b1);
+                }
+                let label = format!("trial {trial} budget {budget} pc {:x} {words:08x?}", fast.pc);
+                assert!(issued < budget as u64, "issued at {issued}: {label}");
+                assert_same_ee(fast, slow);
+                assert_eq!((fast.pc, fast.cycles), (slow.pc, slow.cycles), "{label}");
+                let (mut x, mut y) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
+                fast.save(&mut x);
+                slow.save(&mut y);
+                assert!(x.buf == y.buf, "{label}");
+                for n in 0..8 { assert_eq!(b0.read32(0x1000 + 4 * n), b1.read32(0x1000 + 4 * n), "{label}"); }
+            }
+            // Blocks a divide ends can be entered from a chain.
+            chained += (0..words.len()).filter(|&n| words[n] & 0xffff_ffc0 >> 26 << 26 == 0x4400_0000
+                && matches!(words[n] & 0x3f, 3 | 4 | 0x16) && c.entry(start + 4 * n as u32).link != 0).count();
+        }
+        assert!(chained > 50, "{chained} divide blocks linked");
+    }
+
+    /// CFC2 and VU0 macro runs, also of operations without native code, stay
+    /// inside a native chain: random runs of them among loads, stores and
+    /// branches, at every budget, against single steps.
+    #[test]
+    fn chained_cfc2_and_mixed_macros_match_the_interpreter() {
+        let start = 0x8000_4000u32;
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let mut linked = [0; 2];
+        for trial in 0..60 {
+            let mut words = Vec::new();
+            while words.len() < 28 {
+                let r = next();
+                let (s, t, d) = (1 + (r >> 8) as u32 % 5, 1 + (r >> 12) as u32 % 5, 1 + (r >> 16) as u32 % 5);
+                let upper = |funct: u32| 0x4a00_0000 | ((r >> 20) as u32 & 15) << 21 | t << 16 | s << 11 | d << 6 | funct;
+                match r % 12 {
+                    // Status, MAC, clip flag, VPU-STAT, TPC and VI registers.
+                    0..=2 => words.push(0x4840_0000 | (12 + t) << 16 | [16, 17, 18, 29, 26, 1, 2, 3][(r >> 24) as usize % 8] << 11),
+                    3 => words.push(upper(0x28)),
+                    4 => words.extend([upper(0x2a), upper(0x2c)]),
+                    5 => words.push(0x4bc0_01ff | t << 16 | s << 11), // vclipw
+                    6 => words.push(0x4a00_0032 | (t % 4) << 16 | (s % 4) << 11 | d << 6), // viaddi
+                    7 => words.push(0xd940_0000 | t << 16 | (r >> 24) as u32 % 4 * 16), // lqc2 t,n(r10)
+                    8 => words.push(0xf940_0000 | t << 16 | (r >> 24) as u32 % 4 * 16), // sqc2 t,n(r10)
+                    9 => words.push(0x8d40_0000 | (12 + t) << 16 | (r >> 24) as u32 % 16 * 4), // lw
+                    10 => words.extend([0x1000_0001, 0x2508_0001]),
+                    _ => words.push(0x2508_0001),
+                }
+            }
+            words.push(0x0000_000c);
+            let mut c = Cache::new();
+            c.enabled = true;
+            let mut buses = [Bus::new(), Bus::new()];
+            for b in &mut buses { for (n, &w) in words.iter().enumerate() { b.write32(0x4000 + 4 * n as u32, w); } }
+            let end = start + 4 * words.len() as u32 - 4;
+            for pc in (start..end).step_by(4) { c.entry(pc).hot = 12; }
+            for budget in std::iter::once(400).chain(2..60) {
+                let mut cpus = [running(), running()];
+                for (e, b) in cpus.iter_mut().zip(&mut buses) {
+                    e.jump(start);
+                    e.cop0[reg::STATUS] |= aruanps2_ee::status::CU2;
+                    e.set_gpr32(10, 0x8000_1000);
+                    b.vu0 = aruanps2_vu::Vu::new(0);
+                    for r in 1..6 { b.vu0.vf[r] = std::array::from_fn(|k| (r as f32 * 1.5 - k as f32 * 2.25).to_bits()); }
+                    for n in 0..16 { b.write32(0x1000 + 4 * n, (n as f32 - 7.5).to_bits()); }
+                }
+                let [fast, slow] = &mut cpus;
+                let [b0, b1] = &mut buses;
+                c.entry(end).hot = 0;
+                c.run(fast, b0, budget);
+                for _ in 0..80 {
+                    if slow.pc == fast.pc && slow.cycles >= fast.cycles { break; }
+                    let from = slow.pc;
+                    slow.step(b1);
+                    assert!(from != end, "past the end");
+                }
+                let label = format!("trial {trial} budget {budget} pc {:x} {words:08x?}", fast.pc);
+                assert_eq!((fast.pc, fast.cycles), (slow.pc, slow.cycles), "{label}");
+                assert_same_ee(fast, slow);
+                let (mut x, mut y) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
+                b0.vu0.save(&mut x);
+                b1.vu0.save(&mut y);
+                assert!(x.buf == y.buf, "{label}");
+                for n in 0..16 { assert_eq!(b0.read32(0x1000 + 4 * n), b1.read32(0x1000 + 4 * n), "{label}"); }
+            }
+            for (n, w) in words.iter().enumerate() {
+                let link = c.entry(start + 4 * n as u32).link != 0;
+                linked[0] += (link && w >> 21 == 0x242) as u32;
+                linked[1] += (link && *w & 0xfe00_003f == 0x4a00_0032) as u32;
+            }
+        }
+        assert!(linked[0] > 50 && linked[1] > 20, "{linked:?} CFC2 / VIADDI blocks linked");
+    }
+
+    /// Scratchpad operands of chained blocks: every size in every page and
+    /// at both ends, several per block, with the page writable, read-only
+    /// (a store must still fault) and unmapped, against single steps.
+    #[test]
+    fn chained_scratchpad_operands_match_the_interpreter() {
+        let start = 0x8000_4000u32;
+        // LB LH LW LD LQ then SB SH SW SD SQ: r3 = n(r1), then n(r2) = r3.
+        for (load, store, size) in [(0x20u32, 0x28u32, 1u32), (0x21, 0x29, 2), (0x23, 0x2b, 4), (0x37, 0x3f, 8), (0x1e, 0x1f, 16)] {
+            let words = [load << 26 | 1 << 21 | 3 << 16, 0x2508_0001, store << 26 | 2 << 21 | 3 << 16,
+                load << 26 | 2 << 21 | 4 << 16, 0x1000_0001, 0, 0x2508_0001, store << 26 | 1 << 21 | 8 << 16, 12];
+            let mut b = Bus::new();
+            for (n, &w) in words.iter().enumerate() { b.write32(0x4000 + 4 * n as u32, w); }
+            let mut c = Cache::new();
+            c.enabled = true;
+            c.entry(start).hot = 12;
+            c.entry(start + 24).hot = 12;
+            let ends = [0u32, 0xff0, 0x1000, 0x1ff0, 0x2340, 0x3000, 0x3ff0];
+            for bits in [6u32, 2, 0] {
+                for (i, from) in ends.into_iter().enumerate() {
+                    let to = ends[(i + 3) % ends.len()];
+                    let mut cpus = [running(), running()];
+                    for e in &mut cpus {
+                        e.cop0[reg::STATUS] = 0;
+                        e.tlb[0] = aruanps2_ee::TlbEntry { mask: 0x6000, hi: 0x7000_0000, lo0: 0x8000_0000 | bits, lo1: 0, g: true };
+                        e.refresh();
+                        for (n, x) in e.scratchpad.iter_mut().enumerate() { *x = (n * 7 + n / 256) as u8; }
+                        e.jump(start);
+                        e.set_gpr32(1, 0x7000_0000 + from + (16 - size));
+                        e.set_gpr32(2, 0x7000_0000 + to + (16 - size));
+                    }
+                    let [fast, slow] = &mut cpus;
+                    c.entry(start + 32).hot = 0;
+                    let ran = c.run(fast, &mut b, 8);
+                    assert_eq!(ran, bits == 6, "size {size} bits {bits}");
+                    if ran { assert_eq!(fast.pc, start + 32); }
+                    while slow.cycles < fast.cycles { slow.step(&mut b); }
+                    let (mut x, mut y) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
+                    fast.save(&mut x);
+                    slow.save(&mut y);
+                    assert!(x.buf == y.buf, "size {size} bits {bits} from {from:x} to {to:x}: pc {:x} / {:x}", fast.pc, slow.pc);
+                    assert!(fast.scratchpad == slow.scratchpad);
+                }
+            }
+        }
+    }
+
+    /// An operation without a translation (here VU0 integer arithmetic,
+    /// alone and in a delay slot) is stepped inside the window: the window
+    /// goes on after it with the interpreter's clock and state.
+    #[test]
+    fn untranslated_operations_are_stepped_inside_the_window() {
+        const VIADD: u32 = 0x4a01_1070;
+        let start = 0x8000_4000u32;
+        let words = [0x2508_0001, 0x2508_0001, VIADD, 0x2508_0001, 0x2508_0001,
+            0x1500_0002, VIADD, 0x2508_0040, 0x2508_0001, 0x2508_0001, 12];
+        let mut buses = [Bus::new(), Bus::new()];
+        for b in &mut buses {
+            for (n, &w) in words.iter().enumerate() { b.write32(0x4000 + 4 * n as u32, w); }
+        }
+        let mut c = Cache::new();
+        c.enabled = true;
+        for n in 0..10 { c.entry(start + 4 * n).hot = 12; }
+        for (n, budget) in [100u64; 12].into_iter().chain(2..20).enumerate() {
+            c.entry(start + 40).hot = 0;
+            let mut cpus = [running(), running()];
+            for (e, b) in cpus.iter_mut().zip(&mut buses) {
+                e.jump(start);
+                e.cop0[reg::STATUS] |= aruanps2_ee::status::CU2;
+                b.vu0.vi[1] = 3;
+                b.vu0.vi[2] = 5;
+                let now = b.vu0.cycle + 100;
+                e.cycles = now;
+            }
+            let [fast, slow] = &mut cpus;
+            let [b0, b1] = &mut buses;
+            c.run(fast, b0, fast.cycles + budget);
+            // The first windows find out what has no translation.
+            if n == 11 { assert_eq!(fast.pc, start + 40, "the window must go on after the operation"); }
+            for _ in 0..20 {
+                if slow.pc == fast.pc && slow.in_delay == fast.in_delay && slow.cycles >= fast.cycles { break; }
+                slow.step(b1);
+            }
+            assert_same_ee(fast, slow);
+            assert_eq!(fast.cycles, slow.cycles, "budget {budget}");
+            assert_eq!((&b0.vu0.vi, b0.vu0.cycle), (&b1.vu0.vi, b1.vu0.cycle), "budget {budget}");
+        }
+    }
+
     #[test]
     fn scalar_paths_match_ee_flags_and_accumulator() {
         let start = 0x80000000;
         let mut c = Cache::new();
         c.enabled = true;
         let mut b = Bus::new();
-        let mut cpu = Ee::new();
-        let mut check = Ee::new();
+        let mut cpu = running();
+        let mut check = running();
         for e in [&mut cpu, &mut check] {
             e.jump(start);
             e.cop0[reg::STATUS] |= aruanps2_ee::status::CU1;

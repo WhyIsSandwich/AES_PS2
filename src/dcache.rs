@@ -15,8 +15,9 @@
 //! stored into it since) goes to the line's memory view instead of RAM.
 //! The next write-back of the line drops that view (the dirty line wins);
 //! an invalidate copies it into RAM (memory wins). FlushCache(0) writes
-//! the whole cache back and forgets every line. Lines never written back
-//! or invalidated behave exactly as before.
+//! the whole cache back, which is a clean point for every remembered line;
+//! a line no CACHE op named again for [`FLUSHES`] of them is forgotten.
+//! Lines never written back or invalidated behave exactly as before.
 //!
 //! Bounded: one slot per line address modulo [`SLOTS`]; a newer clean
 //! point at a colliding line replaces the slot (a held view there is
@@ -31,12 +32,19 @@
 //! (store, DHWBIN, SIF1 send, next request's stores, reply over SIF0,
 //! DHWBIN, send). Without this the reply replaces the next request's
 //! first words and the driver loads its bank header from the wrong place.
+//! The game flushes the cache every field, also between a send and the
+//! next request's stores: forgetting the line there lost a request in the
+//! same way (the match never finished loading).
 
 use crate::bus::EeRam;
 
 /// Remembered lines (a power of two).
 pub const SLOTS: usize = 1024;
 const EMPTY: u32 = u32::MAX;
+/// Whole-cache write-backs a line is remembered for after the last CACHE
+/// op that named it. Assumption (eviction is not modelled): a program that
+/// relies on a dirty line names it again within a few fields.
+const FLUSHES: u8 = 8;
 /// Sets of the 8 KiB two-way data cache (64-byte lines).
 const SETS: usize = 64;
 
@@ -51,9 +59,11 @@ struct Slot {
     clean: [u8; 64],
     /// Memory under a dirty line: `clean` plus the held SIF0 quadwords.
     memory: [u8; 64],
+    /// Whole-cache write-backs since a CACHE op named the line.
+    flushes: u8,
 }
 
-const FREE: Slot = Slot { line: EMPTY, held: false, clean: [0; 64], memory: [0; 64] };
+const FREE: Slot = Slot { line: EMPTY, held: false, flushes: 0, clean: [0; 64], memory: [0; 64] };
 
 #[derive(Default)]
 pub struct Coherence {
@@ -82,7 +92,7 @@ impl Coherence {
     pub(crate) fn save(&self, w: &mut aruan_snap::Writer) {
         w.u32(self.used.len() as u32);
         for s in self.slots.iter().filter(|s| s.line != EMPTY) {
-            w.u32(s.line);
+            w.u32(s.line | s.flushes as u32); // the line's low six bits are free
             w.bytes(&s.clean);
             w.bool(s.held);
             if s.held { w.bytes(&s.memory); }
@@ -97,12 +107,14 @@ impl Coherence {
         let mut slots = vec![FREE; SLOTS];
         let mut used = Vec::with_capacity(n);
         for _ in 0..n {
-            let line = r.u32()?;
+            let word = r.u32()?;
+            let (line, flushes) = (word & !63, (word & 63) as u8);
             let s = &mut slots[index(line)];
-            if line & 63 != 0 || line > crate::bus::RAM_MASK || s.line != EMPTY {
+            if flushes >= FLUSHES || line > crate::bus::RAM_MASK || s.line != EMPTY {
                 return Err("savestate: invalid cache line".into());
             }
             s.line = line;
+            s.flushes = flushes;
             used.push(index(line) as u16);
             r.bytes_into(&mut s.clean)?;
             s.held = r.bool()?;
@@ -168,11 +180,20 @@ impl Coherence {
         true
     }
 
-    /// FlushCache(0): every dirty line is written back.
-    pub fn write_back_all(&mut self) {
-        for i in self.used.drain(..) {
-            self.slots[i as usize] = FREE;
-        }
+    /// FlushCache(0): every dirty line is written back and is clean again.
+    pub fn write_back_all(&mut self, ram: &EeRam) {
+        let slots = &mut self.slots;
+        self.used.retain(|&i| {
+            let s = &mut slots[i as usize];
+            s.flushes += 1;
+            if s.flushes == FLUSHES {
+                *s = FREE;
+                return false;
+            }
+            s.held = false;
+            s.clean = line_of(ram, s.line);
+            true
+        });
     }
 
     /// The whole data cache invalidated without a write-back: held memory
@@ -183,7 +204,7 @@ impl Coherence {
             let l = self.slots[i].line;
             self.restore(i, l, ram);
         }
-        self.write_back_all();
+        self.write_back_all(ram);
     }
 
     fn remember(&mut self, line: u32, ram: &EeRam) {
@@ -195,7 +216,7 @@ impl Coherence {
         if s.line == EMPTY {
             self.used.push(i as u16);
         }
-        *s = Slot { line, held: false, clean: line_of(ram, line), memory: [0; 64] };
+        *s = Slot { line, held: false, flushes: 0, clean: line_of(ram, line), memory: [0; 64] };
     }
 
     fn restore(&mut self, i: usize, line: u32, ram: &mut EeRam) {
@@ -317,18 +338,30 @@ mod tests {
         assert_eq!(word(&mut b), 0xCCCC, "the held reply came back with the state");
     }
 
-    /// FlushCache(0) forgets the lines: a later SIF0 write lands at once.
+    /// FlushCache(0) is a clean point of the remembered lines: a store after
+    /// it makes the line dirty again (it survives the reply), without one
+    /// the reply lands at once. Lines nobody names again are forgotten.
     #[test]
-    fn write_back_all_forgets_every_line() {
+    fn write_back_all_cleans_the_remembered_lines() {
+        for (stores_again, seen) in [(true, 0xDDDD), (false, 0xCCCC)] {
+            let (mut b, mut e) = (Bus::new(), Ee::new());
+            let mut p = store(0xAAAA).to_vec();
+            p.push(cache(0x18));
+            p.extend(store(0xBBBB));
+            run(&mut e, &mut b, &p);
+            b.dcache.write_back_all(&b.ram);
+            if stores_again {
+                run(&mut e, &mut b, &store(0xDDDD));
+            }
+            sif0(&mut b, [0xCCCC, 1, 2, 3]);
+            assert_eq!(word(&mut b), seen);
+        }
         let (mut b, mut e) = (Bus::new(), Ee::new());
-        let mut p = store(0xAAAA).to_vec();
-        p.push(cache(0x18));
-        p.extend(store(0xBBBB));
-        run(&mut e, &mut b, &p);
-        assert_eq!(b.dcache.len(), 1);
-        b.dcache.write_back_all();
-        sif0(&mut b, [0xCCCC, 1, 2, 3]);
-        assert_eq!(word(&mut b), 0xCCCC);
+        run(&mut e, &mut b, &[cache(0x18)]);
+        for k in 0..super::FLUSHES {
+            assert_eq!(b.dcache.len(), 1, "after {k} flushes");
+            b.dcache.write_back_all(&b.ram);
+        }
         assert_eq!(b.dcache.len(), 0);
     }
 }

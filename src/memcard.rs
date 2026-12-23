@@ -124,23 +124,32 @@ pub fn erased_byte(card_flags: u8) -> u8 {
     }
 }
 
-/// Column parity of one byte, packed as the ECC's first byte expects:
-/// bit 0 = parity of bits 0,2,4,6; bit 1 = bits 1,3,5,7; bit 2 = bits
-/// 0,1,4,5; bit 4 = bits 2,3,6,7; bit 5 = bits 0-3; bit 6 = bits 4-7.
-fn column_parity(b: u8) -> u8 {
-    let p = |mask: u8| ((b & mask).count_ones() & 1) as u8;
-    p(0x55) | p(0xAA) << 1 | p(0x33) << 2 | p(0xCC) << 4 | p(0x0F) << 5 | p(0xF0) << 6
+/// The bits of a data byte behind bits 0, 1, 2, 4, 5 and 6 of the ECC's
+/// first byte: every group in its lower half, its complement in the upper.
+const COLUMN_GROUPS: [u8; 6] = [0x55, 0x33, 0x0F, 0xAA, 0xCC, 0xF0];
+/// The order cards of this core were written with at first. The consoles'
+/// own drivers take such pages for damaged, see `Card::from_bytes`.
+const COLUMN_GROUPS_OLD: [u8; 6] = [0x55, 0xAA, 0x33, 0xCC, 0x0F, 0xF0];
+
+/// Column parity of one byte, packed as the ECC's first byte expects.
+fn column_parity(b: u8, g: &[u8; 6]) -> u8 {
+    let p = |k: usize| ((b & g[k]).count_ones() & 1) as u8;
+    p(0) | p(1) << 1 | p(2) << 2 | p(3) << 4 | p(4) << 5 | p(5) << 6
 }
 
 /// The three ECC bytes of a 128-byte chunk: column parity, then the line
 /// parities (the XOR of `!index` and of `index` over every byte with odd
 /// parity), all inverted.
 pub fn ecc_chunk(chunk: &[u8]) -> [u8; 3] {
+    ecc_with(chunk, &COLUMN_GROUPS)
+}
+
+fn ecc_with(chunk: &[u8], groups: &[u8; 6]) -> [u8; 3] {
     let mut cp = 0u8;
     let mut lp0 = 0u8;
     let mut lp1 = 0u8;
     for (i, &b) in chunk.iter().enumerate() {
-        cp ^= column_parity(b);
+        cp ^= column_parity(b, groups);
         if b.count_ones() & 1 != 0 {
             lp0 ^= !(i as u8);
             lp1 ^= i as u8;
@@ -149,8 +158,8 @@ pub fn ecc_chunk(chunk: &[u8]) -> [u8; 3] {
     [!cp & 0x77, !lp0 & 0x7F, !lp1 & 0x7F]
 }
 
-/// The spare area of a page: 4 x 3 ECC bytes, then 4 bytes of 0
-/// (assumption: the unused tail is zero).
+/// The spare area of a page: 4 x 3 ECC bytes, then 4 bytes nobody checks
+/// (0 here; the consoles' own drivers leave them erased).
 pub fn page_spare(page: &[u8]) -> [u8; SPARE] {
     let mut s = [0u8; SPARE];
     for (k, chunk) in page.chunks(128).take(4).enumerate() {
@@ -405,10 +414,21 @@ impl Card {
     }
 
     /// A card from image bytes: 0x840000 bytes with ECC, or a plain
-    /// 8 MiB dump without spare areas (ECC is computed for it).
-    pub fn from_bytes(data: Vec<u8>) -> Result<Card, String> {
+    /// 8 MiB dump without spare areas (ECC is computed for it). Pages
+    /// whose ECC is in the old group order get the right one.
+    pub fn from_bytes(mut data: Vec<u8>) -> Result<Card, String> {
         if data.len() == CARD_BYTES {
-            return Ok(Card { data, dirty: false });
+            let mut dirty = false;
+            for p in data.chunks_mut(PAGE + SPARE) {
+                let (page, spare) = p.split_at_mut(PAGE);
+                let old = |k: usize| ecc_with(&page[k * 128..k * 128 + 128], &COLUMN_GROUPS_OLD);
+                if (0..4).all(|k| spare[k * 3..k * 3 + 3] == old(k)) {
+                    let new = page_spare(page);
+                    dirty |= spare[..12] != new[..12];
+                    spare[..12].copy_from_slice(&new[..12]);
+                }
+            }
+            return Ok(Card { data, dirty });
         }
         if data.len() == PAGES as usize * PAGE {
             let mut out = Vec::with_capacity(CARD_BYTES);
@@ -506,7 +526,7 @@ impl Card {
         };
         let p = &self.data[r];
         let erased = erased_byte(self.data[0x151]);
-        p.iter().all(|&b| b == erased) || p[PAGE..] == page_spare(&p[..PAGE])
+        p.iter().all(|&b| b == erased) || p[PAGE..PAGE + 12] == page_spare(&p[..PAGE])[..12]
     }
 
     fn write_cluster(&mut self, cluster: u32, data: &[u8]) {
@@ -654,12 +674,17 @@ mod tests {
             let e = ecc_chunk(&c);
             assert_eq!(e[1], (i as u8) & 0x7F, "byte {i}");
             assert_eq!(e[2], !(i as u8) & 0x7F, "byte {i}");
-            // Bit 0 is in column groups 0 (bit 0), 2 (bit 2), 4 (bit 5).
-            assert_eq!(e[0], !0x25u8 & 0x77);
         }
-        let mut c = [0u8; 128];
-        c[3] = 0x80; // bit 7: groups 1, 3, 5
-        assert_eq!(ecc_chunk(&c)[0], !0x52u8 & 0x77);
+        // The column part of each data bit: the lower groups in bits 0-2
+        // (bit 0 is in all of them), the upper ones in bits 4-6.
+        for (bit, want) in [0x07u8, 0x16, 0x25, 0x34, 0x43, 0x52, 0x61, 0x70]
+            .into_iter()
+            .enumerate()
+        {
+            let mut c = [0u8; 128];
+            c[3] = 1 << bit;
+            assert_eq!(ecc_chunk(&c)[0], !want & 0x77, "bit {bit}");
+        }
         let page: Vec<u8> = (0..512u32).map(|i| (i * 7) as u8).collect();
         let s = page_spare(&page);
         assert_eq!(&s[3..6], &ecc_chunk(&page[128..256]));
@@ -709,6 +734,36 @@ mod tests {
         // Same clock, same bytes.
         assert_eq!(format(CLOCK), img);
         assert_ne!(format(Timestamp { sec: 6, ..CLOCK }), img);
+    }
+
+    #[test]
+    fn cards_with_the_old_ecc_order_are_corrected() {
+        let good = format(CLOCK);
+        let mut old = good.clone();
+        for p in old.chunks_mut(PAGE + SPARE) {
+            let (page, spare) = p.split_at_mut(PAGE);
+            for k in 0..4 {
+                let e = ecc_with(&page[k * 128..k * 128 + 128], &COLUMN_GROUPS_OLD);
+                spare[k * 3..k * 3 + 3].copy_from_slice(&e);
+            }
+        }
+        // Erased pages have no ECC, a damaged one keeps what it holds.
+        let erased = 100 * (PAGE + SPARE);
+        old[erased..erased + PAGE + SPARE].fill(0);
+        let bad = 200 * (PAGE + SPARE);
+        old[bad + PAGE] ^= 0x01;
+        let bad_spare = old[bad + PAGE..bad + PAGE + SPARE].to_vec();
+        assert_ne!(old, good);
+        let mut card = Card::from_bytes(old).unwrap();
+        assert!(card.dirty);
+        for p in 0..PAGES {
+            assert_eq!(card.ecc_ok(p), p != 200, "page {p}");
+        }
+        assert_eq!(card.data[bad + PAGE..bad + PAGE + SPARE], bad_spare[..]);
+        assert!(card.data[erased..erased + PAGE + SPARE].iter().all(|&b| b == 0));
+        // A card in the right order is taken as it is.
+        card = Card::from_bytes(good.clone()).unwrap();
+        assert!(!card.dirty && card.data == good);
     }
 
     /// Adds "BASLUS-12345" with a file spanning two clusters by plain page

@@ -299,7 +299,7 @@ fn threads_run_in_priority_order() {
 }
 
 #[test]
-fn semaphore_service_uses_the_ee_clock_once_and_respects_user_handlers() {
+fn kernel_calls_use_the_ee_clock_once_and_respect_user_handlers() {
     let mut bus = Bus::new();
     let mut kernel = Kernel::new();
     kernel.semas[1] = Some(Sema { count: 1, max: 1, ..Default::default() });
@@ -327,8 +327,11 @@ fn semaphore_service_uses_the_ee_clock_once_and_respects_user_handlers() {
     assert_eq!(call(&mut ee, &mut bus, 0x45, 1, 129), 1);
     assert_eq!(call(&mut ee, &mut bus, 0x45, 1, 129), -1);
     assert_eq!(call(&mut ee, &mut bus, -0x43, 1, 129), 1);
-    assert_eq!(call(&mut ee, &mut bus, 0x44, 99999, 1), -1);
-    assert_eq!(call(&mut ee, &mut bus, 0x01, 1, 1), 0);
+    assert_eq!(call(&mut ee, &mut bus, 0x44, 99999, 129), -1);
+    // Every call takes time, also one that only asks: Virtua Fighter 4
+    // polls ReferSemaStatus in a loop until the next interrupt.
+    assert_eq!(call(&mut ee, &mut bus, 0x47, 99999, 129), -1);
+    assert_eq!(call(&mut ee, &mut bus, 0x01, 1, 129), 0);
     bus.write32(K_SYSTAB + 4 * 0x44, BASE + 0x100);
     call(&mut ee, &mut bus, 0x44, 1, 1);
     assert_eq!(ee.pc, BASE + 0x100);
@@ -376,6 +379,118 @@ fn semaphores_block_and_wake_with_preemption() {
     assert_eq!(l.len(), 4, "{l:X?}");
     assert_eq!([l[0], l[1], l[3]], [1, 2, 4]);
     assert!(l[2] >= 1, "WaitSema returned {}", l[2] as i32);
+}
+
+/// What the thread services answer, as measured on a console BIOS with the
+/// same calls. Regression (Devil May Cry 2): with 0 for a successful
+/// ResumeThread the movie player never woke its decoder.
+#[test]
+fn thread_services_answer_like_the_console() {
+    // T stores its argument, then every result of SleepThread.
+    let mut t = Asm::new();
+    t.log(A0);
+    for _ in 0..4 {
+        t.sys(0x32);
+        t.mov(S3, V0);
+        t.log(S3);
+    }
+    t.jr(RA);
+    let ta = BASE + 0x2000;
+    let mut m = Asm::new();
+    m.li(A0, 0);
+    m.li(A1, 5);
+    m.sys(0x29);
+    m.sys(0x2F);
+    m.mov(S3, V0);
+    m.log(S3);
+    thread_param(&mut m, PARAM, ta, STACKS, 40);
+    m.li(A0, PARAM);
+    m.sys(0x20);
+    m.mov(S2, V0);
+    m.log(S2);
+    // (service; thread: 0 = T, 1 = own, 2 = id 0, 3 = id 300; argument;
+    // result; what T logs before that result is).
+    const TID: i32 = 1000;
+    const ME: i32 = 1001;
+    let calls: &[(u32, u32, u32, i32, &[i32])] = &[
+        (0x39, 0, 0, -1, &[]),
+        (0x37, 0, 0, -1, &[]),
+        (0x33, 0, 0, -1, &[]),
+        (0x35, 0, 0, 0, &[]),
+        (0x2D, 0, 0, TID, &[]),
+        (0x25, 0, 0, -1, &[]),
+        (0x29, 0, 41, -1, &[]),
+        (0x22, 0, 7, TID, &[]),
+        (0x22, 0, 7, -1, &[]),
+        (0x37, 0, 0, TID, &[]),
+        (0x37, 0, 0, -1, &[]),
+        (0x39, 0, 0, TID, &[]),
+        (0x39, 0, 0, -1, &[]),
+        (0x33, 0, 0, TID, &[]),
+        (0x35, 0, 0, 1, &[]),
+        (0x35, 0, 0, 0, &[]),
+        (0x29, 0, 2, 40, &[7]),
+        (0x39, 0, 0, -1, &[]),
+        (0x37, 0, 0, TID, &[]),
+        (0x33, 0, 0, TID, &[]),
+        (0x39, 0, 0, TID, &[TID]),
+        (0x33, 0, 0, TID, &[TID]),
+        (0x2D, 0, 0, TID, &[-1]),
+        (0x21, 0, 0, -1, &[]),
+        (0x25, 0, 0, TID, &[]),
+        (0x25, 0, 0, -1, &[]),
+        (0x22, 0, 9, TID, &[]), // back at its first priority, 40
+        (0x25, 0, 0, TID, &[]),
+        (0x21, 0, 0, TID, &[]),
+        (0x21, 0, 0, -1, &[]),
+        (0x30, 0, 0, 0, &[]),
+        (0x22, 0, 0, -1, &[]),
+        (0x35, 0, 0, 0, &[]),
+        (0x2D, 0, 0, -1, &[]),
+        (0x30, 3, 0, -1, &[]),
+        (0x35, 3, 0, -1, &[]),
+        (0x33, 1, 0, -1, &[]),
+        (0x34, 1, 0, -1, &[]),
+        (0x33, 2, 0, -1, &[]),
+        (0x37, 1, 0, -1, &[]),
+        (0x37, 2, 0, -1, &[]),
+        (0x39, 1, 0, -1, &[]),
+        (0x25, 1, 0, -1, &[]),
+        (0x2D, 1, 0, ME, &[]),
+        (0x29, 1, 128, -1, &[]),
+        (0x29, 2, 6, 5, &[]),
+    ];
+    for &(n, who, arg, ..) in calls {
+        match who {
+            0 => m.mov(A0, S2),
+            1 => m.mov(A0, S3),
+            2 => m.li(A0, 0),
+            _ => m.li(A0, 300),
+        }
+        m.li(A1, arg);
+        m.sys(n as i32);
+        m.mov(S1, V0);
+        m.log(S1);
+    }
+    for prio in [6, 200] {
+        m.li(A0, prio);
+        m.sys(0x2B);
+        m.mov(S1, V0);
+        m.log(S1);
+    }
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (ta, &t)], 0)).unwrap();
+    p.run_frame();
+    assert!(!halted(&p), "{}", p.debug_report());
+    let l = log_of(&p);
+    let mut want = vec![l[0] as i32, l[1] as i32];
+    let id = |v: i32| match v { TID => l[1] as i32, ME => l[0] as i32, v => v };
+    for (.., result, before) in calls {
+        want.extend(before.iter().map(|&v| id(v)));
+        want.push(id(*result));
+    }
+    want.extend([6, -1]);
+    assert_eq!(l.iter().map(|&v| v as i32).collect::<Vec<_>>(), want);
 }
 
 #[test]
@@ -459,6 +574,71 @@ fn temporary_vblank_callback_returns_delivery_to_existing_client() {
     let mut p = Ps2::load_elf(&elf(&[(BASE, &m)], 0)).unwrap();
     p.run_cycles(10_000);
     assert_eq!(log_of(&p), vec![0, 0], "remaining callback already enabled");
+}
+
+#[test]
+fn a_sif_packet_is_taken_when_the_game_sends_it() {
+    // Cold Fear refills its packet buffer right after sceSifSetDma.
+    let mut bus = Bus::new();
+    let mut k = Kernel::new();
+    let send = |k: &mut Kernel, bus: &mut Bus, value: u32, size: u32| {
+        bus.write32(0x10_0010, value);
+        for (i, v) in [0x10_0010, 0x1000, size, 0].into_iter().enumerate() {
+            bus.write32(0x10_1000 + 4 * i as u32, v);
+        }
+        assert_ne!(k.sif_set_dma(bus, 0x10_1000, 1), 0);
+    };
+    send(&mut k, &mut bus, 1, 0x60);
+    send(&mut k, &mut bus, 2, 0x60);
+    bus.write32(0x10_0010, 3);
+    let first = bus.read32(K_SIF1_RING + 4);
+    assert_eq!(bus.read32(first), 1, "the running list");
+    let second = k.sif_queue[0].items[0][0];
+    assert_eq!(bus.read32(second), 2, "the list behind it");
+    // Larger data stays where it is.
+    send(&mut k, &mut bus, 4, 0x90);
+    assert_eq!(k.sif_queue[1].items[0][0], 0x10_0010);
+}
+
+#[test]
+fn a_waiting_sif_block_keeps_the_channel_stopped() {
+    // The IOP's next packet lands on the same command buffer: the channel
+    // may only take it once the last one has been seen.
+    let cr = dmac::CH_BASE[dmac::CH_SIF0] + dmac::CHCR;
+    for waiting in [false, true] {
+        let mut bus = Bus::new();
+        let mut k = Kernel::new();
+        let mut ee = Ee::new();
+        k.irq = Some(Irq { ch5_restart: true, ..Default::default() });
+        bus.dmac.stat = (waiting as u32) << dmac::CH_SIF0;
+        k.next_call(&mut ee, &mut bus);
+        assert_eq!(bus.hw_read32(cr) & dmac::CHCR_STR != 0, !waiting);
+    }
+}
+
+#[test]
+fn a_handler_stack_is_plain_memory_to_the_dmac() {
+    // Cold Fear writes its V-blank handler's stack pointer to D2_MADR.
+    let mut h = Asm::new();
+    h.log(29); // sp
+    h.li(V0, 0);
+    h.jr(RA);
+    let ha = BASE + 0x1000;
+    let mut m = Asm::new();
+    m.li(A0, 2);
+    m.li(A1, ha);
+    m.li(A2, 0);
+    m.li(A3, 0);
+    m.sys(0x10);
+    m.li(A0, 2);
+    m.sys(0x14);
+    m.spin();
+    let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (ha, &h)], 0)).unwrap();
+    p.run_frame();
+    p.run_cycles(10_000);
+    let sp = log_of(&p);
+    assert_eq!(sp, vec![K_INT_STACK]);
+    assert!(sp[0] < BASE && sp[0] & 15 == 0);
 }
 
 #[test]
@@ -1108,15 +1288,18 @@ fn a_yield_matches_the_general_system_call_path() {
         assert_eq!((k.current, k.seq, k.syscalls), (kr.current, kr.seq, kr.syscalls), "{what}");
         assert_eq!(k.usys_stack, kr.usys_stack, "{what}");
         assert_eq!(k.irq, kr.irq, "{what}");
+        // The caller pays for the call, and for the switch if there is one.
+        let cost = if installed { 0 } else if in_irq { 128 } else { 268 };
+        assert_eq!((bus.hle_service, bus_ref.hle_service), (cost, cost), "{what}");
         let all = |k: &Kernel| k.threads.iter().map(|(i, t)| (i, t.clone())).collect::<Vec<_>>();
         assert_eq!(all(&k), all(&kr), "{what}");
         if !in_irq && !installed {
             // The caller went to the back: thread 1 runs, the caller's
-            // context waits with v0 = 0 and the return address.
+            // context waits with v0 = the priority and the return address.
             assert_eq!(k.current, Some(1), "{what}");
             assert_eq!(cpu.pc, 0x0010_0100, "{what}");
             let saved = &k.threads.get(2).unwrap().ctx;
-            assert_eq!((saved.pc, saved.gpr[2], saved.status), (0x0012_3454, 0, STATUS_GAME), "{what}");
+            assert_eq!((saved.pc, saved.gpr[2], saved.status), (0x0012_3454, 3, STATUS_GAME), "{what}");
         }
         if installed {
             assert_eq!(cpu.pc, 0x8001_2000, "{what}");
@@ -1161,4 +1344,35 @@ fn one_scan_yield_matches_rotate_then_pick() {
             assert_eq!(b.seq, a.seq);
         }
     }
+}
+
+/// An idle kernel is stepped over in one go: interrupts still arrive at the
+/// very cycle they do step by step, and the whole machine ends up the same.
+#[test]
+fn idling_in_one_go_equals_idling_step_by_step() {
+    let run = |fast: bool| {
+        // The V-blank handler logs when it runs; the main thread sleeps.
+        let mut h = Asm::new();
+        h.code.push(0x10 << 26 | S0 << 16 | 9 << 11); // mfc0 s0, Count
+        h.log(S0);
+        h.li(V0, 0);
+        h.jr(RA);
+        let mut m = Asm::new();
+        m.li(A0, 2);
+        m.li(A1, BASE + 0x1000);
+        m.li(A2, 0);
+        m.sys(0x10);
+        m.li(A0, 2);
+        m.sys(0x14);
+        m.sys(0x32);
+        m.spin();
+        let mut p = Ps2::load_elf(&elf(&[(BASE, &m), (BASE + 0x1000, &h)], 0)).unwrap();
+        p.set_recompilers(fast);
+        for _ in 0..5 { p.run_frame(); }
+        (log_of(&p), p.save_state())
+    };
+    let ((times, fast), (slow_times, slow)) = (run(true), run(false));
+    assert!(times.len() >= 4, "{times:x?}");
+    assert_eq!(times, slow_times);
+    assert!(fast == slow);
 }

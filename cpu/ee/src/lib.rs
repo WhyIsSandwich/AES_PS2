@@ -254,7 +254,10 @@ pub struct Ee {
     mapped: Vec<u32>,
     map_asid: u32,
     map_erl: bool,
+    map_id: u64,
     tlb_dirty: bool,
+    /// The page table for the other value of Status.ERL, once needed.
+    other_erl: Option<Box<tlb::PageTable>>,
     /// Segments (va >> 29) the current mode may access.
     seg_ok: u8,
     /// Cycle at which pipeline 0 / 1 (HI/LO, HI1/LO1) results are ready.
@@ -352,7 +355,9 @@ impl Ee {
             mapped: Vec::new(),
             map_asid: 0,
             map_erl: false,
+            map_id: 0,
             tlb_dirty: true,
+            other_erl: None,
             seg_ok: 0,
             pipe_ready: [0; 2],
             fdiv_ready: 0,
@@ -580,6 +585,22 @@ impl Ee {
         }
     }
 
+    /// No performance counter runs or has an exception due.
+    pub fn quiet(&self) -> bool {
+        !self.perf_irq && self.r.perf[0] & pccr::CTE == 0
+    }
+
+    /// Shows the interrupt lines in Cause, as every instruction does before
+    /// it issues; true when an enabled interrupt is pending.
+    #[inline]
+    pub fn sample_lines(&mut self, int0: bool, int1: bool) -> bool {
+        let c = &mut self.r.cop0[reg::CAUSE];
+        *c = (*c & !(cause::IP2 | cause::IP3))
+            | if int0 { cause::IP2 } else { 0 }
+            | if int1 { cause::IP3 } else { 0 };
+        self.irq_pending()
+    }
+
     /// Bound a straight-line block by the next timer event. Its instructions
     /// must each take one cycle and leave the interrupt inputs unchanged.
     #[inline]
@@ -743,6 +764,18 @@ impl Ee {
 
     /// Retire elapsed stall cycles without advancing PC or retiring an
     /// instruction. The caller bounds this by interlock_budget.
+    /// `steps` hooked steps in one go, each of `extra` cycles and its own
+    /// one, that change nothing else. `false`: something could happen in
+    /// between, nothing was done. The interrupt lines are sampled first.
+    pub fn idle(&mut self, steps: u64, extra: u32, int0: bool, int1: bool) -> bool {
+        let to_compare = self.cop0[reg::COMPARE].wrapping_sub(self.cop0[reg::COUNT].wrapping_add(1));
+        if self.sample_lines(int0, int1) || self.perf_irq || self.perf[0] & pccr::CTE != 0
+            || steps > to_compare as u64 { return false; }
+        self.r.cycles += steps * extra as u64;
+        self.tick(steps as u32, None);
+        true
+    }
+
     pub fn wait_cop2(&mut self, cycles: u32) -> u32 {
         self.tick(cycles, None)
     }

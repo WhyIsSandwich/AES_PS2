@@ -13,6 +13,7 @@ pub mod pixel;
 pub mod prim;
 pub mod raster;
 pub mod regs;
+pub mod run;
 pub mod swizzle;
 pub mod tex;
 pub mod transfer;
@@ -38,8 +39,10 @@ use transfer::Transfer;
 pub enum GsEvent {
     /// A primitive, exactly as the software renderer draws it.
     Prim(Prim),
-    /// A self-contained run of GPU triangle-strip vertices.
-    Strip(prim::Strip),
+    /// A long run of PACKED geometry begins: its context and vertex state.
+    RunStart(run::RunStart),
+    /// The run's next quadwords.
+    RunData(run::RunData),
     /// A CLUT load whose CLD condition was met, with the TEX0 / TEXCLUT
     /// in effect (the load reads local memory at this point).
     ClutLoad { tex0: Tex0, texclut: Texclut },
@@ -55,6 +58,16 @@ pub enum GsEvent {
     /// Adjacent HWREG writes. Only the first len words are initialized
     /// with transfer data. A non-image command always ends a batch.
     ImageBatch { words: [u64; 32], len: u8 },
+}
+
+impl GsEvent {
+    /// Work in the event, in single primitives or transfer commands.
+    pub fn weight(&self) -> usize {
+        match self {
+            GsEvent::RunData(d) => d.quads().len() / 2,
+            _ => 1,
+        }
+    }
 }
 
 /// Size of the ring of recent register writes kept for debug dumps.

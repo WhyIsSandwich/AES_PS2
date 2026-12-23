@@ -17,7 +17,6 @@
 //! Timing assumption: decoding and transfers to VU memory are instant;
 //! only the DMAC's rate and the waits above pace a VIF.
 
-use std::collections::VecDeque;
 
 use aruan_snap::{Reader, Writer};
 use aruanps2_vu::Vu;
@@ -185,6 +184,85 @@ fn mark_word(written: &mut [u64; 64], track: bool, word: usize) {
     }
 }
 
+/// The words a VIF's FIFO holds, always in one piece, with at least four
+/// more (of any value) behind them: whole vectors can be loaded from it.
+#[derive(Clone, Debug, Default)]
+pub struct Fifo {
+    words: Vec<u32>,
+    head: usize,
+    tail: usize,
+}
+
+impl Fifo {
+    /// Consumed words may take up this much before the rest moves down.
+    const SLACK: usize = 1024;
+
+    /// Room for `n` words at the end.
+    #[inline]
+    fn room(&mut self, n: usize) -> &mut [u32] {
+        if self.head == self.tail {
+            (self.head, self.tail) = (0, 0);
+        } else if self.head >= Self::SLACK {
+            self.words.copy_within(self.head..self.tail, 0);
+            (self.head, self.tail) = (0, self.tail - self.head);
+        }
+        let end = self.tail + n;
+        if self.words.len() < end + 4 { self.words.resize(2 * end + 4, 0); }
+        let from = std::mem::replace(&mut self.tail, end);
+        &mut self.words[from..end]
+    }
+
+    #[inline]
+    pub fn push_slice(&mut self, words: &[u32]) {
+        self.room(words.len()).copy_from_slice(words);
+    }
+
+    #[inline]
+    pub fn pop_front(&mut self) -> Option<u32> {
+        if self.head == self.tail { return None; }
+        self.head += 1;
+        Some(self.words[self.head - 1])
+    }
+
+    /// Drops the first `n` words.
+    #[inline]
+    pub fn skip(&mut self, n: usize) {
+        assert!(n <= self.tail - self.head);
+        self.head += n;
+    }
+
+    /// The words from the first on, with the four behind the last.
+    #[inline]
+    fn padded(&self) -> &[u32] {
+        if self.words.is_empty() { &[0; 4] } else { &self.words[self.head..self.tail + 4] }
+    }
+}
+
+impl std::ops::Deref for Fifo {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] { &self.words[self.head..self.tail] }
+}
+
+impl Extend<u32> for Fifo {
+    fn extend<T: IntoIterator<Item = u32>>(&mut self, words: T) {
+        for w in words { self.room(1)[0] = w; }
+    }
+}
+
+impl From<Vec<u32>> for Fifo {
+    fn from(words: Vec<u32>) -> Self {
+        let mut f = Self::default();
+        f.push_slice(&words);
+        f
+    }
+}
+
+impl PartialEq for Fifo {
+    fn eq(&self, other: &Self) -> bool { self[..] == other[..] }
+}
+impl Eq for Fifo {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vif {
     pub unit: u8,
@@ -193,7 +271,9 @@ pub struct Vif {
     /// after each service point (`vujit::Ahead::forward`).
     pub(crate) track: bool,
     pub(crate) written: [u64; 64],
-    pub fifo: VecDeque<u32>,
+    /// An unpack ran since `vujit::Ahead::forward` last looked at `written`.
+    pub(crate) unpacked: bool,
+    pub fifo: Fifo,
     pub stat: u32,
     pub err: u32,
     pub mark: u32,
@@ -231,7 +311,8 @@ impl Vif {
             unit,
             track: false,
             written: [0; 64],
-            fifo: VecDeque::new(),
+            unpacked: false,
+            fifo: Fifo::default(),
             stat: 0,
             err: 0,
             mark: 0,
@@ -280,13 +361,13 @@ impl Vif {
 
     /// A data quadword from the DMAC or the FIFO window.
     pub fn push(&mut self, q: [u32; 4]) {
-        self.fifo.extend(q);
+        self.fifo.push_slice(&q);
     }
 
     /// A DMAtag quadword transferred with CHCR.TTE: only its upper 64
     /// bits (two VIFcodes) enter the VIF.
     pub fn push_tag(&mut self, q: [u32; 4]) {
-        self.fifo.extend([q[2], q[3]]);
+        self.fifo.push_slice(&q[2..]);
     }
 
     /// Stopped (STP, ForceBreak, i-bit) or stalled on an unmasked error.
@@ -392,6 +473,39 @@ impl Vif {
         matches!(self.state, State::Wait(Wait::VuIdle | Wait::Flush | Wait::FlushA | Wait::PathsThenStart))
     }
 
+    /// The start VIF1 waits to make with nothing else to do before it: the
+    /// pair (`None` = where the last program ended), TOP and ITOP.
+    pub(crate) fn next_start(&self) -> Option<(Option<u32>, u16, u16)> {
+        if self.stalled() || self.stop_req { return None; }
+        let State::Wait(wait) = self.state else { return None; };
+        let mut code = self.code;
+        if matches!((code >> 24) & 0x7F, CMD_FLUSHE | CMD_FLUSH | CMD_FLUSHA) {
+            if self.ibit || wait == Wait::NoP3Image { return None; }
+            code = *self.fifo.iter().find(|&&c| c & 0xFF00_0000 != 0)?;
+        }
+        let at = match (code >> 24) & 0x7F {
+            CMD_MSCAL | CMD_MSCALF => Some(code & 0xFFFF),
+            CMD_MSCNT => None,
+            _ => return None,
+        };
+        Some((at, self.tops as u16, self.itops as u16))
+    }
+
+    /// Quadwords a DIRECT still takes, with nothing else in the way.
+    pub(crate) fn direct_left(&self) -> u32 {
+        match self.state {
+            State::Direct { left } if self.dn == 0 && self.fifo.is_empty() && !self.stop_req && !self.stalled() => left,
+            _ => 0,
+        }
+    }
+
+    /// `n` of them, but not the last, went to PATH2.
+    pub(crate) fn direct_done(&mut self, n: u32) {
+        let State::Direct { left } = &mut self.state else { unreachable!("not in a DIRECT") };
+        *left -= n;
+        self.num = *left;
+    }
+
     #[inline]
     pub(crate) fn no_work(&self) -> bool {
         // An incomplete payload is still busy in STAT, but scheduling
@@ -464,14 +578,14 @@ impl Vif {
                 State::Mpg { addr, left } => {
                     // Stop at either wrap and at the command boundary. The
                     // next iteration handles the other FIFO slice or address 0.
-                    let input = self.fifo.as_slices().0;
+                    let input = &self.fifo[..];
                     if input.is_empty() { break; }
                     let len = env.vu.micro.len();
                     let o = addr as usize & (len - 1);
                     let n = input.len().min(left as usize).min((len - o) / 4);
                     let dst = &mut env.vu.micro[o..o + n * 4];
                     Self::copy_words(dst, &input[..n]);
-                    self.fifo.drain(..n);
+                    self.fifo.skip(n);
                     progress = true;
                     let end = (o + n * 4) as u32;
                     let (lo, hi) = env.micro_written.unwrap_or((o as u32, end));
@@ -494,18 +608,10 @@ impl Vif {
                     let room = env.path2_cap.saturating_sub(p2.len());
                     let available = (left as usize).min(room).min(self.fifo.len() / 4);
                     if self.dn == 0 && available != 0 {
-                        let input = self.fifo.as_slices().0;
-                        let whole = available.min(input.len() / 4).max(1);
-                        if input.len() < 4 {
-                            // One complete quadword straddles the FIFO wrap.
-                            p2.push_back(std::array::from_fn(|i| self.fifo[i]));
-                        } else {
-                            let (quads, _) = input[..whole*4].as_chunks::<4>();
-                            p2.extend(quads.iter().copied());
-                        }
-                        self.fifo.drain(..whole*4);
+                        p2.extend(self.fifo[..available * 4].as_chunks::<4>().0.iter().copied());
+                        self.fifo.skip(available * 4);
                         progress = true;
-                        let left = left - whole as u32;
+                        let left = left - available as u32;
                         self.num = left;
                         if left == 0 {
                             self.done();
@@ -537,6 +643,7 @@ impl Vif {
                     self.dn += 1;
                 }
                 State::Unpack => {
+                    self.unpacked |= self.track;
                     let (p, fin) = self.unpack_step(env.vu);
                     progress |= p;
                     if fin {
@@ -779,7 +886,7 @@ impl Vif {
     /// the bit reader.
     fn unpack_words<const WORDS: usize, const FMT: u8, const MODE: u8>(&mut self, vu: &mut Vu) {
         let u = &mut self.up;
-        let input = self.fifo.as_slices().0;
+        let input = &self.fifo[..];
         let mask = vu.qw_mask();
         let gap = if u.cl >= u.wl { u.cl - u.wl } else { 0 };
         let mut k = u.k;
@@ -865,7 +972,7 @@ impl Vif {
         u.k = k;
         u.words_left = left;
         self.num = u.n - k;
-        self.fifo.drain(..src);
+        self.fifo.skip(src);
     }
 
     /// `unpack_words` with the write mode selected at run time.
@@ -878,19 +985,48 @@ impl Vif {
         }
     }
 
-    /// Any other format in normal / offset / difference mode without
-    /// mask, skipping or plain writes (CL >= WL): the packed vectors are
+    /// Per row of the write cycle (0-2, then 3 for all later ones): the
+    /// lanes MASK takes from the input, the values it puts in from R and C,
+    /// the lanes it protects, and the written words (bit k = word k).
+    /// Rows from `count` on are never read (the write cycle is shorter).
+    fn mask_rows(&self, count: u32) -> [(u128, u128, u128, u64); 4] {
+        std::array::from_fn(|row| {
+            let (mut take, mut fill, mut hold, mut words) = (0, 0, 0, 0);
+            if row as u32 >= count { return (take, fill, hold, words); }
+            for j in 0..4 {
+                let lane = (u32::MAX as u128) << (32 * j);
+                match (self.mask >> ((row * 4 + j) * 2)) & 3 {
+                    0 => take |= lane,
+                    1 => fill |= (self.r[j] as u128) << (32 * j),
+                    2 => fill |= (self.c[row] as u128) << (32 * j),
+                    _ => {
+                        hold |= lane;
+                        continue;
+                    }
+                }
+                words |= 1 << j;
+            }
+            (take, fill, hold, words)
+        })
+    }
+
+    /// Any other format in normal / offset / difference mode with
+    /// skipping or plain writes (CL >= WL): the packed vectors are
     /// read straight from the FIFO's first contiguous run through the
     /// same bit buffer the per-word reader keeps, so a vector split
     /// across calls continues exactly as there. `BITS` specializes the
-    /// V3 formats (zero selects the generic reader), `MODE` the write mode as in `unpack_words`.
-    fn unpack_packed<const BITS: u32, const MODE: u8>(&mut self, vu: &mut Vu) {
+    /// V3 formats and V2-16 (32; zero selects the generic reader), `MODE`
+    /// the write mode as in `unpack_words`. `MASKED` applies MASK, only
+    /// with plain overwriting (`MODE` 0).
+    fn unpack_packed<const BITS: u32, const MODE: u8, const MASKED: bool>(&mut self, vu: &mut Vu) {
+        const { assert!(MODE == 0 || !MASKED) };
         let u = self.up;
+        let rows = if MASKED { self.mask_rows(u.wl) } else { Default::default() };
         // Keep both V3 paths on the same carry/skip logic, with
         // constant shifts and extension for all three lanes.
         let bits = if BITS != 0 { BITS } else { vector_bits(u.vn, u.vl) };
         let qmask = vu.qw_mask();
-        let input = self.fifo.as_slices().0;
+        let input = &self.fifo[..];
         let (mut buf, mut nbits, mut used) = (u.buf, u.nbits, 0usize);
         let mut words_left = u.words_left;
         let mut k = u.k;
@@ -898,20 +1034,40 @@ impl Vif {
         let mut addr = u.base + k / u.wl * u.cl + pos;
         let mut r = self.r;
         while k < u.n {
-            while nbits < bits && words_left > 0 && used < input.len() {
+            // Whole words need no bit buffer. A vector the FIFO holds only in
+            // part starts there and is finished by a later call.
+            let size = (BITS / 32) as usize;
+            let whole = (BITS != 0 && BITS % 32 == 0 && nbits == 0 && words_left as usize >= size)
+                .then(|| input.get(used..used + size)).flatten()
+                .map(|w| w.iter().rev().fold(0, |v, &x| v << 32 | x as u128));
+            if whole.is_some() {
+                used += size;
+                words_left -= size as u32;
+            }
+            while whole.is_none() && nbits < bits && words_left > 0 && used < input.len() {
                 buf |= (input[used] as u128) << nbits;
                 nbits += 32;
                 used += 1;
                 words_left -= 1;
             }
-            if nbits < bits { break; }
-            let v = buf & low_mask(bits);
-            buf = buf.checked_shr(bits).unwrap_or(0);
-            nbits -= bits;
+            if whole.is_none() && nbits < bits { break; }
+            let v = match whole {
+                Some(v) => v,
+                None => {
+                    let v = buf & low_mask(bits);
+                    buf = buf.checked_shr(bits).unwrap_or(0);
+                    nbits -= bits;
+                    v
+                }
+            };
             let mut lanes = if BITS == 24 {
                 expand(v, 2, 2, u.usn)
             } else if BITS == 48 {
                 expand(v, 2, 1, u.usn)
+            } else if BITS == 96 {
+                expand(v, 2, 0, u.usn)
+            } else if BITS == 32 {
+                expand(v, 1, 1, u.usn)
             } else {
                 expand(v, u.vn, u.vl, u.usn)
             };
@@ -928,8 +1084,18 @@ impl Vif {
             let [x, y, z, w] = lanes;
             let q = x as u128 | (y as u128) << 32 | (z as u128) << 64 | (w as u128) << 96;
             let at = (addr & qmask) as usize * 16;
-            vu.data[at..at + 16].copy_from_slice(&q.to_le_bytes());
-            mark(&mut self.written, self.track, at / 16, 1);
+            let dst: &mut [u8; 16] = (&mut vu.data[at..at + 16]).try_into().unwrap();
+            if MASKED {
+                let (take, fill, hold, words) = rows[pos.min(3) as usize];
+                let q = q & take | fill | u128::from_le_bytes(*dst) & hold;
+                *dst = q.to_le_bytes();
+                if self.track {
+                    self.written[(at >> 8) & 63] |= words << ((at >> 4 & 15) * 4);
+                }
+            } else {
+                *dst = q.to_le_bytes();
+                mark(&mut self.written, self.track, at / 16, 1);
+            }
             k += 1;
             addr += 1;
             pos += 1;
@@ -938,12 +1104,120 @@ impl Vif {
         if MODE == 2 {
             self.r = r;
         }
-        self.fifo.drain(..used);
+        self.fifo.skip(used);
         self.up.buf = buf;
         self.up.nbits = nbits;
         self.up.words_left = words_left;
         self.up.k = k;
         self.num = u.n - k;
+    }
+
+    /// Whole vectors of any byte-sized format with plain or skipping
+    /// writes, one shuffle each: the carried bytes and the next words of
+    /// the FIFO, in order. What is left over (part of a vector, the bits of
+    /// its last word) stays exactly as the per-word reader leaves it.
+    /// `MODE` as in `unpack_words`; `MASKED` only with plain overwriting.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    fn unpack_shuffled<const MODE: u8, const MASKED: bool>(&mut self, vu: &mut Vu) {
+        use std::arch::x86_64::*;
+        const { assert!(MODE == 0 || !MASKED) };
+        let mut u = self.up;
+        debug_assert!(u.vl != 3 && u.wl != 0 && u.cl >= u.wl && u.nbits % 8 == 0 && u.nbits <= 128);
+        let size = (vector_bits(u.vn, u.vl) / 8) as usize;
+        let element = 4usize >> u.vl;
+        // Signed elements go to the top of their lane and shift down.
+        let shift = if u.usn { 0 } else { 4 - element };
+        let mut order = [0x80u8; 16];
+        for lane in 0..if u.vn == 0 { 4 } else { u.vn as usize + 1 } {
+            let from = if u.vn == 0 { 0 } else { lane * element };
+            for i in 0..element {
+                order[lane * 4 + shift + i] = (from + i) as u8;
+            }
+        }
+        let load = |b: &[u8; 16]| unsafe { _mm_loadu_si128(b.as_ptr().cast()) };
+        let wide = |v: u128| _mm_set_epi64x((v >> 64) as i64, v as i64);
+        let order = load(&order);
+        let shift = _mm_cvtsi32_si128(8 * shift as i32);
+        let rows = if MASKED { self.mask_rows(u.wl) } else { Default::default() };
+        let rows = rows.map(|(take, fill, hold, words)| (wide(take), wide(fill), wide(hold), words));
+        let mut r = wide(self.r.iter().rev().fold(0, |v, &x| v << 32 | x as u128));
+        let qmask = vu.qw_mask();
+        let mut pos = u.k % u.wl;
+        let mut addr = u.base + u.k / u.wl * u.cl + pos;
+        // Written words of the 16 quadwords at `group`, stored on leaving it.
+        let (mut group, mut marks) = (0usize, 0u64);
+        // The bytes carried over, then the FIFO's: a vector that begins in
+        // the former is put together, all others can be loaded in place.
+        let carried = u.nbits as usize / 8;
+        let words = (u.words_left as usize).min(self.fifo.len());
+        let input = self.fifo.padded();
+        assert!(input.len() >= words + 4 && vu.data.len() == (qmask as usize + 1) * 16);
+        let input = input.as_ptr().cast::<u8>();
+        let data = vu.data.as_mut_ptr().cast::<__m128i>();
+        // 16 bytes from byte `at` on, which is at most the end of the input.
+        let bytes = |at: usize| -> u128 {
+            // SAFETY: at least 16 bytes follow the last word looked at.
+            let word = |at: usize| unsafe { input.add(at).cast::<u128>().read_unaligned() };
+            if at >= carried { return word(at - carried); }
+            let kept = 8 * (carried - at) as u32;
+            (u.buf >> (8 * at)) | word(0).checked_shl(kept).unwrap_or(0)
+        };
+        let count = ((carried + 4 * words) / size).min((u.n - u.k) as usize);
+        // One row of MASK for every vector.
+        let single = u.wl == 1;
+        for i in 0..count {
+            let at = i * size;
+            // SAFETY: as in `bytes`.
+            let v = if at >= carried { unsafe { _mm_loadu_si128(input.add(at - carried).cast()) } } else { wide(bytes(at)) };
+            let mut v = _mm_sra_epi32(_mm_shuffle_epi8(v, order), shift);
+            if MODE != 0 {
+                v = _mm_add_epi32(v, r);
+            }
+            if MODE == 2 {
+                r = v;
+            }
+            let q = (addr & qmask) as usize;
+            // SAFETY: a quadword of the data memory (asserted above).
+            let dst = unsafe { data.add(q) };
+            let mut words = 0xF;
+            if MASKED {
+                let (take, fill, hold, w) = if single { rows[0] } else { rows[pos.min(3) as usize] };
+                v = _mm_or_si128(_mm_or_si128(_mm_and_si128(v, take), fill), _mm_and_si128(unsafe { _mm_loadu_si128(dst) }, hold));
+                words = w;
+            }
+            unsafe { _mm_storeu_si128(dst, v) };
+            if q >> 4 != group {
+                if self.track { self.written[group & 63] |= marks; }
+                (group, marks) = (q >> 4, 0);
+            }
+            marks |= words << ((q & 15) * 4);
+            addr += 1;
+            pos += 1;
+            if pos == u.wl {
+                pos = 0;
+                addr += u.cl - u.wl;
+            }
+        }
+        if count != 0 {
+            // Words the reader takes for these bytes, and their unused rest.
+            let end = count * size;
+            let taken = end.saturating_sub(carried).div_ceil(4);
+            let rest = bytes(end);
+            u.k += count as u32;
+            u.words_left -= taken as u32;
+            u.nbits = 8 * (carried + 4 * taken - end) as u32;
+            u.buf = rest & low_mask(u.nbits);
+            self.fifo.skip(taken);
+        }
+        if self.track { self.written[group & 63] |= marks; }
+        if MODE == 2 {
+            let mut v = [0u8; 16];
+            unsafe { _mm_storeu_si128(v.as_mut_ptr().cast(), r) };
+            self.r = std::array::from_fn(|i| u32::from_le_bytes(v[4 * i..4 * i + 4].try_into().unwrap()));
+        }
+        self.num = u.n - u.k;
+        self.up = u;
     }
 
     /// Writes as many vectors as the FIFO's data allows; returns
@@ -955,7 +1229,7 @@ impl Vif {
         // 1 offset, 2 difference (3 behaves as overwrite, as in
         // `write_vector`). Word-aligned formats take `unpack_words`
         // (skipping and filling cycles); packed formats with CL >= WL
-        // take the bit-buffer reader.
+        // take the bit-buffer reader, also with a mask while overwriting.
         let unmasked = !self.up.masked && self.up.wl != 0;
         let mode = match self.mode {
             1 => 1u8,
@@ -964,6 +1238,25 @@ impl Vif {
         };
         let skipping = unmasked && self.up.cl >= self.up.wl;
         let words = unmasked && bits % 32 == 0;
+        let masked = self.up.masked && mode == 0 && self.up.wl != 0 && self.up.cl >= self.up.wl;
+        // Whole V4-32 vectors in place are a plain copy (`unpack_words`), but
+        // one split between two DMA slices leaves the rest out of step.
+        #[cfg(target_arch = "x86_64")]
+        if (skipping || masked) && self.up.vl != 3 && self.up.nbits <= 128 && self.up.nbits % 8 == 0 && !(bits == 128 && mode == 0 && !masked && self.up.nbits == 0)
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            let old = self.up.k;
+            // SAFETY: the processor has SSSE3.
+            unsafe {
+                match mode {
+                    _ if masked => self.unpack_shuffled::<0, true>(vu),
+                    1 => self.unpack_shuffled::<1, false>(vu),
+                    2 => self.unpack_shuffled::<2, false>(vu),
+                    _ => self.unpack_shuffled::<0, false>(vu),
+                }
+            }
+            progress |= old != self.up.k;
+        }
         while self.up.k < self.up.n {
             if words && self.up.nbits == 0 {
                 let old = self.up.k;
@@ -983,15 +1276,27 @@ impl Vif {
             if skipping && !self.fifo.is_empty() {
                 let old = self.up.k;
                 match (bits, mode) {
-                    (24, 1) => self.unpack_packed::<24, 1>(vu),
-                    (24, 2) => self.unpack_packed::<24, 2>(vu),
-                    (24, _) => self.unpack_packed::<24, 0>(vu),
-                    (48, 1) => self.unpack_packed::<48, 1>(vu),
-                    (48, 2) => self.unpack_packed::<48, 2>(vu),
-                    (48, _) => self.unpack_packed::<48, 0>(vu),
-                    (_, 1) => self.unpack_packed::<0, 1>(vu),
-                    (_, 2) => self.unpack_packed::<0, 2>(vu),
-                    _ => self.unpack_packed::<0, 0>(vu),
+                    (24, 1) => self.unpack_packed::<24, 1, false>(vu),
+                    (24, 2) => self.unpack_packed::<24, 2, false>(vu),
+                    (24, _) => self.unpack_packed::<24, 0, false>(vu),
+                    (48, 1) => self.unpack_packed::<48, 1, false>(vu),
+                    (48, 2) => self.unpack_packed::<48, 2, false>(vu),
+                    (48, _) => self.unpack_packed::<48, 0, false>(vu),
+                    (_, 1) => self.unpack_packed::<0, 1, false>(vu),
+                    (_, 2) => self.unpack_packed::<0, 2, false>(vu),
+                    _ => self.unpack_packed::<0, 0, false>(vu),
+                }
+                progress |= old != self.up.k;
+                if self.up.k == self.up.n { break; }
+            }
+            if masked && !self.fifo.is_empty() {
+                let old = self.up.k;
+                match (bits, self.up.vn) {
+                    (24, _) => self.unpack_packed::<24, 0, true>(vu),
+                    (48, _) => self.unpack_packed::<48, 0, true>(vu),
+                    (96, _) => self.unpack_packed::<96, 0, true>(vu),
+                    (32, 1) => self.unpack_packed::<32, 0, true>(vu),
+                    _ => self.unpack_packed::<0, 0, true>(vu),
                 }
                 progress |= old != self.up.k;
                 if self.up.k == self.up.n { break; }
@@ -1081,7 +1386,7 @@ impl Vif {
 
     pub fn save(&self, w: &mut Writer) {
         w.u8(self.unit);
-        w.u32s(&self.fifo.iter().copied().collect::<Vec<_>>());
+        w.u32s(&self.fifo);
         for v in [
             self.stat, self.err, self.mark, self.cycle, self.mode, self.num, self.mask, self.code,
             self.itops, self.base, self.ofst, self.tops, self.itop, self.top,
@@ -1378,9 +1683,7 @@ mod tests {
         while pos < stream.len() || !vif.idle() {
             let room = cap.saturating_sub(vif.fifo.len());
             let n = chunk.min(room).min(stream.len() - pos);
-            for w in &stream[pos..pos + n] {
-                vif.fifo.push_back(*w);
-            }
+            vif.fifo.push_slice(&stream[pos..pos + n]);
             pos += n;
             vif.run(&mut env);
             turns += 1;
@@ -1525,6 +1828,81 @@ mod tests {
         }
     }
 
+    /// The same with MASK: every lane selector in every row, for every
+    /// format, write mode, skipping and filling cycle and delivery size.
+    /// Protected words keep their bytes and are not reported as written.
+    #[test]
+    fn masked_unpacks_match_the_reference() {
+        let formats = [
+            (0u32, 0u32), (0, 1), (0, 2),
+            (1, 0), (1, 1), (1, 2),
+            (2, 0), (2, 1), (2, 2),
+            (3, 0), (3, 1), (3, 2), (3, 3),
+        ];
+        let (n, base) = (37u32, 1019u32);
+        let r0 = [10u32, 20, 30, 40];
+        let c0 = [100u32, 200, 300, 400];
+        for (f, (vn, vl)) in formats.into_iter().enumerate() {
+            let cmd = 0x70 | vn << 2 | vl;
+            for mode in [0u32, 1, 2, 3] {
+                for cycle in [0x0101u32, 0x0404, 0x0506, 0x0104, 0x0307, 0x0301] {
+                    for (m, mask) in [0xffff_ff40u32, 0x1b4e_b1e4, 0xe41b_27d8, 0].into_iter().enumerate() {
+                        let usn = (f + m) % 2 == 1;
+                        let (cl, wl) = cycle_regs(cycle);
+                        let words = (data_vectors(n, cl, wl) * vector_bits(vn, vl)).div_ceil(32);
+                        let data: Vec<u32> = (0..words).map(|w| (w + 1).wrapping_mul(0x9e37_79b9) ^ 0x5a5a_0f0f).collect();
+                        let sel = |k: u32, j: u32| mask >> (((k % wl).min(3) * 4 + j) * 2) & 3;
+                        let at = |k: u32, j: u32| {
+                            let addr = if cl >= wl { base + k / wl * cl + k % wl } else { base + k };
+                            ((addr & 0x3ff) * 4 + j) as usize
+                        };
+                        // The plain vectors, then the mask. Difference mode
+                        // accumulates R only in the lanes that take data.
+                        let mut plain = vec![0u8; 16384];
+                        reference(vn, vl, n, usn, 0, cycle, base, &data, &mut plain, &mut r0.clone());
+                        let (mut mem, mut r, mut written) = (vec![0xEEu8; 16384], r0, [0u64; 64]);
+                        for k in 0..n {
+                            for j in 0..4 {
+                                let w = at(k, j);
+                                let filled = cl < wl && k % wl >= cl;
+                                let d = u32::from_le_bytes(plain[w * 4..w * 4 + 4].try_into().unwrap());
+                                let v = match sel(k, j) {
+                                    0 if filled => r[j as usize],
+                                    0 if mode == 1 => d.wrapping_add(r[j as usize]),
+                                    0 if mode == 2 => { r[j as usize] = d.wrapping_add(r[j as usize]); r[j as usize] }
+                                    0 => d,
+                                    1 => r[j as usize],
+                                    2 => c0[(k % wl).min(3) as usize],
+                                    _ => continue,
+                                };
+                                mem[w * 4..w * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                                written[w >> 6] |= 1 << (w & 63);
+                            }
+                        }
+                        let mut s = vec![vcmd(CMD_STROW, 0, 0), r0[0], r0[1], r0[2], r0[3],
+                            vcmd(CMD_STCOL, 0, 0), c0[0], c0[1], c0[2], c0[3],
+                            vcmd(CMD_STMASK, 0, 0), mask, vcmd(CMD_STCYCL, 0, cycle), vcmd(CMD_STMOD, 0, mode),
+                            vcmd(cmd, n, base | (usn as u32) << 14)];
+                        s.extend(&data);
+                        s.push(vcmd(CMD_MARK, 0, 3));
+                        for chunk in [1usize, 5, usize::MAX] {
+                            let label = format!("vn {vn} vl {vl} mode {mode} cycle {cycle:04X} mask {mask:08X} chunk {chunk}");
+                            let mut vu = Vu::new(1);
+                            vu.data.fill(0xEE);
+                            let mut vif = Vif::new(1);
+                            vif.track = true;
+                            drive(&mut vif, &mut vu, &s, chunk);
+                            assert!(vif.idle() && vif.mark == 3, "{label}: not finished");
+                            assert_eq!(vif.r, r, "{label}: R registers");
+                            assert!(vu.data == mem, "{label}: VU data");
+                            assert!(vif.written == written, "{label}: written words");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// GOW2-like UNPACK streams (256-vector commands, FIFO-fed): the time
     /// per vector of every common format, write mode and write cycle.
     /// Run with `--release -- --ignored --nocapture unpack_bench`.
@@ -1532,7 +1910,7 @@ mod tests {
     #[ignore = "timing benchmark"]
     fn unpack_bench() {
         // (label, UNPACK cmd, STMOD mode, STCYCL, USN)
-        let cases: [(&str, u32, u32, u32, bool); 15] = [
+        let cases: [(&str, u32, u32, u32, bool); 18] = [
             ("V3-8  normal  cl=1 wl=1", 0x6A, 0, 0x0101, false),
             ("V3-8  offset  cl=1 wl=1", 0x6A, 1, 0x0101, false),
             ("V3-8  diff    cl=1 wl=1", 0x6A, 2, 0x0101, false),
@@ -1548,6 +1926,9 @@ mod tests {
             ("V2-32 diff    cl=1 wl=1", 0x64, 2, 0x0101, false),
             ("S-32  offset  cl=1 wl=1", 0x60, 1, 0x0101, false),
             ("V3-16 diff    cl=1 wl=1", 0x69, 2, 0x0101, false),
+            ("V3-16 normal  cl=4 wl=1", 0x69, 0, 0x0104, false),
+            ("V4-16 normal  cl=1 wl=1", 0x6D, 0, 0x0101, false),
+            ("V4-8  masked  cl=1 wl=1", 0x7E, 0, 0x0101, false),
         ];
         let chunks = 512u32;
         let n = 256.0 * chunks as f64;
@@ -1560,7 +1941,7 @@ mod tests {
                 let mut vu = Vu::new(1);
                 let mut vif = Vif::new(1);
                 let t = Instant::now();
-                drive(&mut vif, &mut vu, &s, usize::MAX);
+                drive(&mut vif, &mut vu, &s, 64);
                 best = best.min(t.elapsed().as_secs_f64() * 1e3);
                 sum = vu
                     .data

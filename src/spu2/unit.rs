@@ -401,6 +401,9 @@ impl Core {
             let bit = 1u32 << n;
             let raw = if non & bit != 0 {
                 self.noise as i16 as i32
+            } else if voice.env.level == 0 {
+                // Silent whatever the sample is.
+                0
             } else {
                 voice.interpolate()
             };

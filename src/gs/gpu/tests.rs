@@ -1931,3 +1931,175 @@ fn feedback_mesh_preserves_subpixels_and_refreshes_the_snapshot() {
     g.submit(&[fan(8,c),fan(16,c)]);
     assert_eq!(g.stats.0,2);
 }
+
+/// Textures in the upper byte of the 24-bit frame and Z buffer the game
+/// draws into (Final Fantasy X): uploads, textured, blended and depth
+/// tested triangles and reads of the frame itself, in random order, are the
+/// software renderer's at every scale. Magnified at k x they filter across
+/// native texels, whatever was drawn below them.
+#[test]
+fn upper_byte_textures_below_24_bit_buffers_match_software() {
+    for k in 1..=4u32 {
+        for (n, psm) in [PSMT8H, PSMT4HL, PSMT4HH].into_iter().enumerate() {
+            let Some(mut p) = Pair::new(77 + n as u64, true) else { return };
+            p.gpu.set_scale(k);
+            let mut r = Rng(1000 * k as u64 + psm as u64);
+            let g = &mut p.gs;
+            g.write_reg(FRAME_1, 1 << 16 | (PSMCT24 as u64) << 24);
+            g.write_reg(ZBUF_1, 2 | 1 << 24);
+            g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+            g.write_reg(TEX1_1, 1 | 1 << 5);
+            g.write_reg(ALPHA_1, 0x44);
+            // Palette at block 0x800, reloaded with every TEX0 write.
+            let tex = |bp: u64, psm: u32| bp | 1 << 14 | (psm as u64) << 20 | 6 << 26 | 6 << 30
+                | 1 << 34 | 1 << 35 | 0x800 << 37 | 1 << 61;
+            let upload = |g: &mut Gs, r: &mut Rng, bp: u64, w: u32, h: u32| {
+                g.write_reg(BITBLTBUF, bp << 32 | 1 << 48 | (psm as u64) << 56);
+                g.write_reg(TRXPOS, 0);
+                g.write_reg(TRXREG, w as u64 | (h as u64) << 32);
+                g.write_reg(TRXDIR, 0);
+                let px: Vec<u32> = (0..w * h).map(|_| r.next()).collect();
+                for d in pack_pixels(psm_bits(psm), &px) { g.write_reg(HWREG, d); }
+            };
+            for _ in 0..160 {
+                let bp = r.pick(&[0u64, 64]);
+                match r.below(8) {
+                    0 | 1 => {
+                        let (w, h) = (r.range(1, 32) as u32 * 2, r.range(1, 64) as u32);
+                        upload(g, &mut r, bp, w, h);
+                    }
+                    kind => {
+                        // Now and then the frame or Z buffer as a texture.
+                        let t = if kind == 7 { r.pick(&[PSMCT24, PSMCT32]) } else { psm };
+                        let frame = if kind == 7 { 8 } else { 0 };
+                        g.write_reg(FRAME_1, frame | 1 << 16 | (PSMCT24 as u64) << 24);
+                        g.write_reg(ZBUF_1, (frame + 2) | 1 << 24);
+                        g.write_reg(TEX0_1, tex(bp, t));
+                        g.write_reg(TEST_1, 1 << 16 | (1 + r.below(3) as u64) << 17);
+                        g.write_reg(PRIM, PRIM_TRIANGLE as u64 | 1 << 3 | (r.chance(80) as u64) << 4
+                            | (r.chance(40) as u64) << 6 | 1 << 8);
+                        for _ in 0..3 {
+                            g.write_reg(RGBAQ, r.next() as u64);
+                            g.write_reg(UV, r.below(1024) as u64 | (r.below(1024) as u64) << 16);
+                            g.write_reg(XYZ2, r.below(1024) as u64 | (r.below(1024) as u64) << 16 | (r.next() as u64) << 32);
+                        }
+                    }
+                }
+            }
+            p.check(&format!("upper byte textures {psm:#x} at {k}x"));
+            if k == 1 { continue; }
+
+            let g = &mut p.gs;
+            upload(g, &mut r, 0, 16, 16);
+            g.write_reg(FRAME_1, 1 << 16 | (PSMCT24 as u64) << 24);
+            g.write_reg(TEST_1, 0);
+            // The page is drawn at k x again after the upload.
+            g.write_reg(PRIM, PRIM_TRIANGLE as u64);
+            for xy in [0, 60 * 16, (60 * 16) << 16] { g.write_reg(XYZ2, xy); }
+            g.write_reg(TEX0_1, (tex(0, psm) & !(15 << 26 | 15 << 30)) | 4 << 26 | 4 << 30);
+            g.write_reg(PRIM, PRIM_SPRITE as u64 | 1 << 4 | 1 << 8);
+            g.write_reg(UV, 0);
+            g.write_reg(XYZ2, 0);
+            g.write_reg(UV, 256 | 256 << 16);
+            g.write_reg(XYZ2, (64 * 16) | (64 * 16) << 16);
+            p.check("magnified upper byte texture");
+            let (planes, nat) = (p.gpu.read_planes(), p.gpu.read_back());
+            let kk = (k * k) as usize;
+            let mut split = 0;
+            for y in 0..64 {
+                for x in 0..64 {
+                    let a = crate::gs::swizzle::addr_psmct32(0, 1, x, y);
+                    let n = u32::from_le_bytes(nat[a * 4..a * 4 + 4].try_into().unwrap());
+                    assert_eq!(planes[a * kk], n, "{psm:#x} at {k}x: sample 0 of {x},{y}");
+                    split += (1..kk).any(|j| planes[a * kk + j] != planes[a * kk]) as u32;
+                }
+            }
+            assert!(split > 3000, "{psm:#x} at {k}x: only {split} of 4096 pixels have a gradient inside");
+        }
+    }
+}
+
+/// Texture positions on and next to the borders of 1/16 texels, where the
+/// rounding of the reference's binary64 steps tells the texel: 1:1 and
+/// magnified mappings, one Q or a sloped one, either sign, any size.
+/// Random texels under a bilinear filter show every 1/16 step.
+#[test]
+fn texture_positions_on_texel_borders_match_software() {
+    for (seed, k) in [(1u64, 1u32), (2, 1), (3, 1), (4, 1), (5, 2), (6, 4), (7, 4)] {
+        let Some(mut p) = Pair::new(seed, true) else { return };
+        p.gpu.set_scale(k);
+        let mut r = Rng(seed * 7919);
+        let g = &mut p.gs;
+        g.write_reg(FRAME_1, 4 << 16);
+        g.write_reg(ZBUF_1, 0xE0 | 1 << 32);
+        g.write_reg(TEST_1, 1 << 16 | 1 << 17);
+        g.write_reg(XYOFFSET_1, 1024 * 16 | (1024 * 16) << 32);
+        g.write_reg(SCISSOR_1, 255 << 16 | 255 << 48);
+        for step in 0..160 {
+            let g = &mut p.gs;
+            let (tw, th) = (r.range(3, 8) as u64, r.range(3, 8) as u64);
+            g.write_reg(TEX0_1, 0x1000 | 4 << 14 | tw << 26 | th << 30 | 1 << 34 | 1 << 35);
+            g.write_reg(TEX1_1, r.pick(&[1u64 | 1 << 5, 1 << 5 | 1 << 6, 1 | (0xFF8 << 32)]));
+            let sprite = r.chance(40);
+            let kind = if sprite { PRIM_SPRITE } else { PRIM_TRIANGLE };
+            g.write_reg(PRIM, kind as u64 | 1 << 4);
+            let q = r.pick(&[1.0f32, 1.0, 0.5, 4.0, 3.0, 0.1, 1.7e-5, 123.456]);
+            let sloped = !sprite && r.chance(40);
+            let size = r.pick(&[3, 40, 200, 700, 3000, 5000]);
+            let (x0, y0) = (r.range(-600, 4000), r.range(-600, 4000));
+            let (u0, v0) = (r.range(-3000, 4000), r.range(-3000, 4000));
+            let whole = r.chance(60);
+            let (x0, y0) = if whole { (x0 & !15, y0 & !15) } else { (x0, y0) };
+            let (mu, mv) = (r.pick(&[1.0f32, -1.0, 0.5, 2.0, 0.0, 0.3, -7.0]), r.pick(&[1.0f32, 0.25, 3.0, 1.1]));
+            for _ in 0..if sprite { 2 } else { 3 } {
+                let (mut dx, mut dy) = (r.range(0, size), r.range(0, size));
+                if whole { (dx, dy) = (dx & !15, dy & !15); }
+                let q = if sloped { q * r.pick(&[1.0f32, 1.5, 0.7, 2.0, 5.3]) } else { q };
+                let s = (u0 as f32 + dx as f32 * mu) / (16u32 << tw) as f32 * q;
+                let t = (v0 as f32 + dy as f32 * mv) / (16u32 << th) as f32 * q;
+                g.write_reg(RGBAQ, 0x8080_8080 | (q.to_bits() as u64) << 32);
+                g.write_reg(ST, s.to_bits() as u64 | (t.to_bits() as u64) << 32);
+                let at = |a: i32| (a + 1024 * 16) as u64;
+                g.write_reg(XYZ2, at(x0 + dx) | at(y0 + dy) << 16);
+            }
+            if step % 4 == 3 {
+                p.check(&format!("seed {seed} k {k} step {step}"));
+            }
+        }
+    }
+}
+
+/// Gradients that end a hair below a whole number along an edge: colours and
+/// depths one step apart, where a rounded quotient would be one too high.
+#[test]
+fn colours_and_depths_just_below_a_step_match_software() {
+    for (seed, k) in [(1u64, 1u32), (2, 1), (3, 4)] {
+        let Some(mut p) = Pair::new(seed, false) else { return };
+        p.gpu.set_scale(k);
+        let mut r = Rng(seed * 104_729);
+        for step in 0..100 {
+            let g = &mut p.gs;
+            g.write_reg(FRAME_1, 4 << 16);
+            g.write_reg(ZBUF_1, 0x80);
+            g.write_reg(TEST_1, 1 << 16 | 1 << 17);
+            g.write_reg(SCISSOR_1, 255 << 16 | 255 << 48);
+            for _ in 0..12 {
+                g.write_reg(PRIM, PRIM_TRIANGLE as u64 | 1 << 3);
+                let size = r.pick(&[200, 720, 900, 4000]);
+                let (x0, y0) = (r.range(0, 4000 - size), r.range(0, 4000 - size));
+                let (c, z) = (r.range(1, 255) as u64, r.next().max(1) << r.below(2));
+                let low = r.below(3);
+                for i in 0..3 {
+                    let c = c - (i == low) as u64;
+                    g.write_reg(RGBAQ, c * 0x0101_0101);
+                    let (x, y) = (x0 + r.range(0, size), y0 + r.range(0, size));
+                    let z = z.max(1) - (i == low) as u32;
+                    g.write_reg(XYZ2, x as u64 | (y as u64) << 16 | (z as u64) << 32);
+                }
+            }
+            if step % 4 == 3 {
+                p.check(&format!("seed {seed} k {k} step {step}"));
+            }
+        }
+    }
+}

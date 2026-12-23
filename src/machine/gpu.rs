@@ -167,7 +167,10 @@ impl Renderer for GpuRenderer {
 
 impl GpuRenderer {
     fn scan_out(&mut self, c: Crtc, y: u16, opts: &PresentOpts) -> bool {
-        let shift = !opts.field_offset && field_shift(self.previous, c, y);
+        // The position a frame was copied from says more than the window
+        // offset, which any later drawing leaves behind.
+        let copied = self.g.copy_phase(&c).filter(|_| c.interlaced() && c.field_mode());
+        let shift = !opts.field_offset && copied.unwrap_or_else(|| field_shift(self.previous, c, y));
         self.previous = Some((c, y, shift));
         let stabilize = c.interlaced() && c.field_mode() && !opts.field_offset;
         self.g.present_field(&c, opts, shift, stabilize)
@@ -177,7 +180,11 @@ impl GpuRenderer {
 
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
-// Two reusable command buffers permit preparing the next DMA batch
+/// Reusable command buffers. Drawing comes in bursts: with two of them the
+/// machine waited for a GS worker that idles most of the field.
+const BUFFERS: usize = 8;
+
+// Several reusable command buffers permit preparing the next DMA batches
 // during scanout. A display submission collects the preceding field
 // before returning. Barriers drain both workers in submission order.
 struct Batch {
@@ -211,13 +218,14 @@ pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
     {
         return Box::new(gpu);
     }
-    let (tx, jobs) = sync_channel(2);
-    let (reply, rx) = sync_channel(2);
-    // Keep completion in submission order, including barriers. There
-    // are still only two reusable event buffers. The reader owns no
+    // Room for every buffer and a barrier, so no side ever blocks on a
+    // send while the other one does.
+    let (tx, jobs) = sync_channel(BUFFERS + 1);
+    let (reply, rx) = sync_channel(BUFFERS + 1);
+    // Keep completion in submission order, including barriers. The reader owns no
     // rendering state and can return a picture during GS preparation.
     type Read = Box<dyn FnOnce() -> (Picture, wgpu::Buffer) + Send>;
-    let (send, ready) = sync_channel::<(Reply, Option<Read>)>(2);
+    let (send, ready) = sync_channel::<(Reply, Option<Read>)>(BUFFERS + 1);
     let (recycle, spare) = sync_channel(2);
     let reader = std::thread::Builder::new().name("PS2 scanout".into()).spawn(move || {
         while let Ok((mut result, read)) = ready.recv() {
@@ -261,7 +269,7 @@ pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
     Box::new(Parallel {
         scale: gpu.g.scale(), name: gpu.name().to_owned(), tx, rx,
         waited: 0, picture: None, local: Some(Box::new(gpu)),
-        free: vec![Vec::new(),Vec::new()], presenting: false, error: None,
+        free: (0..BUFFERS).map(|_| Vec::new()).collect(), presenting: false, error: None,
     })
 }
 
@@ -300,7 +308,7 @@ impl Parallel {
         self.tx.send(Command::Submit(self.local.take(),Batch { events, display }))
             .expect("GS worker stopped");
         // Offer work before the rendezvous. Keep the same one-field
-        // latency and two-buffer memory bound, including during load.
+        // latency, including during load.
         if show {
             while self.presenting { self.collect(true); }
             self.presenting = true;

@@ -16,6 +16,8 @@ pub mod hle;
 pub mod intc;
 pub mod ipu;
 #[cfg(target_arch = "x86_64")]
+mod code;
+#[cfg(target_arch = "x86_64")]
 mod jit;
 #[cfg(target_arch = "x86_64")]
 mod vujit;

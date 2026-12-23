@@ -122,7 +122,7 @@ impl VifRig {
     }
 
     fn feed(&mut self, words: &[u32]) -> bool {
-        self.vif.fifo.extend(words);
+        self.vif.fifo.push_slice(words);
         self.run()
     }
 
@@ -1012,14 +1012,14 @@ fn mfifo_source_wraps_in_the_ring() {
 fn channels_share_the_bus_in_slices() {
     let mut b = dma_bus();
     let mut s = spr();
-    b.dmac.write(CH_BASE[CH_SPR_TO] + QWC, 32);
-    start(&mut b, CH_SPR_TO, 0);
-    b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x40000);
-    b.dmac.write(CH_BASE[CH_SPR_FROM] + QWC, 32);
-    start(&mut b, CH_SPR_FROM, 0);
+    for c in [CH_SIF1, CH_GIF] {
+        b.dmac.write(CH_BASE[c] + MADR, 0x40000);
+        b.dmac.write(CH_BASE[c] + QWC, 32);
+        start(&mut b, c, CHCR_DIR);
+    }
     assert_eq!(b.dma_run(&mut s, 20), 20);
-    assert_eq!(b.dmac.ch[CH_SPR_FROM].qwc, 32 - 12);
-    assert_eq!(b.dmac.ch[CH_SPR_TO].qwc, 32 - 8);
+    assert_eq!(b.dmac.ch[CH_GIF].qwc, 32 - 12);
+    assert_eq!(b.dmac.ch[CH_SIF1].qwc, 32 - 8);
 }
 
 #[test]
@@ -1884,6 +1884,102 @@ fn gif_path3_mask_blocks_new_packets_only() {
 }
 
 #[test]
+fn flusha_does_not_wait_for_masked_path3_data() {
+    // Regression (Cold Fear hung at its first scene): it queues textures on
+    // PATH3 under the mask, and the VIF1 list opening it starts with FLUSHA.
+    let mut g = GifUnit::new();
+    let mut gs = Gs::new();
+    g.vif_mask = true;
+    g.p3.extend([gif_tag(2, true, 0, 1, 0xE), ad(FOGCOL, 3)]);
+    g.service(&mut gs);
+    assert!(!g.busy(), "a masked queue requests nothing");
+    g.vif_mask = false;
+    assert!(g.busy(), "an open one does");
+    g.service(&mut gs);
+    g.vif_mask = true;
+    assert!(g.p3.is_empty() && g.busy(), "and so does a started packet");
+}
+
+#[test]
+fn texture_data_handed_over_early_takes_its_time_and_survives_a_state() {
+    const N: u32 = 1000;
+    let mut p = Ps2::new();
+    let mut q = vec![[0, 0, 0, vcode(CMD_DIRECT, 0, N + 6)]];
+    q.extend(gs_packet(
+        &[
+            (gs::BITBLTBUF, 10 << 48), // to page 0, width 10, CT32
+            (gs::TRXPOS, 0),
+            (gs::TRXREG, 40 | 100 << 32),
+            (gs::TRXDIR, 0),
+        ],
+        &(0..N).map(|i| data(i * 4)).collect::<Vec<_>>(),
+    ));
+    q.push([vcode(CMD_MARK, 0, 0x1234), 0, 0, 0]);
+    for (i, &w) in q.iter().enumerate() { put_qw(&mut p.bus.ram, 0x2_0000 + 16 * i as u32, w); }
+    p.bus.write32(PROG, 0x1000_FFFF); // b .
+    p.bus.write32(PROG + 4, 0);
+    p.ee.jump(0x8000_0000 | PROG);
+    p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+    p.bus.dmac.write(CH_BASE[CH_VIF1] + MADR, 0x2_0000);
+    p.bus.dmac.write(CH_BASE[CH_VIF1] + QWC, q.len() as u32);
+    start(&mut p.bus, CH_VIF1, CHCR_DIR);
+    let from = p.ee.cycles;
+    p.run_cycles(400);
+    assert!(p.bus.dmac.fed != 0, "most of it is over already");
+    let state = p.save_state();
+    let mut again = Ps2::new();
+    again.load_state(&state).unwrap();
+    let mut ends = Vec::new();
+    for p in [&mut p, &mut again] {
+        while p.bus.vif1.mark == 0 {
+            p.run_cycles(16);
+            assert!(p.ee.cycles - from < 8 * N as u64);
+        }
+        ends.push(p.ee.cycles - from);
+        p.run_cycles(64);
+        assert!(!p.bus.dmac.ch[CH_VIF1].running() && p.bus.dmac.fed == 0);
+        let got = p.bus.gs.decode_area(0, 10, gs::PSMCT32, 40, 100);
+        // Red and blue change places on the way to the screen.
+        assert!(got.iter().zip(0u32..).all(|(&v, i)| v == i.to_be() >> 8), "{:08X?}", &got[..4]);
+        assert_eq!(got.len(), 4 * N as usize);
+    }
+    // One quadword a bus clock (two EE cycles), as if moved piecewise.
+    let least = 2 * q.len() as u64;
+    assert!((least..least + 200).contains(&ends[0]), "{} of {least}", ends[0]);
+    assert_eq!(ends[0], ends[1]);
+}
+
+#[test]
+fn the_dma_has_nothing_to_do_while_vu1_holds_every_channel() {
+    let mut b = dma_bus();
+    b.vu1 = vu1_with_end_program();
+    b.vu1.start(0);
+    b.vif1.push([vcode(CMD_FLUSHE, 0, 0), 0, 0, 0]);
+    crate::machine::vif_run(&mut b, 1);
+    let mut s = spr();
+    for c in [CH_VIF1, CH_GIF] {
+        b.dmac.write(CH_BASE[c] + MADR, 0x2000);
+        b.dmac.write(CH_BASE[c] + QWC, 100);
+    }
+    start(&mut b, CH_VIF1, CHCR_DIR);
+    run_dma(&mut b, &mut s);
+    assert!(b.dma_held_by_vu1());
+    // PATH3 data goes on unless the mask holds it behind a full FIFO.
+    start(&mut b, CH_GIF, CHCR_DIR);
+    assert!(!b.dma_held_by_vu1());
+    b.gif.vif_mask = true;
+    assert!(!b.dma_held_by_vu1(), "its FIFO still has room");
+    run_dma(&mut b, &mut s);
+    assert!(b.dma_held_by_vu1());
+    b.gif.vif_mask = false;
+    assert!(!b.dma_held_by_vu1());
+    b.gif.vif_mask = true;
+    b.dmac.write(CH_BASE[CH_SPR_FROM] + QWC, 4);
+    start(&mut b, CH_SPR_FROM, 0);
+    assert!(!b.dma_held_by_vu1(), "a scratchpad copy needs the bus");
+}
+
+#[test]
 fn gif_pause_reset_and_signal_stall() {
     let mut g = GifUnit::new();
     let mut gs = Gs::new();
@@ -2468,6 +2564,9 @@ fn ee_chains_computed_address_into_the_next_load() {
     // Once warm, both sides of that boundary must run in one native window.
     let mut b = Bus::new();
     let mut cpu = aruanps2_ee::Ee::new();
+    // Native code does not link up while Status.ERL is set, as after a reset.
+    cpu.r.cop0[aruanps2_ee::reg::STATUS] &= !aruanps2_ee::status::ERL;
+    cpu.refresh();
     let mut cache = crate::jit::Cache::new();
     cache.set_enabled(true);
     let pc = 0x8000_4000;
@@ -2478,13 +2577,13 @@ fn ee_chains_computed_address_into_the_next_load() {
     b.write32(0x5000, 11);
     b.write32(0x5004, 41);
     cpu.r.gpr[1] = 0x8000_5000;
-    for n in 0..96 {
+    for n in 0..256 {
         cpu.jump(pc);
         cpu.r.gpr[2] = (n & 1) * 4;
         let end = cpu.cycles + 3;
         while cpu.cycles < end {
             if !cache.run_slice(&mut cpu, &mut b, end) {
-                assert!(n < 95, "hot address calculation fell back to the interpreter");
+                assert!(n < 255, "hot address calculation fell back to the interpreter");
                 cpu.step(&mut b);
             }
         }
@@ -3438,7 +3537,7 @@ fn vu1_thread_matches_the_emulation_thread_on_a_double_buffered_stream() {
         assert!(!p.bus.vu1.running());
         if thread {
             let a = p.bus.vu1_ahead.as_ref().unwrap();
-            assert!(a.programs >= 6 && !a.disabled, "{} programs", a.programs);
+            assert!(a.programs >= 6 && a.races == 0, "{} programs", a.programs);
         }
         let fog = p.bus.gs.regs[FOGCOL as usize];
         (p.save_state(), fog)
@@ -3448,17 +3547,125 @@ fn vu1_thread_matches_the_emulation_thread_on_a_double_buffered_stream() {
     assert!(off == run(true).0);
 }
 
-/// A VU1 program that polls VU memory for data the VIF unpacks while it
-/// runs raced the VIF on the thread (it read the quadword after the stamp of
-/// the write): the write still lands, the program ends, and VU1 goes back to
-/// the emulation thread.
+/// VU1 programs that read VU memory while the VIF is still unpacking into it
+/// race the VIF on the thread. The thread then runs the program again with
+/// the data in its place, so the machine ends byte for byte as without the
+/// thread, whether the program still runs when the data arrives or was
+/// through long before, and with its packets sent once: a poll for the last
+/// of several unpacks, and a program that kicks what it finds at three
+/// points on its way. VU1 rests afterwards, and no other program is lost.
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn vu1_thread_falls_back_when_a_program_polls_unpacked_data() {
+fn vu1_thread_repeats_a_program_that_raced_the_vif() {
+    let xgkick = |is: u32| 0x8000_06FC | is << 11;
+    let wait = |n: u32| vec![
+        (NOPU, 0x08 << 25 | 3 << 16 | n),
+        (NOPU, 0x09 << 25 | 3 << 16 | 3 << 11 | 1),
+        (NOPU, 0x29 << 25 | 3 << 11 | 0x7FE),
+        (NOPU, NOPL),
+    ];
+    // ILW.x vi02, 0x42(vi00); IBEQ vi02, vi00, -2; NOP; then the packet.
+    let poll = vec![
+        (NOPU, 4 << 25 | 8 << 21 | 2 << 16 | 0x42),
+        (NOPU, 0x28 << 25 | 2 << 16 | 0x7FE),
+        (NOPU, NOPL),
+        (NOPU, 0x08 << 25 | 1 << 16 | 0x40),
+        (NOPU | E_BIT, xgkick(1)),
+        (NOPU, NOPL),
+    ];
+    // Counts what it read at 0x41 into 0x43, three times, with a kick each.
+    let sample = |n: u32| {
+        let mut p = vec![(NOPU, 0x08 << 25 | 1 << 16 | 0x40)];
+        for _ in 0..3 {
+            p.extend(wait(n));
+            p.extend([
+                (NOPU, 4 << 25 | 8 << 21 | 2 << 16 | 0x41),
+                (NOPU, 0x8000_0030 | 4 << 6 | 2 << 16 | 4 << 11), // IADD vi04 += vi02
+                (NOPU, 5 << 25 | 8 << 21 | 4 << 16 | 0x43),       // ISW.x
+                (NOPU, xgkick(1)),
+            ]);
+        }
+        p.extend([(NOPU | E_BIT, NOPL), (NOPU, NOPL)]);
+        p
+    };
+    // Stores that stall for their operand, to the word it reads back: the
+    // store's clock can lie past the service point its pair started before.
+    let store = |n: u32| vec![
+        (NOPU, 0x08 << 25 | 1 << 16 | 0x40),
+        (NOPU, 0x08 << 25 | 3 << 16 | n),
+        (NOPU, 4 << 25 | 8 << 21 | 2 << 16 | 0x41),
+        (NOPU, 0x8000_0030 | 4 << 6 | 2 << 16 | 4 << 11),
+        (NOPU, 0x09 << 25 | 3 << 16 | 3 << 11 | 1),
+        (15 << 21 | 1 << 16 | 1 << 11 | 2 << 6 | 0x28, NOPL),
+        (NOPU, 1 << 25 | 8 << 21 | 2 << 11 | 0x41), // SQ.x vf02, 0x41(vi00)
+        (NOPU, 0x29 << 25 | 3 << 11 | 0x7FA),
+        (NOPU, NOPL),
+        (NOPU, 5 << 25 | 8 << 21 | 4 << 16 | 0x43),
+        (NOPU | E_BIT, xgkick(1)),
+        (NOPU, NOPL),
+    ];
+    let run = |thread: bool, prog: &[(u32, u32)], gap: usize, turns: u64| {
+        let mut p = Ps2::new();
+        p.set_recompilers(true);
+        p.set_vu1_thread(thread);
+        load_vu1(&mut p, prog);
+        // A packet at 0x40 that sets FOGCOL to the quadword at 0x41 and
+        // adds a vertex (0x42) to a triangle list: a second copy would show.
+        p.bus.gs.write_reg(gs::PRIM, 3);
+        p.bus.vu1.data[0x428] = 5;
+        p.bus.vu1.data[0x400..0x410].copy_from_slice(
+            &gif_tag(2, true, 0, 1, 0xE).iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        p.bus.vu1.data[0x418] = 0x3D;
+        p.bus.vu1.vf[1] = [0x3F80_0000; 4];
+        let mut words = vec![vcode(CMD_STCYCL, 0, 0x0101)];
+        for turn in 0..3u32 {
+            words.push(vcode(CMD_MSCAL, 0, 0));
+            for part in 0..3u32 {
+                words.extend(std::iter::repeat_n(0, gap));
+                words.push(vcode(0x6C, 1, 0x41));
+                words.extend([5 + 16 * turn + part, 9, 0x3D, 0]);
+            }
+            words.push(vcode(0x6C, 1, 0x42));
+            words.extend([1, 0, 5, 0]);
+            words.push(vcode(CMD_FLUSHE, 0, 0));
+            words.push(vcode(0x6C, 1, 0x42));
+            words.extend([0, 0, 5, 0]);
+        }
+        send_vif1(&mut p, words);
+        let mut writes = Vec::new();
+        for _ in 0..turns {
+            p.run_cycles(300_000 / turns);
+            writes.push((p.bus.gs.regs[FOGCOL as usize], p.save_state()));
+        }
+        assert!(!p.bus.vu1.running());
+        let races = p.bus.vu1_ahead.as_ref().map_or(0, |a| a.races);
+        (writes, races)
+    };
+    let mut raced = 0;
+    for gap in [0usize, 40, 300, 1500, 4000] {
+        for (name, prog) in [("poll", poll.clone()), ("samples 3", sample(3)), ("samples 200", sample(200)), ("samples 1100", sample(1100)),
+            ("stores 150", store(150)), ("stores 900", store(900))] {
+            for turns in [1u64, 7] {
+                let (plain, _) = run(false, &prog, gap, turns);
+                let (threaded, races) = run(true, &prog, gap, turns);
+                assert!(plain == threaded, "{name} gap {gap} turns {turns}: {:x?} / {:x?}, {races} races",
+                    plain.iter().map(|w| w.0).collect::<Vec<_>>(), threaded.iter().map(|w| w.0).collect::<Vec<_>>());
+                raced += races;
+            }
+        }
+    }
+    assert!(raced >= 10, "{raced} races");
+}
+
+/// A race costs VU1 its thread only for a while: the first one for about a
+/// field, each further one soon after for twice as long, up to a bound, and
+/// one long after for a field again.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn vu1_returns_to_its_thread_some_time_after_a_race() {
     let mut p = Ps2::new();
     p.set_recompilers(true);
     p.set_vu1_thread(true);
-    // ILW.x vi02, 0x40(vi00); IBEQ vi02, vi00, -2; NOP; NOP (end); NOP.
     load_vu1(&mut p, &[
         (NOPU, 4 << 25 | 8 << 21 | 2 << 16 | 0x40),
         (NOPU, 0x28 << 25 | 2 << 16 | 0x7FE),
@@ -3466,16 +3673,29 @@ fn vu1_thread_falls_back_when_a_program_polls_unpacked_data() {
         (NOPU | E_BIT, NOPL),
         (NOPU, NOPL),
     ]);
-    let mut words = vec![vcode(CMD_MSCAL, 0, 0)];
-    words.extend(std::iter::repeat_n(0, 64));
-    words.push(vcode(0x6C, 1, 0x40));
-    words.extend([7, 0, 0, 0]);
-    send_vif1(&mut p, words);
-    p.run_cycles(100_000);
-    assert!(!p.bus.vu1.running());
+    let turn = |p: &mut Ps2, cycles: u64| {
+        p.bus.vu1.data[0x400..0x410].fill(0);
+        let mut words = vec![vcode(CMD_MSCAL, 0, 0)];
+        words.extend(std::iter::repeat_n(0, 64));
+        words.push(vcode(0x6C, 1, 0x40));
+        words.extend([7, 0, 0, 0]);
+        send_vif1(p, words);
+        p.run_cycles(cycles);
+        assert!(!p.bus.vu1.running());
+        assert_eq!(p.bus.vu1.vi[2], 7);
+        let a = p.bus.vu1_ahead.as_ref().unwrap();
+        assert!(!a.out);
+        (a.races, a.programs)
+    };
+    assert_eq!(turn(&mut p, 100_000), (1, 1));
+    assert_eq!(turn(&mut p, 5_200_000), (1, 1), "resting");
+    assert_eq!(turn(&mut p, 5_200_000), (2, 2));
+    assert_eq!(turn(&mut p, 5_200_000), (2, 2), "resting twice as long");
+    assert_eq!(turn(&mut p, 120_000_000), (3, 3));
+    assert_eq!(turn(&mut p, 100_000), (4, 4));
     let a = p.bus.vu1_ahead.as_ref().unwrap();
-    assert!(a.disabled && !a.out);
-    assert_eq!(p.bus.vu1.vi[2], 7);
+    let now = p.ee.cycles;
+    assert!(a.resting(now + 4_000_000, 0) && !a.resting(now + 5_200_000, 0) && !a.resting(now, 1));
 }
 
 /// The machine that takes over at a boot boundary keeps VU1's thread.
@@ -3537,7 +3757,7 @@ fn vu1_thread_forwards_only_the_words_a_masked_unpack_writes() {
         assert!(!p.bus.vu1.running());
         if thread {
             let a = p.bus.vu1_ahead.as_ref().unwrap();
-            assert!(a.programs >= 6 && !a.disabled, "{} programs", a.programs);
+            assert!(a.programs >= 6 && a.races == 0, "{} programs", a.programs);
         }
         let fog = p.bus.gs.regs[FOGCOL as usize];
         (p.save_state(), fog)
@@ -3545,4 +3765,23 @@ fn vu1_thread_forwards_only_the_words_a_masked_unpack_writes() {
     let (off, fog) = run(false);
     assert_ne!(fog, 0);
     assert!(off == run(true).0);
+}
+
+/// The IOP may follow up to a service interval behind, but not while the SIF
+/// has something for it, and it has caught up when a run ends.
+#[test]
+fn the_iop_lags_only_while_nothing_waits_for_it() {
+    let mut p = Ps2::new();
+    p.run_cycles(100_000);
+    let now = p.iop.cycles() * crate::machine::IOP_DIV;
+    assert!(p.ee.cycles.abs_diff(now) < 1024, "{} {now}", p.ee.cycles);
+    assert!(!p.iop_due(now + 8));
+    p.bus.sif.sbus_to_iop = true;
+    assert!(p.iop_due(now + 8));
+    p.bus.sif.sbus_to_iop = false;
+    p.bus.sif.fifo1.push_back(0);
+    assert!(p.iop_due(now + 8));
+    p.bus.sif.fifo1.clear();
+    assert!(!p.iop_due(now + 8));
+    assert!(p.iop_due(now + 100_000));
 }

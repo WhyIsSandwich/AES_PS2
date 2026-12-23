@@ -8,8 +8,9 @@
 //! invalid, not refill). An entry of 0 means "no TLB entry matched"
 //! (refill). The table covers the whole 4 GiB; kseg0 / kseg1 are filled
 //! once and never change, kuseg / kseg2 / kseg3 are rebuilt from the TLB
-//! when it is written, when the current ASID (EntryHi) changes, and when
-//! Status.ERL changes (ERL = 1 makes kuseg unmapped).
+//! when it is written and when the current ASID (EntryHi) changes. ERL = 1
+//! makes kuseg unmapped: that is half the table, so each value of ERL has a
+//! table of its own (games set it for a few instructions at a time).
 
 use crate::{Ee, reg, status};
 
@@ -62,6 +63,15 @@ impl TlbEntry {
     }
 }
 
+/// The page table for one value of Status.ERL while the other is in use.
+pub(crate) struct PageTable {
+    pages: Box<[u32]>,
+    mapped: Vec<u32>,
+    asid: u32,
+    dirty: bool,
+    id: u64,
+}
+
 impl Ee {
     /// kseg0 / kseg1: direct, cached / uncached, always writable.
     pub(crate) fn init_fixed_pages(&mut self) {
@@ -86,15 +96,39 @@ impl Ee {
         };
         let asid = self.r.cop0[reg::ENTRYHI] & 0xFF;
         let erl = st & status::ERL != 0;
-        if self.tlb_dirty || asid != self.map_asid || erl != self.map_erl {
+        if self.tlb_dirty && let Some(other) = &mut self.other_erl {
+            other.dirty = true;
+        }
+        if erl != self.map_erl {
+            self.map_erl = erl;
+            let mut other = self.other_erl.take().unwrap_or_else(|| {
+                let mut pages = vec![0u32; 1 << 20].into_boxed_slice();
+                pages[0x80000..0xC0000].copy_from_slice(&self.pages[0x80000..0xC0000]);
+                Box::new(PageTable { pages, mapped: Vec::new(), asid, dirty: true, id: 0 })
+            });
+            std::mem::swap(&mut self.pages, &mut other.pages);
+            std::mem::swap(&mut self.mapped, &mut other.mapped);
+            std::mem::swap(&mut self.map_asid, &mut other.asid);
+            std::mem::swap(&mut self.tlb_dirty, &mut other.dirty);
+            std::mem::swap(&mut self.map_id, &mut other.id);
+            self.other_erl = Some(other);
+        }
+        if self.tlb_dirty || asid != self.map_asid {
             self.tlb_dirty = false;
             self.map_asid = asid;
-            self.map_erl = erl;
             self.rebuild_pages();
         }
     }
 
+    /// Names the contents of the page table: never the same number for two of
+    /// them. `None` under Status.ERL, which software sets for a few
+    /// instructions at a time.
+    #[inline]
+    pub fn native_map_id(&self) -> Option<u64> { (!self.map_erl).then_some(self.map_id) }
+
     fn rebuild_pages(&mut self) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.map_id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         const SCRATCHPAD_SPAN: u32 = 16 << 10;
         for &p in &self.mapped {
             self.pages[p as usize] = 0;

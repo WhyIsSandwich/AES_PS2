@@ -37,7 +37,9 @@
 //! | 0x0002_0000    | SIF0 fix-up mailbox ([`K_PATCH`])                  |
 //! | 0x0002_1000    | kernel reply mailbox ([`K_MAIL`])                  |
 //! | 0x0002_2000    | kernel command packet ([`K_CMD`])                  |
-//! | 0x0003_0000    | interrupt stack (top 0x0004_0000)                  |
+//! | 0x0002_4000    | small SIF1 sources ([`K_SIF1_COPY`])               |
+//! | 0x0003_0000    | the kernel's own stack ([`K_STACK`])               |
+//! | 0x0008_0000    | handler stack ([`K_INT_STACK`])                    |
 //!
 //! # SIF
 //!
@@ -83,6 +85,8 @@ pub const K_IDLE: u32 = 0x8000_1020;
 pub const K_RET_USYS: u32 = 0x8000_1030;
 /// The EE stops here after Exit / a fatal exception.
 pub const K_HALT: u32 = 0x8000_1040;
+/// A step at either address takes this and the step's own cycle.
+const IDLE_CYCLES: u64 = 127;
 /// The syscall table (512 words, kseg0 0x8000_4000): word `n` holds the
 /// handler address SetSyscall installed for call `n` (ps2sdk `kernel.h`:
 /// `SetSyscall(num, handler)`, `GetSyscallHandler(num)`), 0 for the
@@ -117,6 +121,16 @@ pub const SYSCALLS: u32 = 512;
 pub const T3_DISPATCH_SLOT: u32 = 0x12C;
 pub const K_SIF1_RING: u32 = 0x0001_0000;
 pub const K_SIF1_RING_QW: u32 = 4096;
+/// Small sources of SIF1 lists, taken when the game calls: the DMAC reads
+/// such a packet within a fraction of a microsecond of the call, but here
+/// it is served at the next service point, and later still behind another
+/// list. Cold Fear sends its sound commands from one buffer and fills in
+/// the next as soon as the call returns. [`SIF1_COPY_ITEMS`] slots of
+/// [`SIF1_COPY_MAX`] bytes for each of the last [`SIF1_COPY_LISTS`] lists.
+pub const K_SIF1_COPY: u32 = 0x0002_4000;
+const SIF1_COPY_MAX: u32 = 128;
+const SIF1_COPY_ITEMS: u32 = 8;
+const SIF1_COPY_LISTS: u32 = 48;
 /// SIF0 fix-up mailbox: word 0 = entry count; entries of 32 bytes from
 /// +16 (EE physical address, byte count <= 16, 8 bytes padding, 16 data
 /// bytes).
@@ -130,7 +144,15 @@ pub const K_FILEIO: u32 = K_MAIL + 16;
 pub const MAIL_MAGIC: u32 = 0x4C49_414D;
 /// The kernel's own command packets to the IOP side.
 pub const K_CMD: u32 = 0x0002_2000;
-pub const K_INT_STACK: u32 = 0x8003_FFF0;
+/// The stack pointer a handler starts with, as observed under a real BIOS.
+/// It is a plain physical address: Cold Fear's V-blank handler builds a GIF
+/// packet on its stack and writes the pointer to D2_MADR, where bit 31
+/// would select the scratchpad.
+pub const K_INT_STACK: u32 = 0x0008_1FC0;
+/// The installed timer 3 dispatcher ([`CALL_T3`]) is kernel code: it runs
+/// alarm callbacks as handlers, on the handler stack, so its own frame has
+/// to lie elsewhere (Cold Fear's first alarm halted on a shared stack).
+pub const K_STACK: u32 = 0x8003_FFF0;
 /// Private SIF command id (HLE only, both sides this crate's): load an
 /// executable from the disc for LoadExecPS2. Packet: header, then the
 /// path, NUL-terminated. Reply (to [`K_MAIL`]): magic, status (0 = ok,
@@ -466,6 +488,17 @@ pub struct Thread {
     pub ctx: Ctx,
 }
 
+impl Thread {
+    /// The thread ends: DORMANT, with the priority it was created with.
+    fn retire(&mut self) {
+        self.status = THS_DORMANT;
+        self.wait = TSW_NONE;
+        self.wait_id = 0;
+        self.prio = self.init_prio;
+        self.wakeups = 0;
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sema {
     pub count: i32,
@@ -588,6 +621,16 @@ pub struct Kernel {
 }
 
 const LOG_LINES: usize = 64;
+/// The EE's time for a kernel call served here: an estimate of the
+/// dispatch, the operation and the return together.
+const SERVICE_CYCLES: u32 = 128;
+/// More for changing threads: at least 70 registers (the GPRs, HI and LO
+/// as quadwords, the FPU's) stored and as many loaded, one a cycle.
+const SWITCH_CYCLES: u32 = 140;
+
+fn yield_cycles(switched: bool) -> u32 {
+    SERVICE_CYCLES + if switched { SWITCH_CYCLES } else { 0 }
+}
 pub const KERNEL_STATE_VERSION: u32 = 3;
 
 impl Default for Kernel {
@@ -1069,7 +1112,8 @@ impl Kernel {
             cpu.gpr[5] = c.a[1] as u128;
             cpu.gpr[6] = c.a[2] as u128;
             cpu.gpr[28] = c.gp as u128;
-            cpu.gpr[29] = K_INT_STACK as u128;
+            let sp = if c.kind == CALL_T3 { K_STACK } else { K_INT_STACK };
+            cpu.gpr[29] = sp as u128;
             cpu.gpr[31] = K_RET_HANDLER as u128;
             cpu.cop0[reg::STATUS] = STATUS_HANDLER;
             cpu.jump(c.func);
@@ -1077,7 +1121,11 @@ impl Kernel {
             return;
         }
         let irq = self.irq.take().unwrap();
-        if irq.ch5_restart {
+        // The game's own handler usually starts the channel again itself. A
+        // block that came in since then waits in the one command buffer for
+        // its interrupt (measured: Virtua Fighter 4 loses the answer to a
+        // disc call to the next packet and loads forever).
+        if irq.ch5_restart && bus.dmac.stat & (1 << dmac::CH_SIF0) == 0 {
             sif0_start(bus);
         }
         irq.saved.put(cpu);
@@ -1179,13 +1227,17 @@ impl Kernel {
         cpu.cop0[reg::STATUS] &= !status::EXL;
         cpu.jump(cpu.cop0[reg::EPC].wrapping_add(4));
         let prio = cpu.gpr32(4);
-        Self::ret(cpu, 0);
-        if self.irq.is_none() {
+        let caller = self.current;
+        Self::ret(cpu, if prio < 128 { prio as i32 } else { -1 });
+        if prio >= 128 {
+            // No such queue.
+        } else if self.irq.is_none() {
             let next = self.rotate_and_pick(prio);
             self.switch_to(cpu, next);
         } else {
             self.rotate(prio);
         }
+        bus.hle_service = yield_cycles(caller != self.current);
         true
     }
 
@@ -1232,14 +1284,15 @@ impl Kernel {
             cpu.jump(h);
             return;
         }
-        // Only the built-in semaphore service replaces guest kernel work.
-        // Estimate the dispatch, semaphore operation and return together.
         // The exception entry and HLE slot are charged separately by the EE.
-        const SEMA_SERVICE_CYCLES: u32 = 128;
-        if matches!(num.unsigned_abs(), 0x42..=0x46) && self.sema(cpu.gpr32(4)).is_some() {
-            bus.hle_service = SEMA_SERVICE_CYCLES;
-        }
+        // Every call goes through the same dispatch: a game that asks for a
+        // semaphore's status until it changes (measured: Virtua Fighter 4,
+        // 316k times per field without this) does so at a kernel's pace.
+        let caller = self.current;
         self.syscall(num, cpu, bus);
+        if self.halted.is_none() && !self.exec_pending {
+            bus.hle_service = yield_cycles(caller != self.current);
+        }
     }
 
     fn ret(cpu: &mut EeRegs, v: i32) {
@@ -1440,11 +1493,16 @@ impl Kernel {
                 self.alarms.retain(|x| x.id != a[0]);
                 if self.alarms.len() < before { 0 } else { -1 }
             }
+            // The thread services answer with the thread's id when they
+            // succeed. Middleware tests that (CRI's movie player wakes its
+            // decoder only if ResumeThread returned the decoder's id). All
+            // results below were measured with a test program of our own on
+            // a console BIOS, the interrupt forms from a thread.
             0x20 => self.create_thread(bus, a[0]),
             0x21 => match self.thread(a[0]) {
                 Some(t) if t.status == THS_DORMANT => {
                     self.threads.remove(a[0] as usize);
-                    0
+                    a[0] as i32
                 }
                 _ => -1,
             },
@@ -1466,7 +1524,7 @@ impl Kernel {
                         t.status = 0;
                         self.make_ready(id as usize);
                         resched = true;
-                        0
+                        id as i32
                     }
                     _ => -1,
                 }
@@ -1479,7 +1537,7 @@ impl Kernel {
                         if n == 0x24 {
                             self.threads.remove(cur);
                         } else if let Some(t) = self.threads.get_mut(cur) {
-                            t.status = THS_DORMANT;
+                            t.retire();
                         }
                         self.current = None;
                     }
@@ -1489,15 +1547,14 @@ impl Kernel {
             }
             0x25 | 0x26 => {
                 let id = a[0];
-                if Some(id as usize) == self.current && !in_irq {
+                if Some(id as usize) == self.current {
                     -1
                 } else {
                     match self.thread(id) {
                         Some(t) if t.status != THS_DORMANT => {
-                            t.status = THS_DORMANT;
-                            t.wait = TSW_NONE;
+                            t.retire();
                             resched = true;
-                            0
+                            id as i32
                         }
                         _ => -1,
                     }
@@ -1506,22 +1563,22 @@ impl Kernel {
             0x27 | 0x28 => 0,
             0x29 | 0x2A => {
                 let id = self.tid(a[0]);
-                let prio = a[1].min(127);
                 match self.thread(id) {
-                    Some(t) => {
+                    Some(t) if a[1] < 128 && t.status != THS_DORMANT => {
                         let old = t.prio;
-                        t.prio = prio;
+                        t.prio = a[1];
                         resched = true;
                         old as i32
                     }
-                    None => -1,
+                    _ => -1,
                 }
             }
-            0x2B | 0x2C => {
+            0x2B | 0x2C if a[0] < 128 => {
                 self.rotate(a[0]);
                 resched = true;
-                0
+                a[0] as i32
             }
+            0x2B | 0x2C => -1,
             0x2D | 0x2E => {
                 let id = a[0];
                 match self.thread(id) {
@@ -1529,9 +1586,11 @@ impl Kernel {
                         t.ctx.gpr[2] = neg1();
                         self.make_ready(id as usize);
                         resched = true;
-                        0
+                        id as i32
                     }
-                    _ => -1,
+                    // Nothing to release is no error.
+                    Some(_) => id as i32,
+                    None => -1,
                 }
             }
             0x2F => self.current.unwrap_or(0) as i32,
@@ -1560,6 +1619,11 @@ impl Kernel {
                         }
                         t.status as i32
                     }
+                    // An id without a thread has status 0.
+                    None if (id as usize) < MAX_THREADS => {
+                        if a[1] != 0 { Self::wr32(bus, a[1], 0); }
+                        0
+                    }
                     None => -1,
                 }
             }
@@ -1569,11 +1633,11 @@ impl Kernel {
                     Some(t) if !in_irq => {
                         if t.wakeups > 0 {
                             t.wakeups -= 1;
-                            0
+                            cur as i32
                         } else {
                             t.status = THS_WAIT;
                             t.wait = TSW_SLEEP;
-                            Self::ret(cpu, 0);
+                            Self::ret(cpu, cur as i32);
                             self.current_blocks(cpu);
                             return;
                         }
@@ -1582,16 +1646,19 @@ impl Kernel {
                 }
             }
             0x33 | 0x34 => {
+                // The running thread cannot be woken, not even by a handler:
+                // libkernel hands that case to a thread of its own.
                 let id = a[0];
+                let running = self.current == Some(id as usize);
                 match self.thread(id) {
                     Some(t) if t.status & THS_WAIT != 0 && t.wait == TSW_SLEEP => {
                         self.make_ready(id as usize);
                         resched = true;
-                        0
+                        id as i32
                     }
-                    Some(t) if t.status != THS_DORMANT => {
+                    Some(t) if t.status != THS_DORMANT && !running => {
                         t.wakeups += 1;
-                        0
+                        id as i32
                     }
                     _ => -1,
                 }
@@ -1600,17 +1667,20 @@ impl Kernel {
                 let id = self.tid(a[0]);
                 match self.thread(id) {
                     Some(t) => std::mem::take(&mut t.wakeups) as i32,
+                    None if (id as usize) < MAX_THREADS => 0,
                     None => -1,
                 }
             }
             0x37 | 0x38 => {
-                let id = self.tid(a[0]);
+                // Only the interrupt form suspends the running thread.
+                let id = a[0];
+                let own = n == 0x37 && self.current == Some(id as usize);
                 match self.thread(id) {
-                    Some(t) if t.status != THS_DORMANT => {
+                    Some(t) if t.status & (THS_DORMANT | THS_SUSPEND) == 0 && !own => {
                         t.status |= THS_SUSPEND;
                         t.status &= !(THS_READY | THS_RUN);
                         resched = true;
-                        0
+                        id as i32
                     }
                     _ => -1,
                 }
@@ -1624,7 +1694,7 @@ impl Kernel {
                             self.make_ready(id as usize);
                         }
                         resched = true;
-                        0
+                        id as i32
                     }
                     _ => -1,
                 }
@@ -1786,7 +1856,7 @@ impl Kernel {
             // it (ps2sdk WRITEBACK_DCACHE / INVALIDATE_DCACHE /
             // INVALIDATE_CACHE), 2 is the instruction cache.
             0x64 if a[0] == 0 => {
-                bus.dcache.write_back_all();
+                bus.dcache.write_back_all(&bus.ram);
                 0
             }
             0x64 if a[0] & 1 != 0 => {
@@ -1937,17 +2007,29 @@ impl Kernel {
         if n == 0 || n > 32 {
             return 0;
         }
+        let id = self.sif_next;
         let mut items = Vec::new();
         for i in 0..n {
             let p = list + 16 * i;
-            items.push([
+            let mut item = [
                 Self::rd32(bus, p),
                 Self::rd32(bus, p + 4),
                 Self::rd32(bus, p + 8),
                 Self::rd32(bus, p + 12),
-            ]);
+            ];
+            let src = dma_addr(item[0]) & !15;
+            if i < SIF1_COPY_ITEMS && item[2] <= SIF1_COPY_MAX
+                && src + SIF1_COPY_MAX <= crate::bus::RAM_MASK + 1 {
+                let slot = id % SIF1_COPY_LISTS * SIF1_COPY_ITEMS + i;
+                let copy = K_SIF1_COPY + slot * SIF1_COPY_MAX;
+                for o in (0..item[2].div_ceil(16) * 16).step_by(4) {
+                    let v = bus.read32(src + o);
+                    bus.write32(copy + o, v);
+                }
+                item[0] = copy;
+            }
+            items.push(item);
         }
-        let id = self.sif_next;
         self.sif_next = self.sif_next.wrapping_add(1).max(1);
         self.sif_queue.push_back(SifList { id, items });
         self.sif_pump(bus);
@@ -2129,7 +2211,7 @@ impl Kernel {
             },
             K_IDLE | K_HALT => {
                 // Nothing to run: let time pass until an interrupt.
-                cpu.cycles += 127;
+                cpu.cycles += IDLE_CYCLES;
                 if cpu.cycles >= self.next_poll {
                     self.poll(cpu, bus);
                 }
@@ -2152,6 +2234,13 @@ impl EeHle for Kernel {
         } else {
             self.next_poll.saturating_sub(cpu.cycles)
         }
+    }
+
+    fn idle_steps(&self, cpu: &EeRegs, end: u64) -> (u64, u32) {
+        if !matches!(cpu.pc, K_IDLE | K_HALT) { return (0, 0); }
+        // A step begins before `end` and polls once its cycles are over.
+        let left = end.min(self.next_poll.saturating_sub(IDLE_CYCLES)).saturating_sub(cpu.cycles);
+        (left.div_ceil(IDLE_CYCLES + 1), IDLE_CYCLES as u32)
     }
 
     // Called before every interpreted instruction: the common cases stay

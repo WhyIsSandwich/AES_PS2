@@ -681,6 +681,20 @@ impl IopHw {
         waiting
     }
 
+    /// Some channel may be able to move data.
+    #[inline]
+    pub(crate) fn dma_busy(&self) -> bool { self.dma_busy }
+
+    /// Moves what can be moved and tells whether a channel still waits.
+    /// Until a register write or new data the channels need no other look.
+    pub(crate) fn dma_park(&mut self, ctx: &mut IopCtx) -> bool {
+        self.dma_run(ctx);
+        std::mem::take(&mut self.dma_busy)
+    }
+
+    /// Lets parked channels run again.
+    pub(crate) fn dma_unpark(&mut self) { self.dma_busy = true; }
+
     pub fn dma_run(&mut self, ctx: &mut IopCtx) {
         // A stalled SIF1 receiver has already drained its FIFO. Only the EE
         // can refill it. Resume when a new word arrives, without rescanning
@@ -770,19 +784,19 @@ impl IopHw {
         };
         self.dma_begin(IOP_CH_CDVD);
         let bs = (self.dma.ch[IOP_CH_CDVD].bcr & 0xFFFF).max(1);
-        while self.dma.ch[IOP_CH_CDVD].words_left > 0 {
-            let n = bs.min(self.dma.ch[IOP_CH_CDVD].words_left) as usize;
-            let Some(words) = cd.dma_take(n) else {
-                return false;
-            };
-            for w in words {
-                let a = self.dma.ch[IOP_CH_CDVD].madr;
-                self.ram_put(a, w);
-                self.dma.ch[IOP_CH_CDVD].madr = (a + 4) & 0xFF_FFFF;
-            }
-            self.dma.ch[IOP_CH_CDVD].words_left -= n as u32;
+        let left = self.dma.ch[IOP_CH_CDVD].words_left;
+        // Whole blocks that are there, and the short last one.
+        let there = cd.fifo.len().min(left as usize) as u32;
+        let n = if there == left { left } else { there - there % bs };
+        let mut a = self.dma.ch[IOP_CH_CDVD].madr;
+        for w in cd.fifo.drain(..n as usize) {
+            self.ram_put(a, w);
+            a = (a + 4) & 0xFF_FFFF;
         }
-        true
+        let ch = &mut self.dma.ch[IOP_CH_CDVD];
+        ch.madr = a;
+        ch.words_left = left - n;
+        ch.words_left == 0
     }
 
     /// True when a manual SPU2 DMA has reached its finish cycle.
@@ -878,7 +892,8 @@ impl IopHw {
         let ch = &self.dma.ch[IOP_CH_SIO2_IN];
         let (madr, n) = (ch.madr, ch.words_left);
         let bytes: Vec<u8> = (0..n).flat_map(|i| self.ram_word(madr + 4 * i).to_le_bytes()).collect();
-        self.sio2.dma_in(&bytes);
+        let block = 4 * (self.dma.ch[IOP_CH_SIO2_IN].bcr & 0xFFFF).max(1) as usize;
+        self.sio2.dma_in(&bytes, block);
         let ch = &mut self.dma.ch[IOP_CH_SIO2_IN];
         ch.madr = (madr + 4 * n) & 0xFF_FFFF;
         ch.words_left = 0;

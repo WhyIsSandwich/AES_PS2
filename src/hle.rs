@@ -42,6 +42,9 @@ pub trait EeHle: Send {
     fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool;
     /// Cycles guaranteed free of hooks within the current code page.
     fn block_budget(&self, _cpu: &EeRegs) -> u64 { 0 }
+    /// How many of the next steps before the clock `end` only let time pass
+    /// (an idle address), and the cycles each takes on top of its own one.
+    fn idle_steps(&self, _cpu: &EeRegs, _end: u64) -> (u64, u32) { (0, 0) }
     /// Start of each vertical blank (after the machine raised VBON).
     fn vblank(&mut self, _bus: &mut Bus) {}
     fn save(&self, _w: &mut Writer) {}

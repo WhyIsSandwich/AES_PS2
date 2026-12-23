@@ -60,7 +60,7 @@ struct PathState {
 /// registers still holds the same value and decodes again otherwise. A
 /// reset, a state load or any other packet writing those registers simply
 /// fails the comparison: there is no invalidation step that could go wrong.
-/// `prim::Strip::addresses(c)` is the register set it checks.
+/// `DrawCtx::addresses(c)` is the register set it checks.
 struct CtxMemo {
     attr: PrimAttr,
     regs: [u64; 19],
@@ -214,7 +214,7 @@ impl Gif {
     /// kick while nothing it decodes has changed.
     fn context<'a>(memo: &'a mut Option<CtxMemo>, gs: &Gs) -> &'a super::DrawCtx {
         let attr = gs.attr();
-        let addrs = super::prim::Strip::addresses(attr.ctxt as u8);
+        let addrs = super::DrawCtx::addresses(attr.ctxt as u8);
         let hit = match memo.as_ref() {
             Some(m) => {
                 m.attr == attr
@@ -281,9 +281,30 @@ impl Gif {
     /// Leave partial records and every other layout to qword().
     pub(crate) fn vertices(&mut self, data: &[[u32;4]], gs: &mut Gs) -> Option<(usize,GifEvent)> {
         let p = &mut self.paths[0];
-        if !p.active || p.flg != FLG_PACKED || p.reg != 0 { return None; }
+        if !p.active || p.flg != FLG_PACKED { return None; }
+        if p.reg == 0 {
+            let run = &data[..data.len().min(p.left as usize)];
+            if let Some((n, q)) = super::run::take(gs, p.regs, p.nreg, p.q, run) {
+                p.q = q;
+                p.left -= n as u32;
+                return Some((n, if p.left == 0 { Self::finish(p) } else { GifEvent::InTag }));
+            }
+        }
+        // A list repeating one three-register record (up to five vertices
+        // per loop) feeds the same writes as the record alone.
+        if p.nreg > 3 && p.nreg % 3 == 0 && p.reg % 3 == 0 {
+            let list = p.regs & ((1u64 << (4*p.nreg)) - 1);
+            let record = list & 0xfff;
+            if matches!(record,0x412 | 0x512) && list == record * (0x1001001001001 & ((1u64 << (4*p.nreg)) - 1)) {
+                let old = p.left;
+                let r = Self::stq::<3>(p,data,gs);
+                p.reg = (p.reg + (old - p.left)) % p.nreg;
+                return r;
+            }
+        }
+        if p.reg != 0 { return None; }
         match (p.nreg,p.regs & 0xffff) {
-            (3,d) if matches!(d & 0xfff,0x412 | 0x512) => Self::stq::<3>(p,data,gs),
+            (3,d) if matches!(d & 0xfff,0x412 | 0x512 | 0x413 | 0x513) => Self::stq::<3>(p,data,gs),
             (4,0x41f2 | 0x51f2) => Self::stq::<4>(p,data,gs),
             _ => None,
         }
@@ -293,90 +314,59 @@ impl Gif {
         let count = data.len().min(p.left as usize) / N * N;
         if count < 3*N { return None; }
         let data = &data[..count];
-        if count >= 8*N && gs.regs[PRIM as usize] & 7 == PRIM_TRIANGLE_STRIP as u64
-            && !gs.local_draw && gs.prim_log.is_none() && gs.events.is_some() && gs.vq_len <= 2
-        {
-            Self::kicks::<N, true>(p, data, gs);
-        } else {
-            Self::kicks::<N, false>(p, data, gs);
-        }
+        Self::kicks::<N>(p, data, gs);
         p.left -= count as u32;
         Some((count, if p.left == 0 { Self::finish(p) } else { GifEvent::InTag }))
     }
 
-    /// Complete STQ, [NOP], RGBA, XYZ records of one PATH1 batch. The XYZ
-    /// descriptor (the record's last one) decides whether each vertex
+    /// Complete STQ or UV, [NOP], RGBA, XYZ records of one PATH1 batch. The
+    /// XYZ descriptor (the record's last one) decides whether each vertex
     /// carries its fog value or reads the FOG register, so the loop runs
-    /// once per case with that choice fixed.
-    fn kicks<const N: usize, const STRIP: bool>(p: &mut PathState, data: &[[u32;4]], gs: &mut Gs) {
-        if (p.regs >> (4*(N-1))) & 15 == 4 {
-            Self::records::<N, STRIP, true>(p, data, gs);
-        } else {
-            Self::records::<N, STRIP, false>(p, data, gs);
+    /// once per case with that choice (and the texture coordinate) fixed.
+    fn kicks<const N: usize>(p: &mut PathState, data: &[[u32;4]], gs: &mut Gs) {
+        match ((p.regs >> (4*(N-1))) & 15 == 4, p.regs & 15 == DESC_UV as u64) {
+            (true, false) => Self::records::<N, true, false>(p, data, gs),
+            (false, false) => Self::records::<N, false, false>(p, data, gs),
+            (true, true) => Self::records::<N, true, true>(p, data, gs),
+            (false, true) => Self::records::<N, false, true>(p, data, gs),
         }
     }
 
-    fn records<const N: usize, const STRIP: bool, const FOGGED: bool>(p: &mut PathState, data: &[[u32;4]], gs: &mut Gs) {
-        let ctx = (!STRIP).then(|| super::DrawCtx::from_regs(&gs.regs, gs.attr()));
-        let mut strip = if STRIP { super::prim::Strip::start(gs) } else { Default::default() };
-        let mut len = gs.vq_len;
-        let uv = gs.regs[UV as usize] as u32;
-        let fog_reg = (gs.regs[FOG as usize] >> 56) as u8;
+    fn records<const N: usize, const FOGGED: bool, const TEXEL: bool>(p: &mut PathState, data: &[[u32;4]], gs: &mut Gs) {
+        let ctx = super::DrawCtx::from_regs(&gs.regs, gs.attr());
+        let st = gs.regs[ST as usize];
         for v in data.chunks_exact(N) {
-            let [s,t,q,_] = v[0];
+            // A UV record keeps the last ST and the last Q.
+            let [s,t,q] = if TEXEL { [st as u32, (st >> 32) as u32, p.q] } else { [v[0][0], v[0][1], v[0][2]] };
             let [r,g,b,a] = v[N-2];
             let rgba = u32::from_le_bytes([r as u8,g as u8,b as u8,a as u8]);
             let [x,y,z,w] = v[N-1];
             let xy = (x & 65535) as u64 | ((y & 65535) as u64) << 16;
             let draw = w & 0x8000 == 0;
-            let (reg, xyz, vz, vf) = if FOGGED {
+            let (reg, xyz) = if FOGGED {
                 (if draw { XYZF2 } else { XYZF3 },
-                 xy | (((z >> 4) & 0xffffff) as u64) << 32 | ((w >> 4) as u64) << 56,
-                 (z >> 4) & 0xffffff, (w >> 4) as u8)
+                 xy | (((z >> 4) & 0xffffff) as u64) << 32 | ((w >> 4) as u64) << 56)
             } else {
-                (if draw { XYZ2 } else { XYZ3 }, xy | (z as u64) << 32, z, fog_reg)
+                (if draw { XYZ2 } else { XYZ3 }, xy | (z as u64) << 32)
             };
             let st = s as u64 | (t as u64)<<32;
             let rgbaq = rgba as u64 | (q as u64)<<32;
-            gs.log(ST, st);
-            gs.regs[ST as usize] = st;
+            if TEXEL {
+                let uv = ((v[0][0] & 0x3fff) | (v[0][1] & 0x3fff) << 16) as u64;
+                gs.log(UV, uv);
+                gs.regs[UV as usize] = uv;
+            } else {
+                gs.log(ST, st);
+                gs.regs[ST as usize] = st;
+            }
             gs.log(RGBAQ, rgbaq);
             gs.regs[RGBAQ as usize] = rgbaq;
             gs.log(reg, xyz);
             gs.regs[reg as usize] = xyz;
-            if !STRIP {
-                gs.vertex_with_context(reg, xyz, draw, ctx.as_ref());
-                continue;
-            }
-            if len == strip.vertices.len() {
-                if strip.draws != 0 {
-                    gs.events.as_mut().unwrap().push(super::GsEvent::Strip(strip));
-                }
-                strip.vertices.copy_within(len-2..len, 0);
-                strip.draws = 0;
-                len = 2;
-            }
-            strip.vertices[len] = super::Vertex {
-                x: (x & 65535) as i32, y: (y & 65535) as i32,
-                z: vz, f: vf,
-                rgba: rgba.to_le_bytes(),
-                s: f32::from_bits(s), t: f32::from_bits(t), q: f32::from_bits(q),
-                u: uv & 0x3fff, v: (uv >> 16) & 0x3fff,
-            };
-            strip.draws |= ((draw && len >= 2) as u8) << len;
-            len += 1;
+            gs.vertex_with_context(reg, xyz, draw, Some(&ctx));
         }
         // Q from the batch's last ST quadword stays for the next packet.
-        p.q = data[data.len()-N][2];
-        if STRIP {
-            if strip.draws != 0 {
-                gs.events.as_mut().unwrap().push(super::GsEvent::Strip(strip));
-            }
-            // The scalar queue retains the last kick in slot 2 too.
-            let last = strip.vertices[len-1];
-            gs.vq = [strip.vertices[len-2], last, last];
-            gs.vq_len = 2;
-        }
+        if !TEXEL { p.q = data[data.len()-N][2]; }
     }
 
     /// One PACKED quadword for descriptor `d`. The geometry registers are

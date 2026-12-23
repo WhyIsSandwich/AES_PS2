@@ -155,23 +155,23 @@ impl IopKernel {
     // ---- secrman -------------------------------------------------------------
 
     /// secrman (ps2sdk `secrman.h`): mcman registers its card command /
-    /// device id handlers at start (recorded, nothing else needed). Card
-    /// authentication (MagicGate) needs the card's key exchange, whose
-    /// data is not publicly documented: SecrAuthCard fails (0), the boot
-    /// file decryptions answer 0.
+    /// device id handlers at start (recorded, nothing else needed). Drivers
+    /// ask for a card's authentication before they use it; our card is the
+    /// front end's own file, so an inserted one passes and an empty slot
+    /// fails. No key exchange is modelled. The boot file decryptions
+    /// answer 0.
     fn call_secrman(&mut self, name: &str) -> bool {
         match name {
             "SecrSetMcCommandHandler" | "SecrSetMcDevIDHandler" | "SecrResetAuthCard" => {
                 self.ret(0)
             }
             "SecrAuthCard" => {
-                let (port, slot) = (self.arg(0), self.arg(1));
-                if !self.log.iter().any(|l| l.contains("SecrAuthCard")) {
-                    self.note(format!(
-                        "SecrAuthCard({port}, {slot}): MagicGate authentication not available"
-                    ));
-                }
-                self.ret(0);
+                // Ports 2 and 3 are the card slots; no multitap.
+                let (port, slot) = (self.arg(0) as usize, self.arg(1));
+                let there = slot == 0 && port.checked_sub(2)
+                    .and_then(|p| self.iop.hw.sio2.cards.get(p))
+                    .is_some_and(Option::is_some);
+                self.ret(there as u32);
             }
             _ => self.ret(0),
         }

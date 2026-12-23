@@ -260,11 +260,13 @@ pub(crate) fn fileio_request(fno: u32, data: &[u8]) -> (Option<FileCompletion>, 
         // whose callers still need the asynchronous error completion.
         0 if data.get(20..).is_some_and(|path| path.split(|&v| v == 0)
             .next().is_some_and(|name| name.contains(&b':'))) => 16,
-        1 if data.len() == 16 => 12,
+        // Library versions differ in unused words after the arguments
+        // (measured: Devil May Cry 2 sends 28 bytes to seek).
+        1 if data.len() >= 16 => 12,
         // The extra word at the end of extended reads can contain
         // unrelated data. Only the short protocol has a fix-up pointer.
-        2 if data.len() == 28 => return (Some(FileCompletion { sema, addr }), &data[12..24]),
-        4 if data.len() == 24 => 12,
+        2 if data.len() >= 24 => return (Some(FileCompletion { sema, addr }), &data[12..24]),
+        4 if data.len() >= 24 => 12,
         // devctl (23, the iomanX device control call): the one iomanX
         // number measured to carry the completion header (FFX's "hdd0:"
         // probe); the call's own arguments follow it.

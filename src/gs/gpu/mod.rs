@@ -35,6 +35,7 @@
 //! wait for the GPU.
 
 pub mod present;
+mod phase;
 mod record;
 #[cfg(test)]
 mod tests;
@@ -97,6 +98,7 @@ pub struct Core {
     draw_module: wgpu::ShaderModule,
     triangles: Option<(wgpu::RenderPipeline, wgpu::TextureView)>,
     k_draw: wgpu::ComputePipeline,
+    k_broad: wgpu::ComputePipeline,
     k_effect: wgpu::ComputePipeline,
     k_rect: wgpu::ComputePipeline,
     k_clut: wgpu::ComputePipeline,
@@ -322,9 +324,7 @@ impl Core {
                 cache: cache.as_ref(),
             })
         };
-        // The kernels compile in parallel on the driver's side where it
-        // can; build them all now.
-        let triangles = hardware.then(|| {
+        let triangles = || hardware.then(|| {
             let format = wgpu::TextureFormat::R8Unorm;
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("GS independent triangles"), layout: Some(&draw_layout),
@@ -350,17 +350,21 @@ impl Core {
             }).create_view(&Default::default());
             (pipeline, view)
         });
-        let k_rect = make(&draw_layout, &draw_module, "rectangles");
-        let k_draw = make(&draw_layout, &draw_module, "draw");
-        let k_effect = make(&draw_layout, &draw_module, "effect");
-        let k_clut = make(&draw_layout, &draw_module, "clut");
-        let k_upload = make(&draw_layout, &draw_module, "upload");
-        let k_copy = make(&draw_layout, &draw_module, "copy");
-        let k_expand = make(&draw_layout, &draw_module, "expand");
-        let k_pcrtc = make(&present_layout, &present_module, "pcrtc");
-        let k_deint = make(&present_layout, &present_module, "deint");
-        let k_resample = make(&present_layout, &present_module, "resample");
-        let k_post = make(&present_layout, &present_module, "post");
+        // The driver compiles a kernel on the thread that asks for it, and
+        // the drawing kernels take seconds each: ask from one thread each.
+        let (draw, present) = ((&draw_layout, &draw_module), (&present_layout, &present_module));
+        let (triangles, [k_rect, k_draw, k_broad, k_effect, k_clut, k_upload, k_copy, k_expand,
+            k_pcrtc, k_deint, k_resample, k_post]) = std::thread::scope(|s| {
+            let triangles = s.spawn(triangles);
+            let make = &make;
+            let kernels = [
+                (draw, "rectangles"), (draw, "draw"), (draw, "broad"), (draw, "effect"),
+                (draw, "clut"), (draw, "upload"), (draw, "copy"), (draw, "expand"),
+                (present, "pcrtc"), (present, "deint"), (present, "resample"), (present, "post"),
+            ].map(|((layout, module), e)| s.spawn(move || make(layout, module, e)));
+            let join = "a GPU kernel thread panicked";
+            (triangles.join().expect(join), kernels.map(|k| k.join().expect(join)))
+        });
         let tabs_data = swizzle_tables();
         let tabs = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gs swizzle tables"),
@@ -395,6 +399,7 @@ impl Core {
             draw_module,
             triangles,
             k_draw,
+            k_broad,
             k_effect,
             k_rect,
             k_clut,
@@ -741,6 +746,7 @@ impl GsGpu {
             Kernel::Triangles => unreachable!("render pass"),
             Kernel::Rect => &self.core.k_rect,
             Kernel::Draw => &self.core.k_draw,
+            Kernel::Broad => &self.core.k_broad,
             Kernel::Effect => &self.core.k_effect,
             Kernel::Clut => &self.core.k_clut,
             Kernel::Upload => &self.core.k_upload,
@@ -995,6 +1001,13 @@ impl GsGpu {
     /// returns at once; false when no circuit is on.
     pub fn present(&mut self, c: &Crtc, o: &PresentOpts) -> bool {
         self.present_field(c, o, false, false)
+    }
+
+    /// Whether the picture `c` shows lies half a line higher than the one
+    /// it takes turns with ([`phase::Phases::scan`]). Once per scanout.
+    pub(crate) fn copy_phase(&mut self, c: &Crtc) -> Option<bool> {
+        let fb = if super::regs::Pmode::from(c.pmode).en1 { c.dispfb1 } else { c.dispfb2 };
+        self.rec.phases.scan(super::regs::Dispfb::from(fb).fbp)
     }
 
     pub(crate) fn present_field(&mut self, c: &Crtc, o: &PresentOpts, shift: bool, stabilize: bool) -> bool {

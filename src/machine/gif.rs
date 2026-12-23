@@ -82,6 +82,11 @@ impl Qw {
         self.q.extend(it);
     }
 
+    /// Appends a whole block.
+    pub fn push_slice(&mut self, block: &[[u32; 4]]) {
+        self.q.extend_from_slice(block);
+    }
+
     pub fn reserve(&mut self, n: usize) {
         if self.head > 0 && self.q.len() + n > self.q.capacity() {
             self.compact();
@@ -218,6 +223,11 @@ impl GifUnit {
         self.mode & MODE_M3R != 0 || self.vif_mask
     }
 
+    /// Queued PATH3 data stays where it is until the mask opens.
+    pub(crate) fn p3_held(&self) -> bool {
+        self.p3_masked() && self.owner != 3 && !self.parser.in_packet(2)
+    }
+
     /// Room in the GIF FIFO (PATH3) for a quadword.
     pub fn p3_can_accept(&self) -> bool {
         self.p3.len() < GIF_FIFO_QW
@@ -228,17 +238,27 @@ impl GifUnit {
         !self.p1.is_empty() || self.parser.in_packet(0) || self.owner == 2
     }
 
-    /// Anything queued or in flight on any path (FLUSHA).
+    /// Anything FLUSHA waits for: a packet in flight, or one queued on a
+    /// path that can start it. Masked PATH3 requests nothing: RenderWare
+    /// (Cold Fear) starts its texture DMA under the mask, and the VIF1
+    /// list that opens the mask begins with a FLUSHA.
     pub fn busy(&self) -> bool {
         !self.p1.is_empty()
             || !self.p2.is_empty()
-            || !self.p3.is_empty()
+            || (!self.p3.is_empty() && !self.p3_masked())
             || (0..3).any(|p| self.parser.in_packet(p))
     }
 
     /// PATH3 is inside IMAGE data.
     pub fn p3_image(&self) -> bool {
         !self.expect_tag[2] && self.flg[2] == FLG_IMAGE
+    }
+
+    /// Quadwords of IMAGE data PATH2 takes before the next tag, while it has
+    /// the GIF and no data waits.
+    pub(crate) fn p2_image_left(&self) -> u32 {
+        if self.owner == 2 && self.p2.is_empty() && self.p1.is_empty() && self.ctrl & CTRL_PSE == 0
+            && !self.expect_tag[1] && self.flg[1] == FLG_IMAGE { self.left[1] } else { 0 }
     }
 
     /// XGKICK: copies the packet starting at quadword `qaddr` of VU1's

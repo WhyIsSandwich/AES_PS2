@@ -1697,7 +1697,7 @@ fn gif_packed_draws_and_reports_events() {
 
 #[test]
 fn packed_path1_batch_matches_scalar_writes_and_adc() {
-    for desc in [0x412,0x512,0x41f2,0x51f2] {
+    for desc in [0x412,0x512,0x413,0x513,0x41f2,0x51f2] {
         let stride = if desc>0xfff {4} else {3};
         let (mut a, mut b) = (new_gs(), new_gs());
         let (mut fast, mut slow) = (Gif::new(), Gif::new());
@@ -1706,11 +1706,16 @@ fn packed_path1_batch_matches_scalar_writes_and_adc() {
             g.local_draw = false;
             g.events = Some(Vec::new());
         }
+        // Coordinates left by an earlier packet: ST and Q outlive UV records.
+        let ahead = tag(1, true, Some(PRIM_TRIANGLE_STRIP), FLG_PACKED, 3, 0x132);
+        for (gif, g) in [(&mut fast, &mut a), (&mut slow, &mut b)] {
+            for w in [ahead, [0x3f123456, 0x3e654321, 0x40490fdb, 0], [77, 99, 0, 0], [1, 2, 3, 4]] { gif.qword(0, w, g); }
+        }
         fast.qword(0,t,&mut a);
         slow.qword(0,t,&mut b);
         let mut words = Vec::new();
         for n in 0..7 {
-            words.push([n,2,0x3f800000+n,0]);
+            words.push([n * 0x1111, 2 + (n << 13), 0x3f800000 + n, 0]);
             if stride==4 { words.push([u32::MAX;4]); }
             words.extend([[0x1234,5,6,n],
                 [10*n,0x123456,0x12345678,if n == 4 { 0x8000 } else { 0x234 }]]);
@@ -1718,16 +1723,65 @@ fn packed_path1_batch_matches_scalar_writes_and_adc() {
         assert_eq!(fast.vertices(&words[..3*stride+2],&mut a),Some((3*stride,GifEvent::InTag)));
         assert_eq!(fast.vertices(&words[3*stride..],&mut a),Some((4*stride,GifEvent::PacketEnd)));
         for w in words { slow.qword(0,w,&mut b); }
-        assert_eq!(a.events,b.events);
+        assert_eq!(run::expand(&a.events.unwrap()),b.events.unwrap());
         assert_eq!(a.regs,b.regs);
-        assert_eq!(a.recent,b.recent);
+        assert_eq!((a.vq,a.vq_len),(b.vq,b.vq_len));
         assert!(!fast.in_packet(0));
     }
 }
 
 #[test]
-fn packed_strip_chunks_preserve_kicks_offsets_and_queue() {
-    assert!(std::mem::size_of::<prim::Strip>() <= std::mem::size_of::<Prim>());
+fn packed_batch_accepts_a_repeated_vertex_record() {
+    // Three (or five) ST / RGBAQ / XYZ triples in one register list, entered
+    // at every triple. Lists that only start alike stay on the scalar path.
+    for (nreg, desc) in [(6u32, 0x412412u64), (9, 0x412412412), (9, 0x512512512), (15, 0x412412412412412)] {
+        for skip in 0..nreg as usize {
+            for short in [0, 1, 3, 4] {
+                let (mut a, mut b) = (new_gs(), new_gs());
+                let (mut fast, mut slow) = (Gif::new(), Gif::new());
+                let t = tag(8, true, Some(PRIM_TRIANGLE_STRIP), FLG_PACKED, nreg as _, desc);
+                for g in [&mut a, &mut b] {
+                    g.local_draw = false;
+                    g.events = Some(Vec::new());
+                }
+                fast.qword(0, t, &mut a);
+                slow.qword(0, t, &mut b);
+                let words: Vec<[u32; 4]> = (0..8 * nreg / 3).flat_map(|j| [
+                    [j, 2 * j, 0x3f800000 + j, 0],
+                    [0x1234, 5, 6, j],
+                    [73 * j, 0x123456, 0x12345678 + j, if j % 5 == 3 { 0x8213 } else { 0x213 }],
+                ]).collect();
+                for &q in &words[..skip] { fast.qword(0, q, &mut a); }
+                let end = words.len() - short;
+                let mut at = skip;
+                while at < end && let Some((n, _)) = fast.vertices(&words[at..end], &mut a) { at += n; }
+                if skip % 3 != 0 {
+                    assert_eq!(at, skip);
+                } else {
+                    // At most two records too short for a batch stay behind.
+                    assert!(end - at < 9, "{skip} {at} {end}");
+                }
+                let mut last = None;
+                for &q in &words[at..] { last = Some(fast.qword(0, q, &mut a)); }
+                if let Some(last) = last { assert_eq!(last, GifEvent::PacketEnd); }
+                for &q in &words { slow.qword(0, q, &mut b); }
+                assert_eq!(run::expand(a.events.as_ref().unwrap()), b.events.unwrap());
+                assert_eq!(a.regs, b.regs);
+                assert_eq!((a.vq, a.vq_len), (b.vq, b.vq_len));
+                assert!(!fast.in_packet(0));
+            }
+        }
+    }
+    for desc in [0x512412412u64, 0x412412112, 0x412e12412] {
+        let mut g = new_gs();
+        let mut gif = Gif::new();
+        gif.qword(0, tag(8, true, Some(PRIM_TRIANGLE_STRIP), FLG_PACKED, 9, desc), &mut g);
+        assert_eq!(gif.vertices(&[[0; 4]; 72], &mut g), None);
+    }
+}
+
+#[test]
+fn packed_strip_runs_preserve_kicks_offsets_and_queue() {
     for desc in [0x412, 0x512, 0x41f2, 0x51f2] {
         let n = if desc > 0xfff { 4 } else { 3 };
         for seed in 0..=2 {
@@ -1755,15 +1809,10 @@ fn packed_strip_chunks_preserve_kicks_offsets_and_queue() {
             for &q in &words[..split] { fast.qword(0, q, &mut a); }
             assert_eq!(fast.vertices(&words[split..], &mut a), Some((words.len()-split, GifEvent::PacketEnd)));
             for q in words { slow.qword(0, q, &mut b); }
-            let mut expanded = Vec::new();
-            for e in a.events.as_ref().unwrap() {
-                let GsEvent::Strip(strip) = e else { panic!("expected packed strip") };
-                strip.for_each(|p| expanded.push(GsEvent::Prim(*p)));
-            }
+            let expanded = run::expand(a.events.as_ref().unwrap());
             assert!(a.events.as_ref().unwrap().len() * 2 < expanded.len());
             assert_eq!(expanded, b.events.unwrap());
             assert_eq!(a.regs, b.regs);
-            assert_eq!(a.recent, b.recent);
             assert_eq!(a.vq, b.vq);
             assert_eq!(a.vq_len, b.vq_len);
         }

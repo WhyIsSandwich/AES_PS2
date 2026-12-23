@@ -3,7 +3,7 @@
 use super::*;
 
 type Asm = VecAssembler<X64Relocation>;
-pub(super) type Run = unsafe extern "win64" fn(*mut u128,*mut u8,*const Entry,*const u32,u32,u32,u32,*const std::sync::atomic::AtomicU64,*mut [u32;4],*const Banks,usize) -> u64;
+pub(super) type Run = unsafe extern "win64" fn(*mut u128,*const Entry,*const usize,u32,u32,u32,*const std::sync::atomic::AtomicU64,*mut [u32;4],*const Banks,usize) -> u64;
 
 // Additional data banks stable until the next hardware event. Pointers
 // belong to this chain call only. No direct writes into device registers.
@@ -21,6 +21,15 @@ pub(super) struct Banks {
     /// The bus, for device reads sampled at block entry (`sample_device`):
     /// the caller does not touch it while the chain runs.
     pub bus:*mut Bus,
+    /// The CPU, for the divider helpers. Everything else a block changes
+    /// goes through the register pointer.
+    pub cpu:*mut Ee,
+    /// Where loads and stores find their pages, and what fills it.
+    pub direct:*mut direct::Set,
+    pub pages:*const u32,
+    pub segments:u8,
+    pub ram:*mut u8,
+    pub stamps:*const std::sync::atomic::AtomicU64,
     /// One sample slot per memory operand of a block.
     pub samples:*mut std::mem::MaybeUninit<[u32;18]>,
     /// The window runs past the slice end: only `stable_past_slice`
@@ -33,27 +42,45 @@ pub(super) struct Banks {
     pub stalls: std::cell::Cell<u32>,
 }
 
-/// Slow-path operand mode: store bit, span, operand size and index.
+/// Slow-path operand mode: store bit, span, operand size and index. Bit 31:
+/// the guard is wider than the operand, which is fine in memory only.
 pub(super) fn mode(m:&Access, index:usize) -> i32 {
-    // A wide guard includes bytes outside the actual load. Reserve
-    // mode zero to retry such non-RAM accesses on the ordinary bus.
-    if m.unaligned { return 0; }
     (m.store as i32) | (m.span as i32) << 1 | (m.size as i32) << 14 | (index as i32) << 19
+        | (m.unaligned as i32) << 31
 }
 
-pub(super) extern "win64" fn special(banks:&Banks, va:u32, pte:u32, mode:u32)->*mut u8 {
-    if mode == 0 { return std::ptr::null_mut(); }
+/// An operand whose page has no entry in the table: its host address, or null
+/// for an access the chain cannot make.
+pub(super) extern "win64" fn special(banks:&Banks, va:u32, mode:u32)->*mut u8 {
     let store=mode & 1 != 0;
     let span=(mode >> 1) & 0x1fff;
     let size=((mode >> 14) & 31) as u8;
-    let index=(mode >> 19) as usize;
+    let index=(mode >> 19 & 0xfff) as usize;
     let off=va & 4095;
     let need=if store {3} else {1};
+    if banks.segments & (1 << (va >> 29)) == 0 { return std::ptr::null_mut(); }
+    // SAFETY: the table covers every guest page.
+    let pte=unsafe { *banks.pages.add((va >> 12) as usize) };
     if pte & need != need || off+span>4096 { return std::ptr::null_mut(); }
-    if pte & 4 != 0 {
-        return banks.scratch.wrapping_add(((pte & 0x3000) | off) as usize);
+    let (host,page)=if pte & 4 != 0 {
+        (banks.scratch.wrapping_add((pte & 0x3000) as usize),None)
+    } else if pte < RAM_WINDOW_END {
+        let page=((pte & RAM_MASK) >> 12) as usize;
+        // Protected destinations leave before any side effect. Rust checks
+        // code overlap and disarms the page for ordinary stores.
+        // SAFETY: one stamp per RAM page.
+        if store && unsafe { (*banks.stamps.add(page)).load(std::sync::atomic::Ordering::Relaxed) } != 0 {
+            return std::ptr::null_mut();
+        }
+        (banks.ram.wrapping_add(page << 12),Some(page))
+    } else { (std::ptr::null_mut(),None) };
+    if !host.is_null() {
+        // SAFETY: lent for this call; the native code only reads the table.
+        let set=unsafe { &mut *banks.direct };
+        if store { set.store(va,host,page); } else { set.load(va,host); }
+        return host.wrapping_add(off as usize);
     }
-    if store || banks.trace { return std::ptr::null_mut(); }
+    if store || banks.trace || mode >> 31 != 0 { return std::ptr::null_mut(); }
     let pa=(pte & !4095) | off;
     let word=match pa {
         crate::intc::I_STAT if span<=4 =>banks.intc,
@@ -72,20 +99,61 @@ pub(super) extern "win64" fn special(banks:&Banks, va:u32, pte:u32, mode:u32)->*
 
 /// The block owns the macro code for as long as its link is reachable.
 /// No chain can swap entries or start VU0 while this call is active.
-unsafe extern "win64" fn issue(banks: &Banks, run: &crate::vujit::MacroRun, left: u32) -> u64 {
+unsafe extern "win64" fn issue(banks: &Banks, run: &Macros, left: u32) -> u64 {
     // SAFETY: the driver owns the bus until it returns, including VU0.
     // The optional parallel VU1 job uses separate storage.
     let vu = unsafe { &mut (*banks.bus).vu0 };
-    vu.cycle = vu.cycle.max(banks.deadline - left as u64);
+    vu.advance(banks.deadline - left as u64);
     let (issued, cost) = run.run(vu, left);
     banks.stalls.set(banks.stalls.get() + cost - issued);
     ((cost as u64) << 32) | issued as u64
+}
+
+/// CFC2 with VU0 idle: nothing in front of it in its block changes VU0.
+unsafe extern "win64" fn control(banks: &Banks, rd: u32) -> u32 {
+    // SAFETY: the driver owns the bus until it returns.
+    aruanps2_ee::EeBus::cfc2(unsafe { &mut *banks.bus }, rd)
+}
+
+/// Set in the result of [`fpu_due`]: no divider result is pending any more.
+const FPU_IDLE: u32 = 1 << 31;
+
+/// An FPU block meets a divider that may still be busy: the cycles its first
+/// consumer waits, charged here, or `u32::MAX` to leave the block to the
+/// dispatcher. All other guards have passed. `first` holds the first use of
+/// each register, `need` the cycles the block itself takes (bit 31: it ends
+/// in a divide, which a wait before it would move).
+unsafe extern "win64" fn fpu_due(banks: &Banks, first: &[u8; 32], left: u32, need: u32) -> u32 {
+    // SAFETY: the driver's caller lent the CPU for this chain.
+    let cpu = unsafe { &mut *banks.cpu };
+    if !cpu.block_fpu_available(0, 0) { return u32::MAX; }
+    let elapsed = (banks.deadline - left as u64 - cpu.cycles) as u32;
+    if cpu.block_fpu_available(u32::MAX, elapsed) { return FPU_IDLE; }
+    let (_, wait) = cpu.block_fpu_wait(first, elapsed);
+    if wait == 0 { return 0; }
+    if banks.crossing || need >> 31 != 0 || wait > left.saturating_sub(need) { return u32::MAX; }
+    cpu.retire_fpu_wait();
+    banks.stalls.set(banks.stalls.get() + wait);
+    wait | FPU_IDLE
+}
+
+/// Issues the divide that ended a block, one cycle before the clock `left`
+/// stands for. Returns its interlock, like the dispatcher charges it.
+unsafe extern "win64" fn divide(banks: &Banks, word: u32, left: u32) -> u32 {
+    // SAFETY: as in `fpu_due`.
+    let cpu = unsafe { &mut *banks.cpu };
+    let elapsed = (banks.deadline - left as u64 - cpu.cycles) as u32 - 1;
+    let wait = cpu.native_divider(word, elapsed);
+    banks.stalls.set(banks.stalls.get() + wait);
+    wait
 }
 
 // The driver pushes eight registers and allocates 328 bytes. The first
 // caller-provided Win64 home slot follows those and the return address.
 // Link bodies have one additional return address on the stack.
 const DRIVER_HOME: i32 = 8 * 8 + 328 + 8;
+/// The [`Banks`] argument, from the driver's frame.
+const BANKS: i32 = DRIVER_HOME + 64;
 const POLL_PC: i32 = DRIVER_HOME + 8;
 const POLL_BUDGET: i32 = POLL_PC + 4;
 
@@ -120,104 +188,149 @@ pub(super) fn driver(arena:&mut Arena)->Option<Native> {
         // The first Win64 home slot holds a candidate return PC and
         // remaining budget. Offsets in link bodies include the call.
         ; mov QWORD [rsp+DRIVER_HOME],0
-        ; mov r12d,1; mov r13,rdx; mov r14,r8; mov r15,r9
-        ; mov esi,[rsp+432]; mov edi,[rsp+440]; mov ebp,[rsp+448]
+        ; mov r14,rdx; mov r15,r8; mov esi,r9d; lea r12,[>slow]
+        ; mov edi,[rsp+DRIVER_HOME+32]; mov ebp,[rsp+DRIVER_HOME+40]
         // The dispatcher already found the first link and verified
-        // its PC. The eleventh argument is that entry, still guarded by
-        // the block's own code stamps, mapping and cycle budget.
-        ; mov rbx,[rsp+456]; call QWORD [rsp+480]
+        // its PC. The last argument is that entry, still guarded by
+        // the block's own code stamps and cycle budget.
+        ; mov rbx,[rsp+DRIVER_HOME+48]; call QWORD [rsp+DRIVER_HOME+72]
         ; mov eax,edi; shl rax,32; or rax,rsi
         ; add rsp,328; pop r15; pop r14; pop r13; pop r12
         ; pop rdi; pop rsi; pop rbp; pop rbx; ret
+        // R12: a link body's operand at guest address EAX with no entry in
+        // the table, mode in R9D. R8 is its host address, ZF set for none.
+        // Two return addresses lie on the driver's frame.
+        ; slow:
+        ; mov [rsp+336],rcx; mov rcx,[rsp+16+BANKS]; mov edx,eax; mov r8d,r9d
+        ; mov rax,QWORD special as *const () as i64
+        ; sub rsp,32; call rax; add rsp,32
+        ; mov rcx,[rsp+336]; mov r8,rax; test r8,r8; ret
     );
     arena.install(a.finalize().ok()?)
 }
 
 // The slot is still in the first way, since the table cannot change
-// during a native chain. Compare against its validated physical version.
-fn fetch(a:&mut Asm,pc:u32,guard:i32) {
+// during a native chain. Compare against its validated physical version:
+// `pa` is where the dispatcher found this code when it stored that. It looks
+// again after any change of the mapping (`invalidate_all`), and a stored
+// version is never zero.
+fn fetch(a:&mut Asm,pc:u32,pa:u32,guard:i32,miss:dynasmrt::DynamicLabel) {
     if pc>=0x8000_0000 {
         let seg=1i32<<(pc>>29);
-        dynasm!(a;test ebp,seg;jz >miss);
+        dynasm!(a;test ebp,seg;jz =>miss);
     }
-    if pc>>30==2 {
-        let off=((pc&RAM_MASK)>>12)*8;
-        dynasm!(a;mov rax,[rbx+off as i32]);
-    } else {
-        dynasm!(a;mov edx,[r15+((pc>>12)*4) as i32]
-            ;mov eax,edx;and eax,0xf0000005u32 as i32;cmp eax,1;jne >miss
-            ;and edx,RAM_MASK as i32;shr edx,12;mov rax,[rbx+rdx*8]);
-    }
-    dynasm!(a;test rax,rax;jz >miss;cmp rax,[r14+guard];jne >miss);
+    let off=((pa&RAM_MASK)>>12)*8;
+    dynasm!(a;mov rax,[r14+guard];cmp rax,[rbx+off as i32];jne =>miss);
 }
 
-pub(super) fn emit(a:&mut Asm,pc:u32,src:&[u8],access:&[Access],split:Option<(usize,u32)>,
-                   successor:Option<(u32,u32)>,partial:bool,likely:bool,fpu:bool,cop0:bool,vector:bool,
-                   inert:bool, repeat:bool, loop_base:Option<(usize,u32)>,
-                   tail:Option<dynasmrt::DynamicLabel>, macros:Option<&crate::vujit::MacroRun>,
-                   hilo:Option<(u32,usize,u64)>,read_only:bool)->Option<usize> {
+/// What the linked form of a block has to know about it.
+#[derive(Clone,Copy,Default)]
+pub(super) struct Link<'a> {
+    pub pc:u32,
+    /// Physical pages of the code and of the part after `split`.
+    pub at:[u32;2],
+    /// Instructions, without a trailing macro run.
+    pub count:i32,
+    pub access:&'a [Access],
+    pub split:Option<(usize,u32)>,
+    pub successor:Option<(u32,u32)>,
+    pub partial:bool,
+    pub likely:bool,
+    pub fpu:bool,
+    pub cop0:bool,
+    pub vector:bool,
+    pub inert:bool,
+    pub repeat:bool,
+    pub loop_base:Option<(usize,u32)>,
+    pub macros:Option<&'a Macros>,
+    pub hilo:Option<(u32,usize,u64)>,
+    pub read_only:bool,
+    pub uses:Option<(&'a [u8;32],u32)>,
+    pub divider:Option<u32>,
+    /// The register a CFC2 reads.
+    pub cop2:Option<u32>,
+}
+
+/// The guards' loose ends: where a failed one leaves, the operands' slow
+/// paths, and the table of register uses.
+pub(super) struct Guards<'a> {
+    miss:dynasmrt::DynamicLabel,
+    slow:Vec<(dynasmrt::DynamicLabel,dynasmrt::DynamicLabel,&'a Access,usize)>,
+    table:Option<(dynasmrt::DynamicLabel,&'a [u8;32])>,
+}
+
+impl<'a> Link<'a> {
+/// The linked form as a second entry that calls the body at `start`.
+pub(super) fn emit(&self,a:&mut Asm)->Option<usize> {
+    let offset=a.offset().0;
+    let guards=self.guards(a)?;
+    self.call(a);
+    self.leave(a,guards);
+    Some(offset)
+}
+
+/// Every check a block needs, in front of its first effect. On return R8
+/// holds the operands as the body expects them.
+pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
+    let Self { pc,at,count,access,split,fpu,cop0,vector,loop_base,macros,hilo,uses,divider,cop2,.. }=*self;
     let ok=|p:u32| p&3==0 && p&0xffff_e000!=0x8000_0000
         && (p>>30!=2 || (p&0x1fff_ffff)<RAM_WINDOW_END);
-    if !ok(pc) || split.is_some_and(|(_,p)| !ok(p)) { return None; }
-    let count=(src.len()/4) as i32;
-    let offset=a.offset().0;
+    if !ok(pc) || split.is_some_and(|(_,p)| !ok(p)) || at.iter().any(|&pa| pa>=RAM_WINDOW_END) { return None; }
+    let miss=a.new_dynamic_label();
     // A trailing macro needs one issue slot. The run itself stops at
     // the precise deadline, even when only part of the run will fit.
     let required = count + i32::from(macros.is_some());
-    dynasm!(a;cmp edi,required;jb >miss);
-    if macros.is_some() {
+    dynasm!(a;cmp edi,required;jb =>miss);
+    if macros.is_some() || cop2.is_some() {
         // Bit 11 requires CU2, idle VU0 and an unextended scheduler slice.
-        dynasm!(a;test ebp,2048;jz >miss);
+        dynasm!(a;test ebp,2048;jz =>miss);
+    }
+    if cop2.is_some_and(crate::bus::cfc2_observes_vu1) {
+        let busy = std::mem::offset_of!(Banks,busy) as i32;
+        dynasm!(a;mov rax,[rsp+8+BANKS];cmp BYTE [rax+busy],0;jne =>miss);
     }
     let guard=(cache_index(pc)*std::mem::size_of::<Entry>()+24) as i32;
     // Bits 8 and 9 mark available coprocessors for the prefix.
     // Device writes, FPU divider issue and privilege changes exit first.
-    if fpu {dynasm!(a;test ebp,256;jz >miss);}
-    if cop0 {dynasm!(a;test ebp,1024;jz >miss);}
-    if vector {dynasm!(a;test ebp,512;jz >miss);}
+    // A block that knows its register uses can also wait for the divider.
+    if fpu && uses.is_none() {dynasm!(a;test ebp,256;jz =>miss);}
+    if cop0 {dynasm!(a;test ebp,1024;jz =>miss);}
+    if vector {dynasm!(a;test ebp,512;jz =>miss);}
     if let Some((r,value))=loop_base {
         // The delay slot restores this base. Only collapse trips starting
         // with that same address. Other entries use the one-trip path.
-        dynasm!(a;cmp DWORD [rcx+16*r as i32],value as i32;jne >miss);
+        dynasm!(a;cmp DWORD [rcx+16*r as i32],value as i32;jne =>miss);
     }
-    fetch(a,pc,guard);
-    if let Some((_,target))=split {fetch(a,target,guard+8);}
+    fetch(a,pc,at[0],guard,miss);
+    if let Some((_,target))=split {fetch(a,target,at[1],guard+8,miss);}
     // The driver reserves scratch after the return address. The body
     // additionally receives its own Win64 home space below this frame.
     let mut extended=Vec::new();
     for (i,m) in access.iter().enumerate() {
         let slow=a.new_dynamic_label();
         let ready=a.new_dynamic_label();
-        extended.push((slow,ready,mode(m,i)));
-        // RCX is invariant across integer bodies. Keep the last proven
-        // read/write stack mapping in R12 until the driver returns.
-        // Bit zero marks the initial invalid tag. The full virtual page
-        // is compared again after stack moves or signed displacements.
-        let stack=m.base==29;
-        let flags=if m.store || stack {3} else {1};
+        extended.push((slow,ready,m,i));
+        // RCX is invariant across integer bodies. The table holds only pages
+        // this access may use as they are ([`direct`]).
         dynasm!(a;mov eax,[rcx+16*m.base as i32]);
         if m.offset!=0 {dynasm!(a;add eax,m.offset as i32);}
-        if m.size==16 {dynasm!(a;and eax,-16);}
-        else if m.size>1 {dynasm!(a;test eax,m.size as i32-1;jnz >miss);}
-        if stack {
-            dynasm!(a;mov r11d,eax;and r11d,-4096;cmp r11d,r12d;jne >lookup
-                ;mov rdx,r12;shr rdx,32;and eax,4095;jmp >mapped;lookup:);
+        if m.size==16 {dynasm!(a;and eax,BYTE -16);}
+        else if m.size>1 {dynasm!(a;test al,m.size as i8-1;jnz =>miss);}
+        dynasm!(a;mov edx,eax;shr edx,12);
+        if m.store {dynasm!(a;mov r8,[r15+rdx*8+(direct::PAGES*8) as i32]);}
+        else {dynasm!(a;mov r8,[r15+rdx*8]);}
+        dynasm!(a;test r8,r8;jz =>slow);
+        if m.span>m.size as u16 {
+            // The first and the last byte on one page.
+            dynasm!(a;lea r10d,[rax+m.span as i32-1];xor r10d,eax;shr r10d,12;jnz =>miss);
         }
-        dynasm!(a;mov edx,eax;shr edx,29;bt ebp,edx;jnc >miss
-            ;mov edx,eax;shr edx,12;mov edx,[r15+rdx*4]
-            ;mov r10d,edx;and r10d,(0xf0000004u32 as i32)|flags;cmp r10d,flags;jne =>slow
-            ;and eax,4095;and edx,(RAM_MASK & !4095) as i32);
-        if stack {
-            dynasm!(a;mov r12,rdx;shl r12,32;or r12,r11;mapped:);
+        dynasm!(a;add r8,rax;=>ready);
+        if access.len()>1 {
+            match i8::try_from(8+8*i) {
+                Ok(at) => dynasm!(a;mov [BYTE rsp+at],r8),
+                Err(_) => dynasm!(a;mov [rsp+8+8*i as i32],r8),
+            }
         }
-        if m.span>m.size as u16 {dynasm!(a;cmp eax,4096-m.span as i32;ja >miss);}
-        if m.store {
-            // Protected destinations leave before any side effect. Rust
-            // checks code overlap and disarms the page for ordinary stores.
-            dynasm!(a;mov r10d,edx;shr r10d,12;cmp QWORD [rbx+r10*8],0;jne >miss);
-        }
-        dynasm!(a;add eax,edx;lea r8,[r13+rax];=>ready);
-        if access.len()>1 {dynasm!(a;mov [rsp+8+8*i as i32],r8);}
     }
     if access.len()>1 {dynasm!(a;lea r8,[rsp+8]);}
     if let Some((at,pipe,latency)) = hilo {
@@ -229,24 +342,58 @@ pub(super) fn emit(a:&mut Asm,pc:u32,src:&[u8],access:&[Access],split:Option<(us
         let crossing = std::mem::offset_of!(Banks,crossing) as i32;
         let stalls = std::mem::offset_of!(Banks,stalls) as i32;
         let off = (8 * pipe) as i32;
-        dynasm!(a;mov r11,[rsp+480];cmp BYTE [r11+crossing],0;jne >miss
+        dynasm!(a;mov r11,[rsp+8+BANKS];cmp BYTE [r11+crossing],0;jne =>miss
             ;mov rax,[r11+deadline];sub rax,rdi;add rax,at as i32
             ;mov rdx,[r11+clocks];mov r10,[rdx+off];sub r10,rax;jbe >ready
-            ;mov r9d,edi;sub r9d,count;cmp r10,r9;ja >miss
+            ;mov r9d,edi;sub r9d,count;cmp r10,r9;ja =>miss
             ;sub edi,r10d;add DWORD [r11+stalls],r10d;add rax,r10;ready:);
         if latency != 0 {
             dynasm!(a;add rax,latency as i32;mov [rdx+off],rax);
         }
     }
+    if divider.is_some() {
+        // The interlock could move the divide past the service point.
+        let crossing = std::mem::offset_of!(Banks,crossing) as i32;
+        dynasm!(a;mov r11,[rsp+8+BANKS];cmp BYTE [r11+crossing],0;jne =>miss);
+    }
+    let table = uses.map(|(first,need)| {
+        let table = a.new_dynamic_label();
+        let helper = fpu_due as *const () as i64;
+        let need = (need | (divider.is_some() as u32) << 31) as i32;
+        // A single operand address travels in R8, the array has room for it.
+        dynasm!(a;test ebp,256;jnz >ready;mov [rsp+328],rcx);
+        if access.len()==1 {dynasm!(a;mov [rsp+8],r8);}
+        dynasm!(a;mov rcx,[rsp+8+BANKS];lea rdx,[=>table];mov r8d,edi;mov r9d,need
+            ;mov rax,QWORD helper;sub rsp,40;call rax;add rsp,40;mov rcx,[rsp+328]
+            ;cmp eax,-1;je =>miss);
+        if access.len()==1 {dynasm!(a;mov r8,[rsp+8]);}
+        if access.len()>1 {dynasm!(a;lea r8,[rsp+8]);}
+        dynasm!(a;btr eax,31;jnc >busy;or ebp,256;busy:;sub edi,eax;ready:);
+        (table,first)
+    });
+    Some(Guards { miss,slow:extended,table })
+}
+
+/// Calls the body and leaves its next PC in ESI.
+fn call(&self,a:&mut Asm) {
+    let Self { count,vector,repeat,macros,cop2,access,.. }=*self;
     if count == 0 {
         // A pure macro entry already has its start PC in ESI.
         debug_assert!(macros.is_some());
-    } else if let Some(label) = tail {
-        // Stay in the driver frame. No shadow space, packed return
-        // value or extra host call is needed for a scalar fallthrough.
-        dynasm!(a;xor edx,edx;xor r9d,r9d;jmp <start;=>label;mov esi,r10d);
     } else {
-        dynasm!(a;xor edx,edx;sub rsp,40);
+        // The value of a CFC2 is the body's sixth argument.
+        let frame = if cop2.is_some() { 56 } else { 40 };
+        if let Some(rd) = cop2 {
+            let helper = control as *const () as i64;
+            dynasm!(a;mov [rsp+328],rcx);
+            if access.len()==1 {dynasm!(a;mov [rsp+8],r8);}
+            dynasm!(a;mov rcx,[rsp+8+BANKS];mov edx,rd as i32
+                ;mov rax,QWORD helper;sub rsp,40;call rax;add rsp,40;mov rcx,[rsp+328]);
+            if access.len()==1 {dynasm!(a;mov r8,[rsp+8]);}
+            if access.len()>1 {dynasm!(a;lea r8,[rsp+8]);}
+        }
+        dynasm!(a;xor edx,edx;sub rsp,frame);
+        if cop2.is_some() {dynasm!(a;mov [rsp+40],eax);}
         if repeat {
             // ceil(2^32 / count) is exact for this 16-bit budget and
             // counts 2..40. EDI holds the unspent fractional iteration.
@@ -259,10 +406,16 @@ pub(super) fn emit(a:&mut Asm,pc:u32,src:&[u8],access:&[Access],split:Option<(us
         if vector {
             // Ninth driver argument is the VF bank. The shared body
             // expects this as its fifth Win64 argument.
-            dynasm!(a;mov rax,[rsp+512];mov [rsp+32],rax);
+            dynasm!(a;mov rax,[rsp+frame+8+DRIVER_HOME+56];mov [rsp+32],rax);
         }
-        dynasm!(a;call <start;add rsp,40;mov esi,eax);
+        dynasm!(a;call <start;add rsp,frame;mov esi,eax);
     }
+}
+
+/// Pays for the body and goes on at ESI, RAX being what the call returned.
+pub(super) fn leave(&self,a:&mut Asm,guards:Guards) {
+    let Self { pc,count,access,successor,partial,likely,inert,repeat,macros,read_only,divider,.. }=*self;
+    let Guards { miss,slow:extended,table }=guards;
     if inert {
         // A taken backedge here fully overwrites its loop-carried inputs.
         // Keep the first trip's results and spend only complete iterations
@@ -284,7 +437,15 @@ pub(super) fn emit(a:&mut Asm,pc:u32,src:&[u8],access:&[Access],split:Option<(us
         dynasm!(a;sub edi,count);
     }
     if partial {
-        dynasm!(a;jmp >dispatch;part:;shr eax,16;movzx eax,al;dec eax;jz >miss;sub edi,eax;dispatch:);
+        dynasm!(a;jmp >dispatch;part:;shr eax,16;movzx eax,al;dec eax;jz =>miss;sub edi,eax;dispatch:);
+    }
+    if let Some(word) = divider {
+        // From here on a result is pending. The interlock can overshoot
+        // the deadline like a macro's.
+        let helper = divide as *const () as i64;
+        dynasm!(a;mov [rsp+328],rcx;mov rcx,[rsp+8+BANKS];mov edx,word as i32;mov r8d,edi
+            ;mov rax,QWORD helper;sub rsp,40;call rax;add rsp,40;mov rcx,[rsp+328]
+            ;and ebp,!256;sub edi,eax;cmp edi,2;jl =>miss);
     }
     if let Some(run) = macros {
         // The helper returns issue count and cycles separately. A last
@@ -292,10 +453,10 @@ pub(super) fn emit(a:&mut Asm,pc:u32,src:&[u8],access:&[Access],split:Option<(us
         // remainder for the driver and never dispatch on that underflow.
         let ptr = std::ptr::from_ref(run) as i64;
         let helper = issue as *const () as i64;
-        dynasm!(a;mov [rsp+328],rcx;mov rcx,[rsp+480]
+        dynasm!(a;mov [rsp+328],rcx;mov rcx,[rsp+8+BANKS]
             ;mov rdx,QWORD ptr;mov r8d,edi;mov rax,QWORD helper
             ;sub rsp,40;call rax;add rsp,40;mov rcx,[rsp+328]
-            ;lea esi,[rsi+rax*4];shr rax,32;sub edi,eax;cmp edi,2;jl >miss);
+            ;lea esi,[rsi+rax*4];shr rax,32;sub edi,eax;cmp edi,2;jl =>miss);
     }
     if !read_only {
         dynasm!(a;mov QWORD [rsp+POLL_PC],0);
@@ -305,7 +466,7 @@ pub(super) fn emit(a:&mut Asm,pc:u32,src:&[u8],access:&[Access],split:Option<(us
         let helper = poll_left as *const () as i64;
         dynasm!(a;cmp edi,64;jb >dispatch
             ;cmp [rsp+POLL_PC],esi;jne >arm
-            ;mov [rsp+328],rcx;mov rdx,[rsp+480];mov r8d,[rsp+POLL_BUDGET];mov r9d,edi
+            ;mov [rsp+328],rcx;mov rdx,[rsp+8+BANKS];mov r8d,[rsp+POLL_BUDGET];mov r9d,edi
             ;mov rax,QWORD helper;sub rsp,40;call rax;add rsp,40;mov rcx,[rsp+328]
             ;cmp eax,edi;je >check
             ;mov edi,eax;ret
@@ -324,29 +485,27 @@ pub(super) fn emit(a:&mut Asm,pc:u32,src:&[u8],access:&[Access],split:Option<(us
             // A collision or replacement still returns at the actual PC.
             let alt = (cache_index(fall)*stride) as i32;
             dynasm!(a;cmp esi,taken as i32;je >taken
-                ;cmp [r14+alt],esi;jne >miss
-                ;mov rax,[r14+alt+8];test rax,rax;jz >miss;jmp rax
+                ;cmp [r14+alt],esi;jne =>miss
+                ;mov rax,[r14+alt+8];test rax,rax;jz =>miss;jmp rax
                 ;taken:);
         }
-        dynasm!(a;cmp [r14+slot],esi;jne >miss
-            ;mov rax,[r14+slot+8];test rax,rax;jz >miss;jmp rax);
+        dynasm!(a;cmp [r14+slot],esi;jne =>miss
+            ;mov rax,[r14+slot+8];test rax,rax;jz =>miss;jmp rax);
     } else {
         dynasm!(a;mov eax,esi;shr eax,2;mov edx,esi;shr edx,HASH_SHIFT as i8
         ;xor eax,edx;and eax,(SIZE-1) as i32;lea rax,[rax+rax*4]
-        ;cmp [r14+rax*8],esi;jne >miss
-        ;mov rax,[r14+rax*8+8];test rax,rax;jz >miss;jmp rax);
+        ;cmp [r14+rax*8],esi;jne =>miss
+        ;mov rax,[r14+rax*8+8];test rax,rax;jz =>miss;jmp rax);
     }
 
-    for (slow,ready,mode) in extended {
-        // The driver reserves 320 bytes of operands, then one saved
-        // register. The tenth Win64 argument is above the return address,
-        // driver frame and caller's home area. Keep the RAM path straight.
-        let helper=special as *const () as i64;
-        dynasm!(a;=>slow;mov [rsp+328],rcx;mov rcx,[rsp+480]
-            ;mov r8d,edx;mov edx,eax;mov r9d,mode;mov rax,QWORD helper
-            ;sub rsp,40;call rax;add rsp,40;mov rcx,[rsp+328]
-            ;test rax,rax;jz >miss;mov r8,rax;jmp =>ready);
+    for (slow,ready,m,index) in extended {
+        let mode=mode(m,index);
+        dynasm!(a;=>slow;mov r9d,mode;call r12;jnz =>ready;ret);
     }
-    dynasm!(a;miss:;ret);
-    Some(offset)
+    dynasm!(a;=>miss;ret);
+    if let Some((label,first)) = table {
+        dynasm!(a;=>label);
+        a.extend(first);
+    }
+}
 }

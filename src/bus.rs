@@ -200,6 +200,10 @@ pub struct EeRam {
     data: Box<[u8]>,
     #[cfg(target_arch="x86_64")]
     stamps: Box<[std::sync::atomic::AtomicU64]>,
+    /// Pages protected since [`EeRam::newly_protected`] was last asked, a bit
+    /// each, whether there are any, and who asked.
+    #[cfg(target_arch="x86_64")]
+    fresh: ([std::sync::atomic::AtomicU64; RAM_SIZE / 4096 / 64], std::sync::atomic::AtomicBool, std::sync::atomic::AtomicU64),
 }
 impl EeRam {
     fn new() -> Self {
@@ -207,6 +211,8 @@ impl EeRam {
             data: vec![0; RAM_SIZE].into_boxed_slice(),
             #[cfg(target_arch="x86_64")]
             stamps: (0..RAM_SIZE/4096).map(|_| 0.into()).collect(),
+            #[cfg(target_arch="x86_64")]
+            fresh: (std::array::from_fn(|_| 0.into()), false.into(), 0.into()),
         }
     }
 
@@ -223,7 +229,39 @@ impl EeRam {
         let fresh=NEXT.fetch_add(1,Relaxed);
         if fresh==u64::MAX {std::process::abort();}
         slot.store(fresh,Relaxed);
+        let page=((pa & RAM_MASK)>>12) as usize;
+        let word=&self.fresh.0[page/64];
+        word.store(word.load(Relaxed) | 1 << (page%64),Relaxed);
+        self.fresh.1.store(true,Relaxed);
         fresh
+    }
+
+    /// Calls `f` for every page protected since `who` last asked. False:
+    /// somebody else asked in between, any page may be new.
+    #[cfg(target_arch="x86_64")]
+    #[inline]
+    pub(crate) fn newly_protected(&self, who:u64, mut f:impl FnMut(usize)) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let same=self.fresh.2.load(Relaxed)==who;
+        if !same {self.fresh.2.store(who,Relaxed);}
+        if !self.fresh.1.load(Relaxed) {return same;}
+        self.fresh.1.store(false,Relaxed);
+        for (n,word) in self.fresh.0.iter().enumerate() {
+            let mut left=word.load(Relaxed);
+            if left==0 {continue;}
+            word.store(0,Relaxed);
+            while left!=0 {
+                f(n*64+left.trailing_zeros() as usize);
+                left&=left-1;
+            }
+        }
+        same
+    }
+
+    /// No page is protected any more: whoever relies on one looks again.
+    #[cfg(target_arch="x86_64")]
+    pub(crate) fn invalidate_all(&self) {
+        for s in &self.stamps { s.store(0,std::sync::atomic::Ordering::Relaxed); }
     }
     #[cfg(target_arch="x86_64")]
     pub(crate) fn stamps(&self)->*const std::sync::atomic::AtomicU64 {
@@ -254,7 +292,7 @@ impl std::ops::DerefMut for EeRam {
     fn deref_mut(&mut self)->&mut [u8] {
         // Unrestricted access (ELF upload, state restoration, host APIs).
         #[cfg(target_arch="x86_64")]
-        for s in &self.stamps { s.store(0,std::sync::atomic::Ordering::Relaxed); }
+        self.invalidate_all();
         &mut self.data
     }
 }
@@ -1030,7 +1068,10 @@ impl EeBus for Bus {
             COP2_FBRST => self.fbrst(),
             COP2_VPU_STAT => self.vpu_stat(),
             COP2_CMSAR1 => self.cmsar1,
-            _ => self.vu0.cfc2(reg),
+            _ => {
+                self.vu0.absorb();
+                self.vu0.cfc2(reg)
+            }
         }
     }
 
@@ -1040,6 +1081,11 @@ impl EeBus for Bus {
             COP2_VPU_STAT => {}
             COP2_CMSAR1 => {
                 self.cmsar1 = v & 0xFFFF;
+                // The worker may be ahead, on a program VIF1 is to start.
+                #[cfg(target_arch = "x86_64")]
+                if !self.vu1.running() && let Some(a) = &mut self.vu1_ahead {
+                    a.force_join(&mut self.vu1, &mut self.vif1);
+                }
                 // Assumption: CMSAR1 is in instruction pairs like CMSAR0,
                 // and a write while VU1 runs is ignored.
                 if !self.vu1.running() {

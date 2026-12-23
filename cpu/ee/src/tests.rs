@@ -2231,6 +2231,54 @@ fn erl_makes_kuseg_unmapped() {
     assert!(m.ee.translate(0x3000).is_none());
 }
 
+/// Each value of Status.ERL has a page table of its own: through any order
+/// of ERL and ASID changes and TLB writes the one in use is the one a fresh
+/// CPU derives, and going back to a table still good does not build it again.
+#[test]
+fn page_tables_per_erl_match_a_fresh_translation() {
+    let mut m = M::new();
+    let mut x = 0x9E37_79B9u32;
+    let mut next = || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x };
+    let sample = |ee: &Ee| (0..1 << 20).step_by(61).chain(0..64).chain(0xC0000..0xC0040)
+        .map(|p| ee.pages[p]).collect::<Vec<_>>();
+    for step in 0..120 {
+        match next() % 4 {
+            0 => {
+                let global = if next() % 2 == 0 { G } else { 0 };
+                let base = [0, 0xC000_0000][next() as usize % 2];
+                tlbwi(&mut m, next() % 4, [0, 0x6000][next() as usize % 2], base | next() % 8 << 15 | next() % 3,
+                    next() % 64 << 6 | V | D | global, next() % 64 << 6 | V | global);
+            }
+            1 => {
+                m.ee.cop0[reg::ENTRYHI] = next() % 3;
+                m.ee.sync_map();
+            }
+            _ => {
+                m.ee.cop0[reg::STATUS] ^= status::ERL;
+                m.ee.sync_map();
+            }
+        }
+        let mut fresh = Ee::new();
+        fresh.cop0 = m.ee.cop0;
+        fresh.tlb = m.ee.tlb;
+        fresh.refresh();
+        assert!(sample(&m.ee) == sample(&fresh), "step {step}");
+    }
+    // Marks on both tables stay while ERL flips.
+    m.ee.sync_map();
+    for _ in 0..3 {
+        m.ee.pages[5] ^= 1 << 20;
+        let marked = m.ee.pages[5];
+        for _ in 0..2 {
+            m.ee.cop0[reg::STATUS] ^= status::ERL;
+            m.ee.sync_map();
+        }
+        assert_eq!(m.ee.pages[5], marked);
+        m.ee.cop0[reg::STATUS] ^= status::ERL;
+        m.ee.sync_map();
+    }
+}
+
 // ---------------------------------------------------------------- level 2
 
 #[test]

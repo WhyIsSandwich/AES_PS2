@@ -1942,10 +1942,18 @@ impl IopSide for IopKernel {
         if self.idle() && until < self.next_due && !self.iop.hw.intc.pending() {
             self.idle_until(self.spu_dma_limit(until));
         }
+        // A channel that waits for the drive or for room in a SIF queue can
+        // only go on after this slice: the EE and the device clocks stand
+        // still inside it. It must not keep the CPU off its native blocks.
+        let mut stalled = false;
+        if self.iop.cpu.cycles < until && self.iop.hw.dma_busy() {
+            self.iop.hw.now = self.iop.cpu.cycles;
+            stalled = self.iop.hw.dma_park(ctx);
+        }
         while self.iop.cpu.cycles < until {
             self.iop.hw.now = self.iop.cpu.cycles;
             if self.iop.hw.spu_dma_ready() {
-                self.iop.hw.dma_run(ctx);
+                stalled = self.iop.hw.dma_park(ctx);
             }
             if self.idle() {
                 let t = self.spu_dma_limit(until.min(self.next_event_due()));
@@ -1965,7 +1973,9 @@ impl IopSide for IopKernel {
                     ctx,
                 });
                 self.iop.hw.now = self.iop.cpu.cycles;
-                self.iop.hw.dma_run(ctx);
+            }
+            if self.iop.hw.dma_busy() || self.iop.hw.spu_dma_ready() || !ctx.sif.fifo1.is_empty() {
+                stalled = self.iop.hw.dma_park(ctx);
             }
             if !self.in_intr() && self.ints_enabled() && self.iop.hw.intc.pending() {
                 self.dispatch_lines();
@@ -1974,6 +1984,7 @@ impl IopSide for IopKernel {
                 self.run_events(ctx);
             }
         }
+        if stalled { self.iop.hw.dma_unpark(); }
         let ran = self.iop.cpu.cycles - start;
         self.iop.hw.timers_advance(ran);
         self.iop.hw.devices_advance(self.iop.cpu.cycles, ran, ctx);

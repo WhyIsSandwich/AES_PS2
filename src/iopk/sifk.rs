@@ -315,7 +315,11 @@ impl IopKernel {
                 m[e + 4..e + 8].copy_from_slice(&(d.len() as u32).to_le_bytes());
                 m[e + 16..e + 16 + d.len()].copy_from_slice(d);
             }
-            let last = packet.is_none() && irq_last;
+            // One mailbox holds the fix-ups of one message: without an
+            // interrupt after it, the next message's fix-ups replace these
+            // before the EE has applied them (Devil May Cry 2 reads its
+            // eight-byte DISC.ID to an unaligned address).
+            let last = packet.is_none();
             push(
                 &mut out,
                 K_PATCH,

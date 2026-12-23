@@ -15,41 +15,189 @@
 //! exact when the program has neither read nor written that quadword since
 //! (the worker keeps the clock of every access): games unpack into the other
 //! half of a double buffer. Otherwise the program raced the VIF (it polls data
-//! still arriving): the write lands now, and VU1 goes back to running on the
-//! machine's thread until the next state load.
+//! still arriving): the worker goes back to the program's start and runs it
+//! again with every write at its stamp, no longer ahead of the machine. The
+//! machine waits for that verdict before it takes anything past the write, so
+//! it only ever saw packets the repeated run queues again (they are skipped).
+//! A program that does so again and again (see [`Habit`]) starts on the
+//! machine's thread for a while, longer each time, and leaves it only when
+//! VIF1 waits for the program's end: nothing it could race is left then
+//! (RenderWare games start a program and send the last vertices of its input
+//! right behind).
 //!
 //! Reads of VU1 memory or registers from the EE, VU0 or DMA take the unit back
 //! at once and see the end of the program.
+//!
+//! While a program runs, VIF1 usually gets as far as the start of the next one
+//! and waits: that program's input is complete. The worker then goes straight
+//! on to it, from a copy of the unit at the end of the first program. Nothing
+//! is in flight when a program ends, so its successor runs the same whenever
+//! it starts, only at other clocks: the worker keeps its own clock, on which
+//! it starts at once, and the machine adds the difference ([`Ahead::shift`])
+//! when it reaches the start itself. Until then none of it can be seen, and a
+//! machine that wants the unit in between gets the copy.
 use super::*;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 
-/// Cycles per published step. Each step is one budget run.
+/// Cycles per published step while VIF writes may come: the machine waits for
+/// a step's end to learn whether one raced. Each step is one budget run, and
+/// its last blocks run pair by pair, so without writes to answer it is as long
+/// as [`LEAD`].
 const STEP: u64 = 1024;
 /// The worker waits once it is this far ahead of the machine's clock: a
 /// program polling for data must not get far ahead of its arrival.
 const LEAD: u64 = 8192;
+/// Cycles a program stays on the machine's thread after races (about a
+/// field), doubled whenever it soon races again, up to 64 times that.
+const REST: u64 = 5_000_000;
+/// It does once its races outweigh its runs. Running again behind the
+/// machine's clock costs about as much as this many runs ahead of it save,
+const RACE: u32 = 16;
+/// and running again what started early without all of its input as this many.
+const MISS: u32 = 4;
 
 const EMPTY: u32 = 0;
 const POSTED: u32 = 1;
 const RUNNING: u32 = 2;
 const DONE: u32 = 3;
 
+/// What the programs started at one pair did so far.
+#[derive(Clone, Copy, Default)]
+struct Habit {
+    /// Runs lately and what their races cost, in runs.
+    runs: u32,
+    cost: u32,
+    /// Such a program starts on the machine's thread up to this clock, after
+    /// a rest this long.
+    resume: u64,
+    rest: u64,
+    /// The pair the last one ended at: where MSCNT goes on.
+    end: Option<u32>,
+}
+
 struct Job {
     vu: Vu,
+    /// The unit as the program started: for a second run, or for undoing a
+    /// start the machine never made.
+    start: Vu,
+    /// The program to go on with: this one is through.
+    next: Option<Next>,
     /// The access clocks, while the unit is with the machine.
     touch: Option<Box<aruanps2_vu::Touch>>,
     generation: u64,
     invalidate: bool,
     stop: VuStop,
+    /// The program ended before the writes in [`Shared::batches`] came and
+    /// raced one of them: run it again.
+    replay: bool,
+    /// Writes the machine applied after the end.
+    applied: Writes,
 }
 
-/// Words the VIF unpacked at one service point: per quadword its index,
-/// the words written (bit k = word k) and their values.
-struct Batch {
-    stamp: u64,
-    qws: Vec<(u16, u8, [u32; 4])>,
+/// A start the machine is about to make: the pair (`None` = where the last
+/// program ended), TOP and ITOP.
+#[derive(Clone, Copy)]
+struct Next { at: Option<u32>, top: u16, itop: u16, generation: u64, invalidate: bool }
+
+/// A program that ended, with the worker on its successor: the clock its last
+/// pair began issuing at and the clock, pair, TOP and ITOP it left.
+#[derive(Clone, Copy)]
+struct Ended { start: u64, cycle: u64, tpc: u32, top: u16, itop: u16, stop: VuStop }
+
+impl Ended {
+    fn new(vu: &Vu, stop: VuStop) -> Self {
+        Self { start: vu.pair_start, cycle: vu.cycle, tpc: vu.tpc, top: vu.top, itop: vu.itop, stop }
+    }
+}
+
+/// Neighbouring quadwords the VIF unpacked, each with the words of `mask` (bit
+/// k = word k) written, and where their bytes begin.
+#[derive(Clone, Copy)]
+struct Span { q: u16, n: u16, mask: u8, at: u32 }
+
+/// What the VIF unpacked, one batch per service point, in order. Whole
+/// spans of memory change hands: every line of these buffers was last used
+/// by the other thread, so few and wide stores matter.
+#[derive(Default)]
+struct Writes {
+    /// Per batch the machine's clock and its end in `spans`.
+    marks: Vec<(u64, usize)>,
+    spans: Vec<Span>,
+    bytes: Vec<u8>,
+}
+
+/// One batch, or a part of one.
+#[derive(Clone, Copy)]
+struct Batch<'a> { spans: &'a [Span], bytes: &'a [u8] }
+
+impl Writes {
+    fn len(&self) -> usize { self.marks.len() }
+
+    /// Batch `i`: its stamp and its spans.
+    fn get(&self, i: usize) -> Option<(u64, Batch<'_>)> {
+        let &(stamp, end) = self.marks.get(i)?;
+        let start = if i == 0 { 0 } else { self.marks[i - 1].1 };
+        Some((stamp, Batch { spans: &self.spans[start..end], bytes: &self.bytes }))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u64, Batch<'_>)> {
+        (0..self.len()).map(|i| self.get(i).unwrap())
+    }
+
+    /// Adds a batch: the words the VIF wrote into the stand-in's memory.
+    fn collect(&mut self, stamp: u64, vu: &Vu, vif1: &mut crate::vif::Vif) {
+        let first = self.spans.len();
+        for (i, bits) in vif1.written.iter_mut().enumerate() {
+            let mut left = std::mem::take(bits);
+            while left != 0 {
+                let nibble = left.trailing_zeros() as usize / 4;
+                left >>= 4 * nibble;
+                let mask = left as u8 & 15;
+                // As many quadwords as have the same words written.
+                let n = ((left ^ mask as u64 * 0x1111_1111_1111_1111).trailing_zeros() as usize / 4).min(16 - nibble);
+                left = if 4 * (nibble + n) == 64 { 0 } else { left >> (4 * n) << (4 * (nibble + n)) };
+                let q = i * 16 + nibble;
+                match self.spans[first..].last_mut() {
+                    Some(s) if s.mask == mask && s.q as usize + s.n as usize == q => s.n += n as u16,
+                    _ => self.spans.push(Span { q: q as u16, n: n as u16, mask, at: self.bytes.len() as u32 }),
+                }
+                self.bytes.extend_from_slice(&vu.data[q * 16..(q + n) * 16]);
+            }
+        }
+        self.marks.push((stamp, self.spans.len()));
+    }
+
+    /// Moves everything of `other` to the end.
+    fn append(&mut self, other: &mut Writes) {
+        let (base, at) = (self.spans.len(), self.bytes.len() as u32);
+        self.marks.extend(other.marks.drain(..).map(|(stamp, end)| (stamp, base + end)));
+        self.spans.extend(other.spans.drain(..).map(|s| Span { at: at + s.at, ..s }));
+        self.bytes.append(&mut other.bytes);
+    }
+
+    /// Moves the last batch, which is not empty, to the end of `other`.
+    fn pop_into(&mut self, other: &mut Writes) {
+        let (stamp, _) = self.marks.pop().expect("a batch");
+        let start = self.marks.last().map_or(0, |m| m.1);
+        let from = self.spans[start].at;
+        let to = other.bytes.len() as u32;
+        other.spans.extend(self.spans.drain(start..).map(|s| Span { at: s.at - from + to, ..s }));
+        other.bytes.extend_from_slice(&self.bytes[from as usize..]);
+        self.bytes.truncate(from as usize);
+        other.marks.push((stamp, other.spans.len()));
+    }
+
+    /// The quadwords written, in runs.
+    fn runs(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+        self.spans.iter().map(|s| s.q as usize..s.q as usize + s.n as usize)
+    }
+
+    fn clear(&mut self) {
+        self.marks.clear();
+        self.spans.clear();
+        self.bytes.clear();
+    }
 }
 
 /// GIF packets queued by the worker: per XGKICK the start clock of its pair
@@ -62,21 +210,43 @@ struct Kicks {
     head: usize,
 }
 
+/// On cache lines of its own (two: processors fetch them in pairs). One
+/// thread polls most of these fields while the other works on its own.
+#[repr(align(128))]
+struct Apart<T>(T);
+impl<T> std::ops::Deref for Apart<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+
 struct Shared {
-    state: AtomicU32,
+    state: Apart<AtomicU32>,
     /// Every pair that starts issuing below this clock has issued.
-    progress: AtomicU64,
+    progress: Apart<AtomicU64>,
     /// The machine's clock at its last service point.
-    now: AtomicU64,
+    now: Apart<AtomicU64>,
+    /// VIF1 waits for the program's end: it writes nothing before.
+    sealed: Apart<AtomicBool>,
     quit: AtomicBool,
     parked: AtomicBool,
-    queued: AtomicUsize,
+    queued: Apart<AtomicUsize>,
     slot: Mutex<Option<Box<Job>>>,
-    kicks: Mutex<Kicks>,
-    batches: Mutex<Vec<Batch>>,
-    pending: AtomicUsize,
-    /// A program read VIF data that arrived after it had run past it.
-    raced: AtomicBool,
+    kicks: Apart<Mutex<Kicks>>,
+    batches: Mutex<Writes>,
+    /// Batches the worker has not decided on.
+    pending: Apart<AtomicUsize>,
+    /// Programs run again because they read VIF data before it arrived.
+    races: AtomicU64,
+    /// Programs started early and run again with input that came later.
+    missed: AtomicU64,
+    /// What to go on with after this program, and whether there is anything.
+    next: Mutex<Option<Next>>,
+    has_next: Apart<AtomicBool>,
+    /// The worker went on: how the program before ended.
+    ended: Mutex<Option<Ended>>,
+    went_on: Apart<AtomicBool>,
+    /// The machine wants the unit back from the end of the program before.
+    cancel: Apart<AtomicBool>,
 }
 
 pub struct Ahead {
@@ -87,38 +257,69 @@ pub struct Ahead {
     done: Option<Box<Job>>,
     /// The unit is on the worker.
     pub(crate) out: bool,
-    /// A program raced the VIF: VU1 runs locally until the next state load.
-    pub(crate) disabled: bool,
+    /// The worker's progress when the machine last had to look.
+    seen: u64,
+    /// Writes were forwarded and [`Ahead::answer`] has not run since.
+    asked: bool,
+    /// The machine's clock at its last service point.
+    now: u64,
+    /// Races seen.
+    pub(crate) races: u64,
+    missed: u64,
+    /// By start, and the start of the program the machine is at.
+    habits: Box<[Habit]>,
+    entry: u32,
+    /// What the worker was told last ([`Shared::sealed`]).
+    sealed: bool,
     /// Programs handed to the thread.
     pub(crate) programs: u64,
     invalidate: bool,
     /// Taken back early (a read of VU1 state): the start of the ending pair
     /// and the stop reason, raised once the machine gets there.
     tail: Option<(u64, VuStop)>,
+    /// What the worker's clock lacks to the machine's, for the program the
+    /// machine is at.
+    shift: u64,
+    /// The start the worker was told, and how the program before it ended
+    /// (once it has).
+    next: Option<Next>,
+    ended: Option<Ended>,
+    /// The machine is past that end, but not yet at the start.
+    between: bool,
+    /// Programs the worker started before the machine.
+    pub(crate) early: u64,
 }
 
 impl Ahead {
     pub(crate) fn open() -> Option<Self> {
         let shared = Arc::new(Shared {
-            state: AtomicU32::new(EMPTY),
-            progress: AtomicU64::new(0),
-            now: AtomicU64::new(0),
+            state: Apart(AtomicU32::new(EMPTY)),
+            progress: Apart(AtomicU64::new(0)),
+            now: Apart(AtomicU64::new(0)),
+            sealed: Apart(AtomicBool::new(false)),
             quit: AtomicBool::new(false),
             parked: AtomicBool::new(false),
-            queued: AtomicUsize::new(0),
+            queued: Apart(AtomicUsize::new(0)),
             slot: Mutex::new(None),
-            kicks: Mutex::new(Kicks::default()),
-            batches: Mutex::new(Vec::new()),
-            pending: AtomicUsize::new(0),
-            raced: AtomicBool::new(false),
+            kicks: Apart(Mutex::new(Kicks::default())),
+            batches: Mutex::new(Writes::default()),
+            pending: Apart(AtomicUsize::new(0)),
+            races: AtomicU64::new(0),
+            missed: AtomicU64::new(0),
+            next: Mutex::new(None),
+            has_next: Apart(AtomicBool::new(false)),
+            ended: Mutex::new(None),
+            went_on: Apart(AtomicBool::new(false)),
+            cancel: Apart(AtomicBool::new(false)),
         });
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
             .name("AruanPS2 VU1".into())
             .spawn(move || run(&worker))
             .ok()?;
-        let spare = Box::new(Job { vu: Vu::new(1), touch: None, generation: 0, invalidate: true, stop: VuStop::Idle });
-        Some(Self { shared, thread: Some(thread), spare: Some(spare), done: None, out: false, disabled: false, programs: 0, invalidate: true, tail: None })
+        let spare = Box::new(Job { vu: Vu::new(1), start: Vu::new(1), next: None, touch: None, generation: 0, invalidate: true, stop: VuStop::Idle, replay: false, applied: Writes::default() });
+        Some(Self { shared, thread: Some(thread), spare: Some(spare), done: None, out: false, seen: 0, asked: false, now: 0, races: 0, missed: 0, habits: vec![Habit::default(); 2048].into(), entry: 0, sealed: false, programs: 0, invalidate: true, tail: None,
+            shift: 0, next: None, ended: None, between: false, early: 0 })
     }
 
     pub fn invalidate_links(&mut self) {
@@ -129,21 +330,42 @@ impl Ahead {
     /// Access stamps from a future field would classify the next VIF
     /// write as late, even if the new program never touched that word.
     pub(crate) fn rewind(&mut self, now: u64) {
-        debug_assert!(!self.out && self.done.is_none() && self.tail.is_none());
+        debug_assert!(!self.out && self.done.is_none() && self.tail.is_none() && self.shift == 0);
         debug_assert_eq!(self.shared.state.load(Acquire), EMPTY);
         self.invalidate_links();
         self.shared.now.store(now, Relaxed);
         self.shared.progress.store(now, Relaxed);
-        self.shared.raced.store(false, Relaxed);
+        self.now = now;
+        self.asked = false;
+        self.habits.fill(Habit::default());
         self.spare.as_mut().expect("drained VU1 job").touch = None;
-        self.disabled = false;
+    }
+
+    /// The program started at `entry` stays on the machine's thread at `now`,
+    /// after races.
+    pub(crate) fn resting(&self, now: u64, entry: u32) -> bool {
+        self.habits.get(entry as usize).is_some_and(|h| now < h.resume)
+    }
+
+    /// The program on `vu` may leave at `now`: at once, or while it rests as
+    /// soon as VIF1 waits for its end, when nothing can come for it any more.
+    pub(crate) fn may_leave(&self, now: u64, vu: &Vu, vif1: &crate::vif::Vif) -> bool {
+        !self.out && vu.running() && (!self.resting(now, vu.entry) || vif1.waiting_on_vector())
+    }
+
+    fn seal(&mut self, vif1: &crate::vif::Vif) {
+        let sealed = vif1.waiting_on_vector();
+        if sealed != self.sealed {
+            self.sealed = sealed;
+            self.shared.sealed.store(sealed, Relaxed);
+        }
     }
 
     /// Hands a running `vu` to the worker. `vu` becomes the stand-in: it
     /// reads as running, with the same clock, PC, TOP / ITOP and break
     /// enables; `vif1` records what it unpacks into its data memory.
     pub(crate) fn checkout(&mut self, vu: &mut Vu, generation: u64, vif1: &mut crate::vif::Vif) {
-        debug_assert!(!self.out && !self.disabled && vu.running());
+        debug_assert!(!self.out && vu.running() && self.shift == 0);
         self.programs += 1;
         let mut job = self.spare.take().expect("VU1 spare");
         std::mem::swap(&mut job.vu, vu);
@@ -154,61 +376,121 @@ impl Ahead {
         vu.top = real.top;
         vu.itop = real.itop;
         vu.start(real.tpc);
+        vu.entry = real.entry;
+        self.entry = real.entry;
         job.generation = generation;
         job.invalidate = std::mem::take(&mut self.invalidate);
         vif1.written = [0; 64];
+        vif1.unpacked = false;
         vif1.track = true;
         let s = &self.shared;
         // force_join lifts the lead bound for one program only. Publish
         // a fresh horizon before handing this job to the worker.
-        s.now.store(real.cycle, Relaxed);
-        s.progress.store(real.cycle, Relaxed);
-        *s.slot.lock().unwrap() = Some(job);
-        s.state.store(POSTED, Release);
-        if s.parked.load(Acquire) {
-            if let Some(t) = &self.thread { t.thread().unpark(); }
-        }
+        let real_cycle = real.cycle;
+        s.now.store(real_cycle, Relaxed);
+        s.progress.store(real_cycle, Relaxed);
+        self.seen = real_cycle;
+        self.asked = false;
+        self.seal(vif1);
+        post(&self.shared, job, &self.thread);
         self.out = true;
     }
 
     /// After the machine's devices ran at `now`: what the VIF unpacked into
     /// the stand-in goes to the worker, stamped `now`.
     pub(crate) fn forward(&mut self, now: u64, vu: &Vu, vif1: &mut crate::vif::Vif) {
-        if !self.out || vif1.written.iter().all(|&b| b == 0) { return; }
-        let mut qws = Vec::new();
-        for (i, bits) in vif1.written.iter_mut().enumerate() {
-            while *bits != 0 {
-                let nibble = bits.trailing_zeros() as usize / 4;
-                let mask = (*bits >> (4 * nibble)) as u8 & 15;
-                *bits &= !(15 << (4 * nibble));
-                let q = i * 16 + nibble;
-                let d = &vu.data[q * 16..q * 16 + 16];
-                qws.push((q as u16, mask, std::array::from_fn(|k| u32::from_le_bytes(d[4 * k..4 * k + 4].try_into().unwrap()))));
-            }
-        }
+        if !self.out { return; }
+        self.seal(vif1);
+        if !std::mem::take(&mut vif1.unpacked) || vif1.written.iter().all(|&b| b == 0) { return; }
+        debug_assert!(!self.between);
+        let now = now - self.shift;
+        self.poll();
         let s = &self.shared;
-        s.batches.lock().unwrap().push(Batch { stamp: now, qws });
+        // The program is through and everything before is answered: decide
+        // here, as `answer` would.
+        if !self.asked && self.ended.is_none() && let Some(job) = &mut self.done {
+            job.applied.collect(now, vu, vif1);
+            let (_, batch) = job.applied.get(job.applied.len() - 1).unwrap();
+            let touch = job.touch.as_deref().expect("VU1 access clocks");
+            if !races(touch, &job.vu.data, now, batch) {
+                land(&mut job.vu.data, batch);
+                return;
+            }
+            let mut job = self.done.take().unwrap();
+            job.applied.pop_into(&mut s.batches.lock().unwrap());
+            s.pending.fetch_add(1, Release);
+            job.replay = true;
+            post(s, job, &self.thread);
+            self.asked = true;
+            return;
+        }
+        s.batches.lock().unwrap().collect(now, vu, vif1);
         s.pending.fetch_add(1, Release);
+        self.asked = true;
+    }
+
+    /// Waits until every forwarded write is in the program's memory, held for
+    /// its stamp, or has sent the program back to its start.
+    fn answer(&mut self) {
+        if !std::mem::take(&mut self.asked) { return; }
+        // The progress seen so far may be of a run that is void now.
+        self.seen = 0;
+        loop {
+            self.poll();
+            let s = &self.shared;
+            // The worker answers them all before it goes on.
+            if self.ended.is_none() && let Some(job) = &mut self.done {
+                // The worker is through: its access clocks are here.
+                let mut batches = s.batches.lock().unwrap();
+                let touch = job.touch.as_deref().expect("VU1 access clocks");
+                if batches.iter().any(|(stamp, batch)| races(touch, &job.vu.data, stamp, batch)) {
+                    drop(batches);
+                    let mut job = self.done.take().unwrap();
+                    job.replay = true;
+                    post(s, job, &self.thread);
+                    continue;
+                }
+                for (_, batch) in batches.iter() { land(&mut job.vu.data, batch); }
+                job.applied.append(&mut batches);
+                s.pending.store(0, Release);
+                return;
+            }
+            if s.pending.load(Acquire) == 0 { return; }
+            std::hint::spin_loop();
+        }
     }
 
     /// The machine reached `now`: queues the GIF packets due before it and,
     /// when the program has ended by then, takes the unit back and returns
     /// the stop reason.
     pub(crate) fn settle(&mut self, now: u64, vu: &mut Vu, gif: &mut GifUnit, vif1: &mut crate::vif::Vif) -> Option<VuStop> {
-        let s = &self.shared;
-        s.now.fetch_max(now, Relaxed);
-        if self.out && self.done.is_none() {
-            loop {
-                if s.state.load(Acquire) == DONE {
-                    self.done = s.slot.lock().unwrap().take();
-                    break;
-                }
-                if s.progress.load(Acquire) >= now { break; }
-                std::hint::spin_loop();
+        self.now = now;
+        // The worker's clock.
+        let at = now - self.shift;
+        if self.out {
+            self.shared.now.store(at, Relaxed);
+            if self.between { return None; }
+            self.answer();
+            // A program that ended before `at` published no progress past
+            // its end: at or past `at` there is nothing to look for, unless
+            // that is the progress of the next one.
+            while self.done.is_none() && self.ended.is_none() && self.seen < at {
+                self.seen = self.shared.progress.load(Acquire);
+                if self.seen < at { std::hint::spin_loop(); }
+                self.poll();
             }
+            self.hand_on();
         }
-        self.deliver(now, gif);
-        if let Some(job) = &self.done && job.vu.pair_start < now {
+        self.deliver(self.ended.map_or(at, |e| at.min(e.cycle)), gif);
+        if let Some(e) = self.ended {
+            if e.start >= at { return None; }
+            self.between = true;
+            self.learn(e.tpc);
+            vu.halt_at(e.tpc);
+            vu.cycle = e.cycle + self.shift;
+            return Some(e.stop);
+        }
+        if let Some(job) = &self.done && job.vu.pair_start < at {
             return Some(self.join(vu, vif1));
         }
         if !self.out && let Some((start, stop)) = self.tail && start < now {
@@ -218,22 +500,134 @@ impl Ahead {
         None
     }
 
+    /// Looks how far the worker is. With `ended` set `done` is the next
+    /// program.
+    fn poll(&mut self) {
+        let s = &self.shared;
+        let done = self.done.is_none() && s.state.load(Acquire) == DONE;
+        if s.went_on.load(Acquire) {
+            s.went_on.store(false, Relaxed);
+            self.ended = s.ended.lock().unwrap().take();
+        }
+        if done { self.done = s.slot.lock().unwrap().take(); }
+    }
+
+    /// VIF1 waits to make the start `next` once the program is through, and
+    /// everything it unpacked before was forwarded: the worker may go on.
+    pub(crate) fn expect(&mut self, next: (Option<u32>, u16, u16), generation: u64, vu: &Vu) {
+        // A debug stop can leave the unit in mid-pair; a resting program has
+        // to wait for what follows its start.
+        let (at, top, itop) = next;
+        let entry = at.or(self.habits.get(self.entry as usize).and_then(|h| h.end));
+        if !self.out || self.next.is_some() || vu.de || vu.te
+            || entry.is_some_and(|e| self.resting(self.now, e & vu.pair_mask()))
+            || self.shared.races.load(Relaxed) != self.races { return; }
+        let next = Next { at, top, itop, generation, invalidate: std::mem::take(&mut self.invalidate) };
+        self.next = Some(next);
+        *self.shared.next.lock().unwrap() = Some(next);
+        self.shared.has_next.store(true, Release);
+        self.poll();
+        if self.done.is_some() { self.answer(); }
+        self.hand_on();
+    }
+
+    /// The worker was through before it knew of the next program: sends it
+    /// back with that.
+    fn hand_on(&mut self) {
+        if self.done.is_none() || self.ended.is_some() || !self.shared.has_next.load(Relaxed) { return; }
+        self.shared.has_next.store(false, Relaxed);
+        let mut job = self.done.take().unwrap();
+        self.ended = Some(Ended::new(&job.vu, job.stop));
+        job.next = self.shared.next.lock().unwrap().take();
+        post(&self.shared, job, &self.thread);
+    }
+
+    /// The machine started `vu`, the stand-in: the program the worker is on
+    /// already, or another one. Then `vu` is the unit again, just started.
+    pub(crate) fn confirm(&mut self, vu: &mut Vu, generation: u64, vif1: &mut crate::vif::Vif) {
+        if !self.between { return; }
+        let (Some(e), Some(next)) = (self.ended, self.next) else { unreachable!("a start without an end") };
+        if vu.tpc != next.at.unwrap_or(e.tpc) & vu.pair_mask() || (vu.top, vu.itop) != (next.top, next.itop)
+            || generation != next.generation || self.resting(self.now, vu.tpc)
+        {
+            self.cancel(vu, vif1);
+            return;
+        }
+        self.between = false;
+        self.entry = vu.entry;
+        (self.next, self.ended) = (None, None);
+        self.shift = vu.cycle - e.cycle;
+        self.seen = e.cycle;
+        self.shared.now.store(e.cycle, Relaxed);
+        self.programs += 1;
+        self.early += 1;
+    }
+
+    /// The unit at the end `e` of the program before the worker's.
+    fn reclaim(&mut self, e: Ended) -> Box<Job> {
+        let s = &self.shared;
+        let mut job = self.done.take().unwrap_or_else(|| {
+            s.cancel.store(true, Release);
+            while s.state.load(Acquire) != DONE { std::hint::spin_loop(); }
+            s.cancel.store(false, Release);
+            s.slot.lock().unwrap().take().expect("cancelled VU1 job")
+        });
+        s.state.store(EMPTY, Release);
+        let mut k = s.kicks.lock().unwrap();
+        let keep = k.marks.partition_point(|m| m.0 < e.cycle);
+        if let Some(&(_, end)) = k.marks.get(keep) {
+            k.qw.truncate(end);
+            k.marks.truncate(keep);
+        }
+        s.queued.store(k.marks.len(), Release);
+        let Job { vu, start, touch, stop, .. } = &mut *job;
+        vu.rollback_from(start);
+        vu.halt_at(e.tpc);
+        (vu.top, vu.itop) = (e.top, e.itop);
+        touch.as_mut().expect("VU1 access clocks").forget(e.cycle);
+        *stop = e.stop;
+        job
+    }
+
+    /// Takes the unit back between two programs. What the machine did to the
+    /// stand-in since the end of the first one carries over.
+    fn cancel(&mut self, vu: &mut Vu, vif1: &mut crate::vif::Vif) {
+        let e = self.ended.take().expect("the end of a VU1 program");
+        let mut job = self.reclaim(e);
+        self.between = false;
+        let real = &mut job.vu;
+        real.shift_clock(self.shift);
+        real.idle(vu.cycle - real.cycle);
+        (real.top, real.itop) = (vu.top, vu.itop);
+        if vu.running() { real.start(vu.tpc); }
+        job.applied.clear();
+        job.applied.collect(0, vu, vif1);
+        land(&mut job.vu.data, job.applied.get(0).unwrap().1);
+        self.take_home(job, vu, vif1);
+    }
+
     /// Takes the unit back now (its state at the end of the program), for a
     /// read of VU1 memory or registers. Packets and the stop are still
     /// delivered at their own times by [`Ahead::settle`].
     pub(crate) fn force_join(&mut self, vu: &mut Vu, vif1: &mut crate::vif::Vif) {
         if !self.out { return; }
-        let s = &self.shared;
-        // Nothing else arrives meanwhile: the program may run to its end.
-        s.now.store(u64::MAX - LEAD, Relaxed);
-        while self.done.is_none() {
-            if s.state.load(Acquire) == DONE {
-                self.done = s.slot.lock().unwrap().take();
-            } else {
-                std::hint::spin_loop();
-            }
+        if self.between {
+            self.cancel(vu, vif1);
+            return;
         }
-        let start = self.done.as_ref().unwrap().vu.pair_start;
+        // What the VIF wrote since the last service point.
+        self.forward(self.now, vu, vif1);
+        // Nothing else arrives meanwhile: the program may run to its end,
+        // but no further if the worker does not know what comes then.
+        self.shared.has_next.swap(false, AcqRel);
+        self.shared.now.store(u64::MAX - LEAD, Relaxed);
+        self.answer();
+        while self.done.is_none() && self.ended.is_none() {
+            std::hint::spin_loop();
+            self.poll();
+        }
+        if let Some(e) = self.ended.take() { self.done = Some(self.reclaim(e)); }
+        let start = self.done.as_ref().unwrap().vu.pair_start + self.shift;
         let stop = self.join(vu, vif1);
         self.tail = Some((start, stop));
     }
@@ -247,27 +641,55 @@ impl Ahead {
 
     fn join(&mut self, vu: &mut Vu, vif1: &mut crate::vif::Vif) -> VuStop {
         let mut job = self.done.take().expect("finished VU1 job");
-        // Writes the worker had not taken when the program ended.
+        debug_assert!(!self.asked && self.shared.pending.load(Relaxed) == 0);
+        if self.shift != 0 { job.vu.shift_clock(self.shift); }
+        let stop = job.stop;
+        self.learn(job.vu.tpc);
+        self.take_home(job, vu, vif1);
+        stop
+    }
+
+    /// `vu` is the unit of `job` again, on the machine's clock.
+    fn take_home(&mut self, mut job: Box<Job>, vu: &mut Vu, vif1: &mut crate::vif::Vif) {
         let s = &self.shared;
-        let late = std::mem::take(&mut *s.batches.lock().unwrap());
-        s.pending.store(0, Release);
-        let touch = job.touch.as_deref().expect("VU1 access clocks");
-        for b in &late {
-            if apply_late(&mut job.vu.data, touch, b) { s.raced.store(true, Relaxed); }
-        }
-        // The worker had everything else; the stand-in's memory is scratch.
+        job.applied.clear();
+        // The program had every write; the stand-in's memory is scratch.
         vif1.track = false;
         vif1.written = [0; 64];
+        vif1.unpacked = false;
         std::mem::swap(&mut job.vu, vu);
-        let stop = job.stop;
         self.spare = Some(job);
         self.out = false;
-        if s.raced.load(Relaxed) && !self.disabled {
-            self.disabled = true;
-            eprintln!("AruanPS2: a VU1 program read VIF data while it arrived; VU1 runs locally until the next state load");
+        if self.next.take().is_some_and(|n| n.invalidate) { self.invalidate = true; }
+        // Packets still to deliver.
+        let shift = std::mem::take(&mut self.shift);
+        if shift != 0 && s.queued.load(Acquire) != 0 {
+            for m in &mut s.kicks.lock().unwrap().marks { m.0 += shift; }
         }
         s.state.store(EMPTY, Release);
-        stop
+    }
+
+    /// The machine's program is through, at pair `end`: whether the next one
+    /// started there may leave at once.
+    fn learn(&mut self, end: u32) {
+        let races = self.shared.races.load(Relaxed);
+        let missed = self.shared.missed.load(Relaxed);
+        let cost = if races != self.races { RACE } else if missed != self.missed { MISS } else { 0 };
+        (self.races, self.missed) = (races, missed);
+        let Some(h) = self.habits.get_mut(self.entry as usize) else { return };
+        h.end = Some(end);
+        h.runs += 1;
+        h.cost += cost;
+        if cost != 0 && h.cost > h.runs {
+            // A long time without: start over with a short rest.
+            if self.now > h.resume.saturating_add(4 * h.rest) { h.rest = 0; }
+            h.rest = (2 * h.rest).clamp(REST, 64 * REST);
+            h.resume = self.now + h.rest;
+            (h.runs, h.cost) = (0, 0);
+        } else if h.runs == 1024 {
+            h.runs /= 2;
+            h.cost /= 2;
+        }
     }
 
     fn deliver(&mut self, now: u64, gif: &mut GifUnit) {
@@ -278,7 +700,7 @@ impl Ahead {
         if n == 0 { return; }
         let end = k.marks.get(n).map_or(k.qw.len(), |m| m.1);
         let head = k.head;
-        gif.p1.extend(k.qw[head..end].iter().copied());
+        gif.p1.push_slice(&k.qw[head..end]);
         k.head = end;
         k.marks.drain(..n);
         if k.marks.is_empty() {
@@ -303,44 +725,146 @@ impl Drop for Ahead {
     }
 }
 
-/// Applies a write the program may already have run past. True when the
-/// program read or wrote one of its quadwords at or after the stamp (it
-/// raced the VIF); a quadword the program wrote later keeps its value.
-fn apply_late(data: &mut [u8], touch: &aruanps2_vu::Touch, b: &Batch) -> bool {
-    let mut raced = false;
-    for &(q, mask, v) in &b.qws {
-        let q = q as usize;
-        raced |= touch.read[q] >= b.stamp || touch.written[q] >= b.stamp;
-        if touch.written[q] < b.stamp {
-            write_qw(data, q, mask, v);
-        }
-    }
-    raced
+fn post(s: &Shared, job: Box<Job>, thread: &Option<std::thread::JoinHandle<()>>) {
+    *s.slot.lock().unwrap() = Some(job);
+    s.state.store(POSTED, Release);
+    if s.parked.load(Acquire) && let Some(t) = thread { t.thread().unpark(); }
 }
 
-/// Writes the words of `mask` (bit k = word k) of quadword `q`.
-fn write_qw(data: &mut [u8], q: usize, mask: u8, v: [u32; 4]) {
-    for (k, w) in v.iter().enumerate() {
-        if mask & 1 << k != 0 {
-            data[q * 16 + 4 * k..q * 16 + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+/// The program read or wrote one of the quadwords, written at a `stamp` it
+/// has already run past, at or after that clock. A read that found the very
+/// words the write brings is none: games send the same constants again and
+/// again.
+fn races(touch: &aruanps2_vu::Touch, data: &[u8], stamp: u64, batch: Batch) -> bool {
+    batch.spans.iter().any(|s| (0..s.n as usize).any(|k| {
+        let q = s.q as usize + k;
+        touch.written[q] >= stamp || touch.read[q] >= stamp && {
+            let new = &batch.bytes[s.at as usize + 16 * k..][..16];
+            (0..16).any(|b| s.mask >> (b / 4) & 1 != 0 && data[16 * q + b] != new[b])
+        }
+    }))
+}
+
+/// Lands a write at its stamp, or later when the program did not race it.
+fn land(data: &mut [u8], batch: Batch) {
+    for s in batch.spans {
+        let bytes = 16 * s.n as usize;
+        let to = &mut data[16 * s.q as usize..][..bytes];
+        let from = &batch.bytes[s.at as usize..][..bytes];
+        if s.mask == 15 {
+            to.copy_from_slice(from);
+            continue;
+        }
+        let words = (0..4).filter(|k| s.mask >> k & 1 != 0).fold(0, |m, k| m | 0xFFFF_FFFFu128 << (32 * k));
+        for (to, from) in to.chunks_exact_mut(16).zip(from.chunks_exact(16)) {
+            let (old, new): (&[u8; 16], &[u8; 16]) = ((&*to).try_into().unwrap(), from.try_into().unwrap());
+            let v = u128::from_le_bytes(*old) & !words | u128::from_le_bytes(*new) & words;
+            to.copy_from_slice(&v.to_le_bytes());
         }
     }
 }
 
-/// New writes: the ones for points the program has not reached wait in
-/// `ahead` (in stamp order); the others land now.
-fn take_batches(s: &Shared, ahead: &mut VecDeque<Batch>, vu: &mut Vu, at: u64) {
-    if s.pending.load(Acquire) == 0 { return; }
-    let new = std::mem::take(&mut *s.batches.lock().unwrap());
-    s.pending.fetch_sub(new.len(), Release);
-    for b in new {
-        if b.stamp >= at {
-            ahead.push_back(b);
-        } else {
-            let touch = vu.touch.take().unwrap();
-            if apply_late(&mut vu.data, &touch, &b) { s.raced.store(true, Relaxed); }
-            vu.touch = Some(touch);
+/// The worker's side of one program.
+struct Run {
+    /// The VIF's writes since the program started, by stamp, and how many are applied.
+    writes: Writes,
+    next: usize,
+    /// Swapped with the shared buffer.
+    new: Writes,
+    /// This is a run after a race: it stays behind the machine's clock, where no
+    /// write can come late, and packets starting below `mute` are out.
+    again: bool,
+    mute: u64,
+}
+
+impl Run {
+    /// Takes the new writes. Those for points the program has not reached
+    /// wait for their stamp; a late one it raced starts the program over.
+    /// Returns the clock the program goes on from.
+    fn take(&mut self, s: &Shared, job: &mut Job, at: u64, replay: bool) -> u64 {
+        let mut at = at;
+        if s.pending.load(Acquire) != 0 {
+            let new = &mut self.new;
+            std::mem::swap(new, &mut *s.batches.lock().unwrap());
+            let count = new.len();
+            let first = new.marks[0].0;
+            // What came along with the start belongs to the program's input.
+            // One started early just missed it, and needs no more care than
+            // to run again with it.
+            let (mut raced, mut late) = (replay, false);
+            let touch = job.vu.touch.as_deref().unwrap();
+            for (stamp, batch) in new.iter() {
+                if (replay || stamp < at) && races(touch, &job.vu.data, stamp, batch) {
+                    raced = true;
+                    late |= stamp > job.start.cycle;
+                }
+            }
+            self.writes.append(new);
+            if raced {
+                at = self.restart(s, job, first);
+                self.again |= late;
+                (if late { &s.races } else { &s.missed }).fetch_add(1, Relaxed);
+                s.progress.store(at, Release);
+            }
+            s.pending.fetch_sub(count, Release);
         }
+        while let Some((stamp, batch)) = self.writes.get(self.next) && stamp <= at {
+            land(&mut job.vu.data, batch);
+            self.next += 1;
+        }
+        at
+    }
+
+    /// Goes on with the program `next` from the end of the last one, which
+    /// left its access clocks in `touch`.
+    fn follow(&mut self, job: &mut Job, touch: &aruanps2_vu::Touch, next: Next) {
+        let vu = &mut job.vu;
+        debug_assert!(vu.touch.is_none());
+        (vu.top, vu.itop) = (next.top, next.itop);
+        vu.start(next.at.unwrap_or(vu.tpc));
+        job.generation = next.generation;
+        // Every write of the VIF to the last program: held here, or landed by
+        // the machine after its end.
+        vu.checkpoint_onto(&mut job.start, touch, self.writes.runs().chain(job.applied.runs()));
+        #[cfg(test)]
+        assert!(job.start.data == vu.data);
+        job.applied.clear();
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.writes.clear();
+        (self.next, self.again, self.mute) = (0, false, 0);
+    }
+
+    /// A program starts, on a unit without its access clocks.
+    fn begin(&mut self, job: &mut Job) {
+        debug_assert!(job.vu.touch.is_none());
+        job.vu.checkpoint_into(&mut job.start);
+        self.reset();
+    }
+
+    /// Back to the start. The machine has taken the packets that started
+    /// before `stamp`, the first write it still waits for, or will take them
+    /// as they are: nothing before that write can change.
+    fn restart(&mut self, s: &Shared, job: &mut Job, stamp: u64) -> u64 {
+        let Job { vu, start, .. } = job;
+        let mut touch = vu.touch.take().unwrap();
+        vu.rollback_from(start);
+        vu.checkpoint_into(start);
+        let start = vu.cycle;
+        touch.forget(start);
+        vu.touch = Some(touch);
+        let mut k = s.kicks.lock().unwrap();
+        let keep = k.marks.partition_point(|m| m.0 < stamp);
+        if let Some(&(_, end)) = k.marks.get(keep) {
+            k.qw.truncate(end);
+            k.marks.truncate(keep);
+        }
+        s.queued.store(k.marks.len(), Release);
+        self.next = 0;
+        self.mute = stamp;
+        start
     }
 }
 
@@ -348,7 +872,7 @@ fn run(s: &Shared) {
     let mut jit = Cache::touching();
     let mut gif = GifUnit::new();
     gif.p1_marks = Some(Vec::new());
-    let mut ahead = VecDeque::new();
+    let mut run = Run { writes: Writes::default(), next: 0, new: Writes::default(), again: false, mute: 0 };
     loop {
         let mut spins = 0u32;
         while s.state.load(Acquire) != POSTED {
@@ -367,36 +891,65 @@ fn run(s: &Shared) {
         let mut job = s.slot.lock().unwrap().take().expect("posted VU1 job");
         s.state.store(RUNNING, Release);
         if job.invalidate { jit.invalidate_links(); }
+        let mut replay = std::mem::take(&mut job.replay);
+        if let Some(next) = job.next.take() {
+            if next.invalidate { jit.invalidate_links(); }
+            let touch = job.touch.take().expect("VU1 access clocks");
+            run.follow(&mut job, &touch, next);
+            job.touch = Some(touch);
+        } else if replay {
+            run.writes.append(&mut job.applied);
+        } else {
+            run.begin(&mut job);
+        }
+        let mut next: Option<Next> = None;
         job.vu.touch = Some(job.touch.take().unwrap_or_else(aruanps2_vu::Touch::new));
-        ahead.clear();
         // Every pair starting below `at` has issued; none at or after it.
         let mut at = job.vu.cycle;
         let stop = loop {
-            take_batches(s, &mut ahead, &mut job.vu, at);
-            while ahead.front().is_some_and(|b| b.stamp <= at) {
-                let b = ahead.pop_front().unwrap();
-                for &(q, mask, v) in &b.qws { write_qw(&mut job.vu.data, q as usize, mask, v); }
-            }
-            if at >= s.now.load(Relaxed).saturating_add(LEAD) {
+            // The program before ended otherwise than the machine goes on.
+            if s.cancel.load(Relaxed) { break VuStop::Budget; }
+            at = run.take(s, &mut job, at, std::mem::take(&mut replay));
+            let now = s.now.load(Relaxed);
+            let limit = if run.again { now } else { now.saturating_add(LEAD) };
+            if at >= limit {
                 if s.quit.load(Acquire) { return; }
                 std::hint::spin_loop();
                 continue;
             }
-            let end = ahead.front().map_or(at + STEP, |b| b.stamp.min(at + STEP));
+            let step = if s.sealed.load(Relaxed) { LEAD } else { STEP };
+            let mut end = run.writes.get(run.next).map_or(at + step, |(stamp, _)| stamp.min(at + step));
+            if run.again { end = end.min(now); }
             let stop = if job.vu.cycle < end {
                 let budget = end - job.vu.cycle;
                 jit.run_generation(&mut job.vu, &mut crate::bus::Vu1Host { gif: &mut gif }, budget, job.generation)
             } else {
                 VuStop::Budget
             };
-            publish(s, &mut gif);
-            if stop != VuStop::Budget || !job.vu.running() { break stop; }
+            publish(s, &mut gif, run.mute);
+            if stop != VuStop::Budget || !job.vu.running() {
+                if next.is_none() && s.has_next.swap(false, AcqRel) { next = s.next.lock().unwrap().take(); }
+                let Some(then) = next else { break stop; };
+                // Every write came before the machine told what is next.
+                at = run.take(s, &mut job, u64::MAX, false);
+                if at != u64::MAX { continue; }
+                *s.ended.lock().unwrap() = Some(Ended::new(&job.vu, stop));
+                s.went_on.store(true, Release);
+                next = None;
+                if then.invalidate { jit.invalidate_links(); }
+                let touch = job.vu.touch.take().expect("VU1 access clocks");
+                run.follow(&mut job, &touch, then);
+                job.vu.touch = Some(touch);
+                at = job.vu.cycle;
+                continue;
+            }
             at = end;
             s.progress.store(at, Release);
         };
         // Writes held for points the program never reached land after it.
-        for b in ahead.drain(..) {
-            for &(q, mask, v) in &b.qws { write_qw(&mut job.vu.data, q as usize, mask, v); }
+        while let Some((_, batch)) = run.writes.get(run.next) {
+            land(&mut job.vu.data, batch);
+            run.next += 1;
         }
         job.stop = stop;
         job.touch = job.vu.touch.take();
@@ -405,13 +958,16 @@ fn run(s: &Shared) {
     }
 }
 
-fn publish(s: &Shared, gif: &mut GifUnit) {
+/// Queues the packets of one step, but for those starting below `mute`.
+fn publish(s: &Shared, gif: &mut GifUnit, mute: u64) {
     let marks = gif.p1_marks.as_mut().unwrap();
     if marks.is_empty() { return; }
+    let skip = marks.partition_point(|m| m.0 < mute);
+    let from = marks.get(skip).map_or(gif.p1.len(), |m| m.1);
     let mut k = s.kicks.lock().unwrap();
     let base = k.qw.len();
-    k.marks.extend(marks.drain(..).map(|(start, at)| (start, base + at)));
-    k.qw.extend_from_slice(gif.p1.as_slice());
+    k.marks.extend(marks.drain(..).skip(skip).map(|(start, at)| (start, base + at - from)));
+    k.qw.extend_from_slice(&gif.p1.as_slice()[from..]);
     gif.p1.clear();
     s.queued.store(k.marks.len(), Release);
 }
@@ -420,6 +976,171 @@ fn publish(s: &Shared, gif: &mut GifUnit) {
 mod tests {
     use super::*;
 
+    /// A read of VU1 memory takes the unit back in the middle of the VIF's
+    /// turn: what the VIF wrote since the last service point comes along.
+    #[test]
+    fn a_forced_join_keeps_what_the_vif_wrote_just_before() {
+        let mut a = Ahead::open().unwrap();
+        let mut vu = Vu::new(1);
+        let mut vif = crate::vif::Vif::new(1);
+        for pair in vu.micro.chunks_exact_mut(8).take(8) {
+            pair.copy_from_slice(&[0x3c, 3, 0, 0x80, 0xff, 2, 0, 0]);
+        }
+        vu.micro[6 * 8 + 7] = 0x40;
+        vu.start(0);
+        a.checkout(&mut vu, 0, &mut vif);
+        vu.data[20..24].copy_from_slice(&[1, 2, 3, 4]);
+        vif.written[0] |= 1 << 5;
+        vif.unpacked = true;
+        a.force_join(&mut vu, &mut vif);
+        assert_eq!(vu.data[16..28], [0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0]);
+        assert!(!a.out && !vif.track);
+    }
+
+    /// Stores vf02 with the first pair, counts down in vi03, then adds what
+    /// TOP points at into vf02 and kicks.
+    fn load(vu: &mut Vu) {
+        let words = [
+            (0x2FF, 1 << 25 | 15 << 21 | 2 << 11 | 600),
+            (0x2FF, 0x8000_06BCu32 | 1 << 16),
+            (0x2FF, 0x08 << 25 | 3 << 16 | 100),
+            (0x2FF, 15 << 21 | 1 << 16 | 1 << 11),
+            (0x2FF, 0x09 << 25 | 3 << 16 | 3 << 11 | 1),
+            (15 << 21 | 1 << 16 | 2 << 11 | 2 << 6 | 0x28, 0x8000_033C),
+            (0x2FF, 0x29 << 25 | 3 << 11 | 0x7FD),
+            (0x2FF, 0x8000_033C),
+            (0x2FF | 1 << 30, 0x8000_06FC | 1 << 11),
+            (0x2FF, 0x8000_033C),
+        ];
+        for (at, (u, l)) in vu.micro.chunks_exact_mut(8).zip(words) {
+            at[..4].copy_from_slice(&u32::to_le_bytes(l));
+            at[4..].copy_from_slice(&u32::to_le_bytes(u));
+        }
+        for q in 0..1024 {
+            // Each buffer is a packet of one register, EOP.
+            vu.data[q * 16..q * 16 + 4].copy_from_slice(&0x8000u32.to_le_bytes());
+            vu.data[q * 16 + 4..q * 16 + 8].copy_from_slice(&0x3F80_0000u32.to_le_bytes());
+        }
+    }
+
+    /// The unit between two programs, and after a start other than the one
+    /// the worker was told: as if it had never gone on. A start it was told
+    /// counts from the machine's clock, and sees what the VIF wrote at once.
+    #[test]
+    fn a_program_started_early_is_undone_or_taken_over() {
+        let saved = |vu: &Vu| { let mut w = aruan_snap::Writer::new(); vu.save(&mut w); w.buf };
+        // Patient: the worker is through with the next program as well before
+        // the machine decides about it.
+        for (case, patient) in (0..7).flat_map(|c| [(c, false), (c, true)]) {
+            let run = |threaded: bool| {
+                let mut vif = crate::vif::Vif::new(1);
+                let mut gif = GifUnit::new();
+                let mut vu = Vu::new(1);
+                load(&mut vu);
+                vu.start(0);
+                let mut jit = Cache::new();
+                let mut a = Ahead::open().unwrap();
+                let mut now = 0;
+                let mut stops = Vec::new();
+                let mut starts = 0;
+                if threaded { a.checkout(&mut vu, 0, &mut vif); }
+                for turn in 0..60u32 {
+                    now += 97;
+                    let stop = if threaded && a.out {
+                        a.settle(now, &mut vu, &mut gif, &mut vif)
+                    } else if vu.running() {
+                        let budget = now - vu.cycle.min(now);
+                        Some(jit.run_generation(&mut vu, &mut crate::bus::Vu1Host { gif: &mut gif }, budget, 0)).filter(|s| *s != VuStop::Budget)
+                    } else { None };
+                    if stop.is_some() { stops.push((turn, stop)); }
+                    if !vu.running() && vu.cycle < now { vu.idle(now - vu.cycle); }
+                    let told = (Some(0), 16, 3);
+                    if threaded && a.out && vu.running() && !a.between { a.expect(told, 0, &vu); }
+                    // A few service points after the end.
+                    if !vu.running() && turn % 5 == 4 {
+                        while patient && a.between && a.shared.state.load(Acquire) != DONE { std::thread::yield_now(); }
+                        if case == 1 || case == 5 && starts == 1 {
+                            a.force_join(&mut vu, &mut vif);
+                            vu.data[260] ^= 1;
+                        }
+                        vu.top = if case == 2 { 32 } else { 16 };
+                        vu.itop = if case == 3 { 4 } else { 3 };
+                        // Case 4: past the count, so the program is a short one.
+                        vu.start(if case == 4 && starts == 1 { 5 } else { 0 });
+                        // The next packet begins to arrive at once.
+                        // Case 6: to the quadword the program reads and kicks.
+                        let q = if case == 6 { 16 } else { 64 };
+                        let word = q * 16 + 4 * (starts as usize % 3 + 1);
+                        vu.data[word..word + 4].copy_from_slice(&[7, 0, 0, starts]);
+                        if threaded && a.out { vif.unpacked = true; vif.written[q / 16] |= 1 << (starts % 3 + 1); }
+                        starts += 1;
+                        if threaded {
+                            a.confirm(&mut vu, 0, &mut vif);
+                            a.forward(now, &vu, &mut vif);
+                            if !a.out { a.checkout(&mut vu, 0, &mut vif); }
+                        }
+                    }
+                }
+                if threaded {
+                    assert!(a.races == 0);
+                    assert_eq!(a.early > 0, !matches!(case, 1..=3), "case {case}: {} early", a.early);
+                    if let Some(stop) = a.drain(&mut vu, &mut gif, &mut vif) { stops.push((60, Some(stop))); }
+                    assert!(!a.out && a.shift == 0);
+                    if vu.cycle < now { vu.idle(now - vu.cycle); }
+                } else if vu.running() {
+                    stops.push((60, Some(jit.run_generation(&mut vu, &mut crate::bus::Vu1Host { gif: &mut gif }, 1 << 20, 0))));
+                }
+                assert!(starts >= 3);
+                (saved(&vu), stops, gif.p1.as_slice().to_vec())
+            };
+            let (plain, threaded) = (run(false), run(true));
+            assert_eq!(plain.1, threaded.1, "case {case}: stops");
+            assert!(plain.2 == threaded.2, "case {case}: packets");
+            assert!(!plain.2.is_empty());
+            assert!(plain.0 == threaded.0, "case {case}: the unit");
+        }
+    }
+
+    /// What lands is every word marked and no other, whatever the pattern,
+    /// also after moving between buffers.
+    #[test]
+    fn batches_carry_exactly_the_marked_words() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let mut vif = crate::vif::Vif::new(1);
+        let mut vu = Vu::new(1);
+        let (mut kept, mut other) = (Writes::default(), Writes::default());
+        let mut want = vec![0u8; 16384];
+        let mut got = want.clone();
+        for round in 0..400u64 {
+            for b in vu.data.iter_mut() { *b = next() as u8; }
+            for w in vif.written.iter_mut() {
+                let (a, b) = (next(), next());
+                *w = match a % 7 { 0 => !0, 1 => b, 2 => b & 15 | b << 60, 3 => (b & 15) * 0x1111_1111_1111_1111, 4 => !0 << (b & 60), 5 => !0 >> (b & 60), _ => 0 };
+            }
+            vif.written[0] |= 1;
+            for (i, w) in vif.written.iter().enumerate() {
+                for bit in (0..64).filter(|b| w >> b & 1 != 0) {
+                    let at = 4 * (64 * i + bit);
+                    want[at..at + 4].copy_from_slice(&vu.data[at..at + 4]);
+                }
+            }
+            kept.collect(round, &vu, &mut vif);
+            assert!(vif.written.iter().all(|&w| w == 0));
+            if round % 3 == 2 { kept.pop_into(&mut other); }
+            if round % 3 == 2 { kept.append(&mut other); }
+            if round % 5 == 4 {
+                other.append(&mut kept);
+                for (i, (stamp, batch)) in other.iter().enumerate() {
+                    assert_eq!(stamp, round - 4 + i as u64);
+                    land(&mut got, batch);
+                }
+                other.clear();
+                assert!(got == want, "round {round}");
+            }
+        }
+    }
+
     #[test]
     fn rewind_drops_future_access_stamps_and_restores_the_lead_bound() {
         let mut a = Ahead::open().unwrap();
@@ -427,14 +1148,13 @@ mod tests {
         touch.read[2] = 9000;
         touch.written[5] = 9001;
         a.spare.as_mut().unwrap().touch = Some(touch);
-        a.disabled = true;
-        a.shared.raced.store(true, Relaxed);
+        a.habits[7] = Habit { resume: 1 << 40, rest: REST, ..Habit::default() };
         a.shared.now.store(u64::MAX - LEAD, Relaxed);
         a.shared.progress.store(9100, Relaxed);
         a.rewind(40);
         assert!(a.spare.as_ref().unwrap().touch.is_none());
         assert_eq!(a.shared.now.load(Relaxed), 40);
         assert_eq!(a.shared.progress.load(Relaxed), 40);
-        assert!(!a.disabled && !a.shared.raced.load(Relaxed) && a.invalidate);
+        assert!(!a.resting(40, 7) && a.habits[7].rest == 0 && a.invalidate);
     }
 }

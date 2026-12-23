@@ -78,18 +78,64 @@ fn idct(f: &[i32; 64]) -> [i16; 64] {
     if f[1..].iter().all(|&x| x == 0) {
         return [((f[0] + 4) >> 3) as i16; 64];
     }
-    let mut t = [[0i32; 8]; 8];
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        fn wide(f: &[i32; 64]) -> [i16; 64] { idct_rows(f) }
+        // SAFETY: the processor has AVX2.
+        return unsafe { wide(f) };
+    }
+    idct_rows(f)
+}
+/// The transform a whole output row at a time. Most coefficient rows are
+/// empty, and lines `y` and `7 - y` differ only in the sign of what the odd
+/// rows add.
+#[inline(always)]
+fn idct_rows(f: &[i32; 64]) -> [i16; 64] {
+    let mut sums = [[[0i64; 8]; 4]; 2];
     for (r, row) in f.chunks_exact(8).enumerate() {
-        for (x, b) in BASIS.iter().enumerate() {
-            t[x][r] = (0..8).map(|i| row[i] * b[i]).sum();
+        let mut t = [0i32; 8];
+        for (i, &c) in row.iter().enumerate().filter(|c| *c.1 != 0) {
+            for x in 0..8 { t[x] += c * BASIS[x][i]; }
+        }
+        if t == [0; 8] { continue; }
+        for (y, sum) in sums[r & 1].iter_mut().enumerate() {
+            let b = BASIS[y][r] as i64;
+            for x in 0..8 { sum[x] += t[x] as i64 * b; }
         }
     }
-    std::array::from_fn(|p| {
-        let v: i64 = (0..8)
-            .map(|i| t[p % 8][i] as i64 * BASIS[p / 8][i] as i64)
-            .sum();
-        ((v + (1 << 27)) >> 28) as i16
-    })
+    let [even, odd] = &sums;
+    let mut out = [0i16; 64];
+    for y in 0..4 {
+        for x in 0..8 {
+            let round = even[y][x] + (1 << 27);
+            out[8 * y + x] = ((round + odd[y][x]) >> 28) as i16;
+            out[8 * (7 - y) + x] = ((round - odd[y][x]) >> 28) as i16;
+        }
+    }
+    out
+}
+
+/// Against the transform written out as its definition.
+#[test]
+fn idct_matches_its_definition() {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    for round in 0..5000 {
+        let mut f = [0i32; 64];
+        for _ in 0..[1, 3, 10, 64, 200][round % 5] {
+            let v = (next() % 4096) as i32 - 2048;
+            f[next() as usize % 64] = match round % 3 { 0 => v, 1 => v >> 6, _ => if v < 0 { -2048 } else { 2047 } };
+        }
+        let want: [i16; 64] = if f[1..].iter().all(|&x| x == 0) { [((f[0] + 4) >> 3) as i16; 64] } else {
+            std::array::from_fn(|p| {
+                let v: i64 = (0..64).map(|i| f[i] as i64 * BASIS[p % 8][i % 8] as i64 * BASIS[p / 8][i / 8] as i64).sum();
+                ((v + (1 << 27)) >> 28) as i16
+            })
+        };
+        assert_eq!(idct(&f), want, "{f:?}");
+        assert_eq!(idct_rows(&f), want);
+    }
 }
 pub struct Block {
     pub dc: [i32; 3],

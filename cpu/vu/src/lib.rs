@@ -128,9 +128,37 @@ pub struct Touch {
     pub written: [u64; 1024],
 }
 
+/// Which of the clocks are not before `since` (all below 2^63).
+#[cfg(target_arch="x86_64")]
+#[inline]
+fn at_least(clocks: &[u64; 16], since: u64) -> u16 {
+    #[target_feature(enable = "avx2")]
+    fn wide(clocks: &[u64; 16], since: u64) -> u16 {
+        use std::arch::x86_64::*;
+        let before = _mm256_set1_epi64x(since as i64 - 1);
+        clocks.as_chunks::<4>().0.iter().enumerate().fold(0, |m, (i, c)| {
+            // SAFETY: four clocks.
+            let c = unsafe { _mm256_loadu_si256(c.as_ptr().cast()) };
+            m | (_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(c, before))) as u16) << (4 * i)
+        })
+    }
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2.
+        return unsafe { wide(clocks, since) };
+    }
+    clocks.iter().enumerate().fold(0, |m, (i, &c)| m | ((c >= since) as u16) << i)
+}
+
 impl Touch {
     pub fn new() -> Box<Self> {
         Box::new(Touch { read: [0; 1024], written: [0; 1024] })
+    }
+
+    /// Drops every access at clock `from` or later.
+    pub fn forget(&mut self, from: u64) {
+        for t in self.read.iter_mut().chain(&mut self.written) {
+            if *t >= from { *t = 0; }
+        }
     }
 }
 
@@ -239,6 +267,8 @@ pub struct Vu {
     pub clip: u32,
     /// Program counter in instruction pairs (8 bytes).
     pub tpc: u32,
+    /// Where the last program was started. Not part of the machine's state.
+    pub entry: u32,
     /// CMSAR0 (control register 27): VCALLMSR start, in pairs.
     pub cmsar0: u16,
     pub micro: Vec<u8>,
@@ -266,10 +296,42 @@ pub struct Vu {
     ending: bool,
     branch: Option<u32>,
     vf_ready: [[u64; 4]; 32],
+    /// Every VF result in flight is ready by this clock.
+    settled: u64,
     q_pend: QSlot,
     p_pend: Vec<(u64, u32)>,
     flag_q: std::collections::VecDeque<FlagEv>,
+    /// Flag records of compiled macro runs nothing has looked at yet, in
+    /// issue order and all newer than `flag_q`. [`Vu::settle`] and every
+    /// other reader of the flags lands them first. The box is only taken
+    /// out while that happens.
+    late: Option<Box<[[u32; 2]; LATE]>>,
+    late_len: u32,
+    /// Not zero after a compiled macro run: it lands no flags, neither its
+    /// own nor older ones that came due while it issued.
+    behind: u32,
+    /// What compiled code needs for clip flag reads. Not machine state.
+    clips: ClipHistory,
 }
+
+/// The newest CLIP judgements, landed or not, for compiled code: the clip
+/// flags at some clock are the history without the judgements issued fewer
+/// than four cycles before it (three at most: every issue takes a cycle).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct ClipHistory {
+    /// Issue clocks (low word) of the newest judgements, newest first.
+    issued: [u32; 4],
+    /// Six bits each, newest in bits 5-0.
+    judged: u64,
+    /// Zero while something else may have changed the flags.
+    known: u32,
+}
+
+/// Flag records compiled macro runs may hold back.
+pub const LATE: usize = 64;
+/// Cycles they may be held back for, far below what 32-bit clocks can tell.
+const LATE_AGE: u32 = 1 << 24;
 
 #[inline]
 fn rd32(b: &[u8], o: usize) -> u32 {
@@ -601,10 +663,39 @@ impl Vu {
     /// program and decode cache with it. Only writable data needs copying.
     #[cfg(target_arch="x86_64")]
     pub fn checkpoint_into(&mut self, spare: &mut Self) {
+        spare.data.clone_from(&self.data);
+        self.checkpoint_registers(spare);
+    }
+
+    /// [`Vu::checkpoint_into`] for a unit that ran on from the checkpoint
+    /// `spare` with its access clocks in `touch`: only the data written since
+    /// differs. `landed` are the runs of quadwords somebody else wrote.
+    #[cfg(target_arch="x86_64")]
+    pub fn checkpoint_onto(&mut self, spare: &mut Self, touch: &Touch, landed: impl Iterator<Item = std::ops::Range<usize>>) {
+        let since = spare.cycle;
+        let mut copy = |q: std::ops::Range<usize>| {
+            let bytes = q.start * 16..q.end * 16;
+            spare.data[bytes.clone()].copy_from_slice(&self.data[bytes]);
+        };
+        landed.for_each(&mut copy);
+        for (n, clocks) in touch.written.as_chunks::<16>().0.iter().enumerate() {
+            let mut left = at_least(clocks, since) as u32;
+            while left != 0 {
+                let first = left.trailing_zeros();
+                let count = (left >> first).trailing_ones();
+                left &= left + (1 << first);
+                let q = n * 16 + first as usize;
+                copy(q..q + count as usize);
+            }
+        }
+        self.checkpoint_registers(spare);
+    }
+
+    #[cfg(target_arch="x86_64")]
+    fn checkpoint_registers(&mut self, spare: &mut Self) {
         let data = std::mem::take(&mut self.data);
         let micro = std::mem::take(&mut self.micro);
         let decoded = std::mem::take(&mut self.decoded);
-        spare.data.clone_from(&data);
         *spare = Self {
             data: std::mem::take(&mut spare.data),
             micro: std::mem::take(&mut spare.micro),
@@ -640,6 +731,7 @@ impl Vu {
             status: 0,
             clip: 0,
             tpc: 0,
+            entry: 0,
             cmsar0: 0,
             micro: vec![0; size],
             decoded: vec![None; size / 8],
@@ -656,9 +748,14 @@ impl Vu {
             ending: false,
             branch: None,
             vf_ready: [[0; 4]; 32],
+            settled: 0,
             q_pend: QSlot::default(),
             p_pend: Vec::new(),
             flag_q: std::collections::VecDeque::with_capacity(8),
+            late: Some(Box::new([[0; 2]; LATE])),
+            late_len: 0,
+            behind: 0,
+            clips: ClipHistory::default(),
         };
         vu.reset();
         vu
@@ -690,6 +787,8 @@ impl Vu {
         self.q_pend = QSlot::default();
         self.p_pend.clear();
         self.flag_q.clear();
+        self.late_len = 0;
+        self.behind = 0;
     }
 
     /// Mask of a micro-memory address in pairs.
@@ -706,7 +805,9 @@ impl Vu {
 
     /// Starts micro mode at `tpc` (in instruction pairs).
     pub fn start(&mut self, tpc: u32) {
+        self.absorb();
         self.tpc = tpc & self.pair_mask();
+        self.entry = self.tpc;
         self.running = true;
         self.ending = false;
         self.branch = None;
@@ -716,6 +817,24 @@ impl Vu {
     /// E-bit delay slot is kept).
     pub fn resume(&mut self) {
         self.running = true;
+    }
+
+    /// The unit as it stood when its last program ended at pair `tpc`: a
+    /// start since then is undone.
+    pub fn halt_at(&mut self, tpc: u32) {
+        self.tpc = tpc;
+        self.running = false;
+        self.ending = false;
+        self.branch = None;
+    }
+
+    /// Moves the clock of a unit whose program ended (nothing is in flight).
+    pub fn shift_clock(&mut self, by: u64) {
+        debug_assert!(!self.running && self.pending_cycles() == 0);
+        self.absorb();
+        self.cycle += by;
+        self.pair_start += by;
+        self.settled += by;
     }
 
     /// Stops micro mode at once (FBRST force break), pipeline drained.
@@ -733,7 +852,18 @@ impl Vu {
     /// Advances the clock without running (macro mode: the EE cycles
     /// between COP2 instructions), so later stalls are not overcounted.
     pub fn idle(&mut self, cycles: u64) {
+        self.absorb();
         self.cycle += cycles;
+    }
+
+    /// Moves the clock up to `to` for a run of macro operations.
+    #[inline]
+    pub fn advance(&mut self, to: u64) {
+        if to <= self.cycle { return; }
+        // The records hold 32-bit clocks: land them while they are recent.
+        if self.late_len != 0 && let Some(log) = &self.late
+            && (to as u32).wrapping_sub(log[0][0]) > LATE_AGE { self.absorb(); }
+        self.cycle = to;
     }
 
     /// Runs micro mode for up to `cycles` cycles. The last pair may end a
@@ -802,6 +932,26 @@ impl Vu {
     pub const Q_FLAGS_OFFSET: usize = std::mem::offset_of!(Vu,q_pend) + std::mem::offset_of!(QSlot,sflags);
     pub const Q_LIVE_OFFSET: usize = std::mem::offset_of!(Vu,q_pend) + std::mem::offset_of!(QSlot,live);
 
+    /// The clip history: issue clocks (4 x u32, newest first), judgements
+    /// (u64, newest in bits 5-0) and whether they are known (u32).
+    pub const CLIP_ISSUED_OFFSET: usize = std::mem::offset_of!(Vu,clips) + std::mem::offset_of!(ClipHistory,issued);
+    pub const CLIP_JUDGED_OFFSET: usize = std::mem::offset_of!(Vu,clips) + std::mem::offset_of!(ClipHistory,judged);
+    pub const CLIP_KNOWN_OFFSET: usize = std::mem::offset_of!(Vu,clips) + std::mem::offset_of!(ClipHistory,known);
+
+    /// Starts the clip history over from the flags and the judgements in
+    /// flight at the current clock, after everything due has landed.
+    pub fn index_clips(&mut self) {
+        // Clocks of judgements that landed long ago.
+        let mut issued = [(self.cycle as u32).wrapping_sub(1 << 28); 4];
+        let mut judged = (self.clip & 0xFF_FFFF) as u64;
+        for ev in self.flag_q.iter().filter(|ev| ev.kind == EV_CLIP) {
+            issued.rotate_right(1);
+            issued[0] = ev.due.wrapping_sub(FLAG_LATENCY) as u32;
+            judged = judged << 6 | ev.val as u64;
+        }
+        self.clips = ClipHistory { issued, judged, known: 1 };
+    }
+
     /// Carry branch and end delays between native blocks without assuming
     /// any particular layout for Option or exposing pointers in savestates.
     pub fn native_delay(&self) -> u32 {
@@ -809,6 +959,7 @@ impl Vu {
     }
 
     pub fn native_exit(&mut self, state: u32) -> Option<VuStop> {
+        self.settled = self.cycle + FMAC_LATENCY;
         self.branch = (state & 0x1000 != 0).then_some(state & 2047);
         self.ending = state & 0x2000 != 0;
         match state >> 16 {
@@ -854,6 +1005,13 @@ impl Vu {
         let result=self.upper_compute(&pair.upper);
         *out=result.vals;
         result.mac.unwrap_or(0)
+    }
+
+    /// ORs the flags of a MAC result into the sticky status flags only.
+    pub fn stick(&mut self, mac: u16) {
+        let mut status = 0;
+        apply_ev(&mut 0, &mut status, &mut 0, FlagEv { due: 0, kind: EV_MAC, val: mac as u32 });
+        self.status |= status & 0x3C0;
     }
 
     /// A native arithmetic run may interleave independent scalar events.
@@ -932,6 +1090,40 @@ impl Vu {
                 self.flag_q.push_back(ev);
             }
         }
+    }
+
+    /// Where compiled macro runs append their flag records: a pointer to
+    /// [`LATE`] records and how many of them are in use (u32). Most runs are
+    /// a few operations long and the next one starts before any flag landed.
+    pub const LATE_OFFSET: usize = std::mem::offset_of!(Vu,late);
+    pub const LATE_LEN_OFFSET: usize = std::mem::offset_of!(Vu,late_len);
+    pub const BEHIND_OFFSET: usize = std::mem::offset_of!(Vu,behind);
+    pub const SETTLED_OFFSET: usize = std::mem::offset_of!(Vu,settled);
+
+    /// Lands the flag records held back, as of the last issue (nothing has
+    /// moved the clock since). Changes nothing a reader can see; worth a
+    /// call before `&self` readers.
+    #[inline]
+    pub fn absorb(&mut self) {
+        if self.behind != 0 { self.absorb_late(); }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn absorb_late(&mut self) {
+        self.behind = 0;
+        let len = std::mem::take(&mut self.late_len) as usize;
+        if let Some(log) = self.late.take() {
+            let now = self.cycle;
+            self.retire_packed(&log[..len], now - 1);
+            self.cycle = now;
+            self.late = Some(log);
+        }
+    }
+
+    /// Lands a Q result due by the issue clock of the last operation.
+    pub fn land_scalars(&mut self) {
+        self.settle_scalars(self.cycle - 1);
     }
 
     #[inline]
@@ -1109,6 +1301,7 @@ impl Vu {
     /// Lands every result due at or before the current cycle.
     #[inline]
     fn settle(&mut self) {
+        self.absorb();
         let now = self.cycle;
         while self.flag_q.front().is_some_and(|e| e.due <= now) {
             let ev = self.flag_q.pop_front().unwrap();
@@ -1136,6 +1329,7 @@ impl Vu {
 
     /// Lands everything in flight now.
     pub fn drain(&mut self) {
+        self.absorb();
         for ev in self.flag_q.drain(..) {
             apply_ev(&mut self.mac, &mut self.status, &mut self.clip, ev);
         }
@@ -1152,6 +1346,7 @@ impl Vu {
     /// (MAC, status, clip, Q, P) with everything in flight landed,
     /// without changing the unit.
     fn drained_view(&self) -> (u16, u16, u32, u32, u32) {
+        if self.late_len != 0 { return self.landed().drained_view(); }
         let (mut mac, mut status, mut clip, mut q) = (self.mac, self.status, self.clip, self.q);
         for &ev in &self.flag_q {
             apply_ev(&mut mac, &mut status, &mut clip, ev);
@@ -1163,8 +1358,17 @@ impl Vu {
         (mac, status, clip, q, p)
     }
 
+    /// A copy without held back flag records.
+    #[cold]
+    fn landed(&self) -> Self {
+        let mut v = self.clone();
+        v.absorb();
+        v
+    }
+
     /// Cycles until every result in flight has landed (0 when settled).
     pub fn pending_cycles(&self) -> u64 {
+        if self.late_len != 0 { return self.landed().pending_cycles(); }
         let mut until = self.cycle;
         for r in &self.vf_ready {
             for &d in r {
@@ -1357,6 +1561,7 @@ impl Vu {
 
     #[inline(always)]
     fn commit_upper(&mut self, o: &UpOut, issue: u64) {
+        self.settled = issue + FMAC_LATENCY;
         match o.dst {
             Dst::Vf(r) if r != 0 && o.mask == 15 => {
                 self.vf[r as usize] = o.vals;
@@ -1411,6 +1616,7 @@ impl Vu {
         if reg == 0 {
             return;
         }
+        self.settled = issue + FMAC_LATENCY;
         let mask = if up.dst == Dst::Vf(reg) {
             mask & !up.mask
         } else {
@@ -1902,6 +2108,7 @@ impl Vu {
 
     /// Saves registers, memories and the whole pipeline state.
     pub fn save(&self, w: &mut Writer) {
+        if self.behind != 0 { return self.landed().save(w); }
         w.u8(Self::STATE_VERSION);
         w.u8(self.unit);
         for r in &self.vf {
@@ -2004,6 +2211,7 @@ impl Vu {
                 *x = r.u64()?;
             }
         }
+        self.settled = self.vf_ready.iter().flatten().copied().max().unwrap_or(0);
         let has_q = r.bool()?;
         let q = QPend {
             due: r.u64()?,
@@ -2024,6 +2232,8 @@ impl Vu {
             return Err("VU savestate: bad flag queue".into());
         }
         self.flag_q.clear();
+        self.late_len = 0;
+        self.behind = 0;
         for _ in 0..n {
             self.flag_q.push_back(FlagEv {
                 due: r.u64()?,

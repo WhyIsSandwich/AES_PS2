@@ -33,6 +33,8 @@
 pub mod gif;
 #[cfg(feature = "host-gpu")]
 pub mod gpu;
+#[cfg(target_arch = "x86_64")]
+mod wait;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -333,6 +335,8 @@ pub struct Ps2 {
     attached: bool,
     /// Events already searched for local -> host transfers.
     scanned: usize,
+    /// Primitives the scanned events can hold.
+    queued: usize,
     /// Why the GPU renderer is not in use (empty: no reason recorded).
     gpu_note: String,
     present_opts: PresentOpts,
@@ -347,6 +351,8 @@ pub struct Ps2 {
     pub(crate) bios_stem: Option<String>,
     #[cfg(target_arch = "x86_64")]
     jit: crate::jit::Cache,
+    #[cfg(target_arch = "x86_64")]
+    wait: Box<wait::Wait>,
     #[cfg(target_arch = "x86_64")]
     vu0_jit: crate::vujit::Cache,
     #[cfg(target_arch = "x86_64")]
@@ -432,6 +438,7 @@ impl Ps2 {
             renderer: None,
             attached: false,
             scanned: 0,
+            queued: 0,
             gpu_note: String::new(),
             present_opts: PresentOpts::default(),
             title: None,
@@ -441,6 +448,8 @@ impl Ps2 {
             bios_stem: None,
             #[cfg(target_arch = "x86_64")]
             jit: crate::jit::Cache::ee(_firmware),
+            #[cfg(target_arch = "x86_64")]
+            wait: Default::default(),
             #[cfg(target_arch = "x86_64")]
             vu0_jit: crate::vujit::Cache::new(),
             #[cfg(target_arch = "x86_64")]
@@ -871,9 +880,13 @@ impl Ps2 {
                 return;
             };
             let from = self.scanned.min(ev.len());
-            let hit = ev[from..]
-                .iter()
-                .position(|e| matches!(e, GsEvent::Transfer { xdir: 1, .. }));
+            if from == 0 {
+                self.queued = 0;
+            }
+            let hit = ev[from..].iter().position(|e| {
+                self.queued += e.weight();
+                matches!(e, GsEvent::Transfer { xdir: 1, .. })
+            });
             match hit {
                 Some(i) => {
                     self.gpu_submit(from + i + 1);
@@ -891,7 +904,7 @@ impl Ps2 {
             }
         }
         let limit = if self.scale >= 3 { SCALED_FLUSH_EVENTS } else { GPU_FLUSH_EVENTS };
-        if self.bus.gs.events.as_ref().is_some_and(|e| e.len() >= limit) {
+        if self.queued >= limit && self.bus.gs.events.as_ref().is_some_and(|e| !e.is_empty()) {
             if self.attached
                 && let (Some(renderer), Some(events)) =
                     (self.renderer.as_mut(), self.bus.gs.events.as_mut())
@@ -1049,7 +1062,16 @@ impl Ps2 {
                 continue;
             }
             if now >= end {
+                self.settle_iop();
                 return;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if self.wait.likely(self.ee.pc) && self.jit.enabled() && self.jumps.is_none()
+                && self.wait.prove(&self.ee, &mut self.bus)
+            {
+                if self.stand::<PROFILE>(end) && stop_at_vblank { return; }
+                // It may have changed its mind at once.
+                if self.ee.cycles != now { continue; }
             }
             let deadline = self.ee_deadline(now, end);
             let start = PROFILE.then(Instant::now);
@@ -1061,50 +1083,7 @@ impl Ps2 {
                 // Everything else was idle up to the last complete quantum.
                 let at = self.ee.cycles;
                 let last = now + (at - now) / self.quantum() * self.quantum();
-                let mut tick = deadline;
-                // A private EE chain cannot touch the IOP or its devices.
-                // Coalesce only whole service periods through the first
-                // possible wakeup. Interrupts raised at the end of that
-                // period are observed by the next run, as before.
-                #[cfg(target_arch="x86_64")]
-                if tick<last && self.can_defer_iop() {
-                    let idle=self.iop.idle_cycles();
-                    if idle!=0 {
-                        let span=idle.div_ceil(self.quantum()/IOP_DIV)*self.quantum();
-                        tick=last.min(now+span);
-                    }
-                }
-                // Keep one large vector job in flight while retiring the
-                // independent IOP intervals. Neither guest can observe
-                // the vector state or kick FIFO before this join.
-                #[cfg(target_arch="x86_64")]
-                let parallel = self.vu_iop_overlap && last.saturating_sub(tick) >= 1024
-                    && self.bus.vu1.running() && self.vu_jit.enabled()
-                    && self.bus.vu1.cycle < last
-                    && !self.bus.dmac.ch[dmac::CH_SIF0].running()
-                    && !self.bus.dma_reaches_vu1();
-                #[cfg(target_arch="x86_64")]
-                if parallel {
-                    if self.vu_worker.is_none() { self.vu_worker = crate::vujit::Worker::open(); }
-                    if let Some(worker) = &mut self.vu_worker {
-                        let generation = self.bus.micro_gen[1];
-                        worker.begin(&mut self.bus.vu1, &mut self.bus.gif, last, generation);
-                    }
-                }
-                while tick < last {
-                    if self.bus.dmac.ch[dmac::CH_SIF0].running() {
-                        self.retire_devices::<PROFILE>(tick);
-                    } else {
-                        self.dispatch_iop::<PROFILE>(tick);
-                    }
-                    tick += self.quantum();
-                }
-                #[cfg(target_arch="x86_64")]
-                if parallel && let Some(worker) = &mut self.vu_worker {
-                    let stop = worker.finish(&mut self.bus.vu1, &mut self.bus.gif);
-                    self.finish_vu(1, last, Some(stop));
-                }
-                self.retire_devices::<PROFILE>(last);
+                self.catch_up::<PROFILE>(now, deadline, last);
                 if last == at { continue; }
                 // Retry a failed guard or shared access with devices current
                 // and the remainder of the original service interval.
@@ -1114,6 +1093,95 @@ impl Ps2 {
             }
             self.retire_devices::<PROFILE>(self.ee.cycles);
         }
+    }
+
+    /// The EE ran alone from `now` to `last`, a whole number of service
+    /// intervals of which the first ends at `deadline`: the devices follow.
+    fn catch_up<const PROFILE: bool>(&mut self, now: u64, deadline: u64, last: u64) {
+        let mut tick = deadline;
+        // A private EE chain cannot touch the IOP or its devices.
+        // Coalesce only whole service periods through the first
+        // possible wakeup. Interrupts raised at the end of that
+        // period are observed by the next run, as before.
+        #[cfg(target_arch="x86_64")]
+        if tick<last && self.can_defer_iop() {
+            let idle=self.iop.idle_cycles();
+            if idle!=0 {
+                let span=idle.div_ceil(self.quantum()/IOP_DIV)*self.quantum();
+                tick=last.min(now+span);
+            }
+        }
+        // Keep one large vector job in flight while retiring the
+        // independent IOP intervals. Neither guest can observe
+        // the vector state or kick FIFO before this join.
+        #[cfg(target_arch="x86_64")]
+        let parallel = self.vu_iop_overlap && last.saturating_sub(tick) >= 1024
+            && self.bus.vu1.running() && self.vu_jit.enabled()
+            && self.bus.vu1.cycle < last
+            && !self.bus.dmac.ch[dmac::CH_SIF0].running()
+            && !self.bus.dma_reaches_vu1();
+        #[cfg(target_arch="x86_64")]
+        if parallel {
+            if self.vu_worker.is_none() { self.vu_worker = crate::vujit::Worker::open(); }
+            if let Some(worker) = &mut self.vu_worker {
+                let generation = self.bus.micro_gen[1];
+                worker.begin(&mut self.bus.vu1, &mut self.bus.gif, last, generation);
+            }
+        }
+        while tick < last {
+            if self.bus.dmac.ch[dmac::CH_SIF0].running() {
+                self.retire_devices::<PROFILE>(tick);
+            } else {
+                self.dispatch_iop::<PROFILE>(tick);
+            }
+            tick += self.quantum();
+        }
+        #[cfg(target_arch="x86_64")]
+        if parallel && let Some(worker) = &mut self.vu_worker {
+            let stop = worker.finish(&mut self.bus.vu1, &mut self.bus.gif);
+            self.finish_vu(1, last, Some(stop));
+        }
+        self.retire_devices::<PROFILE>(last);
+    }
+
+    /// The EE stands in a loop that repeats itself (see [`wait`]): the
+    /// devices go on to the first service point at which it may see
+    /// something new, `end`, or the start of a V-BLANK (returns true).
+    #[cfg(target_arch = "x86_64")]
+    fn stand<const PROFILE: bool>(&mut self, end: u64) -> bool {
+        let start = self.ee.cycles;
+        let mut now = start;
+        let mut vblank = false;
+        while now < end && !vblank {
+            if now >= self.video.next {
+                vblank = self.video_event();
+                continue;
+            }
+            let (int0, int1) = (self.bus.intc.int0(), self.bus.dmac.int1());
+            if self.ee.sample_lines(int0, int1)
+                || !self.wait.holds(now, &mut self.bus, &self.ee.scratchpad[..]) { break; }
+            let left = self.wait.limit - (now - start);
+            let deadline = self.ee_deadline(now, end);
+            if deadline - now > left { break; }
+            let mut last = deadline;
+            // Nothing the EE could see happens for whole service intervals:
+            // the same window a native chain may cross.
+            if !(self.wait.devices && self.bus.vu1.running()) {
+                let limit = end.min(self.video.next).min(now + left);
+                let horizon = self.native_horizon(deadline, limit);
+                last = last.max(now + (horizon - now) / self.quantum() * self.quantum());
+            }
+            self.bus.kick = false;
+            self.wait.store(last - start, &mut self.bus, &mut self.ee.scratchpad[..]);
+            if last > deadline {
+                self.catch_up::<PROFILE>(now, deadline, last);
+            } else {
+                self.retire_devices::<PROFILE>(deadline);
+            }
+            now = last;
+        }
+        self.wait.finish(now - start, &mut self.ee, &mut self.bus);
+        vblank
     }
 
     #[inline]
@@ -1126,9 +1194,11 @@ impl Ps2 {
             // When the FIFO is full and the head command waits for
             // VU1, DMA cannot sample another buffer until VU1 stops.
             // Keep the normal scheduler ceiling and all video deadlines.
-            if b.vu1.running() && b.vif1.waiting_on_vector() && !b.vif1.can_accept()
-                && b.dma_requests()==1<<dmac::CH_VIF1 && b.hle.is_some() {
+            if b.dma_held_by_vu1() && b.hle.is_some() {
                 self.quantum()
+            } else if b.dmac.fed != 0 && b.dma_requests() == 1 << dmac::CH_VIF1 {
+                // The FIFO's worth after what VIF1 has already.
+                ((b.dmac.fed + crate::vif::VIF1_FIFO_QW as u32) as u64 * crate::timer::EE_PER_BUSCLK).min(self.quantum())
             } else {
                 crate::vif::VIF1_FIFO_QW as u64 * crate::timer::EE_PER_BUSCLK
             }
@@ -1218,8 +1288,15 @@ impl Ps2 {
                 #[cfg(target_arch = "x86_64")]
                 // Native blocks require at least two cycles. Skip
                 // dispatch on a single-cycle tail, including its PC
-                // lookup and timer setup. step_ee still polls IRQs.
-                if horizon > self.ee.cycles + 1 {
+                // lookup and timer setup. step_ee still polls IRQs. The
+                // built-in kernel's idle address has no code to run.
+                let idle = matches!(self.ee.pc, crate::kernel::K_IDLE | crate::kernel::K_HALT) && self.bus.hle.is_some();
+                #[cfg(target_arch = "x86_64")]
+                if idle && self.jit.enabled() {
+                    let (n, extra) = self.bus.hle.as_ref().map_or((0, 0), |h| h.idle_steps(&self.ee.r, slice_end));
+                    if n != 0 && self.ee.idle(n, extra, self.bus.intc.int0(), self.bus.dmac.int1()) { continue; }
+                }
+                if !idle && horizon > self.ee.cycles + 1 {
                     // VU1 beside the EE: a job for the rest of the slice on
                     // the worker thread, started with the window's first
                     // native call and joined before the window returns (the
@@ -1251,12 +1328,25 @@ impl Ps2 {
                     }
                     if done { continue; }
                 }
+                let mut from = self.ee.pc;
                 self.step_ee(slice_end);
                 #[cfg(target_arch="x86_64")]
-                if horizon > slice_end && !self.bus.kick && self.ee.cycles < slice_end {
-                    // Revalidate after an instruction that could enable DMA
-                    // or reschedule a timer. Deadlines use last device time.
-                    horizon = self.native_horizon(slice_end, _limit);
+                {
+                    // On through cold code to the next jump or translation.
+                    if self.jit.take_cold() {
+                        while self.ee.cycles < slice_end && !self.bus.kick && self.ee.pc == from.wrapping_add(4)
+                            && (self.ee.in_delay || !self.jit.translated(self.ee.pc))
+                        {
+                            from = self.ee.pc;
+                            self.step_ee(slice_end);
+                        }
+                    }
+                    if self.ee.pc != from.wrapping_add(4) { self.jit.arrived = self.ee.pc; }
+                    if horizon > slice_end && !self.bus.kick && self.ee.cycles < slice_end {
+                        // Revalidate after an instruction that could enable DMA
+                        // or reschedule a timer. Deadlines use last device time.
+                        horizon = self.native_horizon(slice_end, _limit);
+                    }
                 }
             }
         }
@@ -1324,15 +1414,24 @@ impl Ps2 {
         }
         let incoming = overlap.then(|| std::mem::take(&mut self.bus.sif.fifo0));
         self.pump_elapsed(dt);
+        if self.bus.dmac.ch[dmac::CH_VIF1].running() {
+            let until = self.video.next.min(now + self.quantum());
+            self.bus.feed_ahead(until.saturating_sub(now) / crate::timer::EE_PER_BUSCLK);
+        }
         // A program the VIF just started goes to VU1's thread at once, so it
         // runs while the EE and the IOP catch up to the next service point.
         #[cfg(target_arch = "x86_64")]
         if self.bus.vu1_ahead.is_some() {
             let b = &mut self.bus;
             let ahead = b.vu1_ahead.as_mut().unwrap();
+            if b.vu1.running() { ahead.confirm(&mut b.vu1, b.micro_gen[1], &mut b.vif1); }
             ahead.forward(now, &b.vu1, &mut b.vif1);
-            if !ahead.out && !ahead.disabled && b.vu1.running() {
+            if ahead.may_leave(now, &b.vu1, &b.vif1) {
                 ahead.checkout(&mut b.vu1, b.micro_gen[1], &mut b.vif1);
+            }
+            // The program after this one, once all of its input is in.
+            if ahead.out && b.vu1.running() && b.vif1.waiting_on_vector() && let Some(next) = b.vif1.next_start() {
+                ahead.expect(next, b.micro_gen[1], &b.vu1);
             }
         }
         if let Some(words) = incoming {
@@ -1345,8 +1444,26 @@ impl Ps2 {
             self.prof.gpu_wait += waited;
             self.prof.gs += elapsed.saturating_sub(waited);
         }
-        if !overlap { self.dispatch_iop::<PROFILE>(now); }
+        if !overlap && self.iop_due(now) { self.dispatch_iop::<PROFILE>(now); }
         self.lines();
+    }
+
+    /// While VIF1 is fed the service points lie much closer together than
+    /// the IOP needs: it follows a whole service interval behind, unless
+    /// the SIF has something for it.
+    pub(crate) fn iop_due(&self, now: u64) -> bool {
+        let b = &self.bus;
+        now.saturating_sub(self.iop.cycles() * IOP_DIV) >= self.quantum()
+            || b.sif.sbus_to_iop || !b.sif.fifo1.is_empty() || !b.sif.fifo0.is_empty()
+            || b.dma_requests() & (1 << dmac::CH_SIF0 | 1 << dmac::CH_SIF1 | 1 << dmac::CH_SIF2) != 0
+    }
+
+    /// The IOP at the last service point.
+    fn settle_iop(&mut self) {
+        if self.iop.cycles() < self.synced / IOP_DIV {
+            self.run_iop(self.synced);
+            self.lines();
+        }
     }
 
     #[inline]
@@ -1434,12 +1551,12 @@ impl Ps2 {
         if unit == 1 && self.bus.vu1_ahead.is_some() {
             let b = &mut self.bus;
             let ahead = b.vu1_ahead.as_mut().unwrap();
-            if !ahead.out && !ahead.disabled && b.vu1.running() && b.vu1.cycle < now {
+            if ahead.may_leave(now, &b.vu1, &b.vif1) && b.vu1.cycle < now {
                 ahead.checkout(&mut b.vu1, b.micro_gen[1], &mut b.vif1);
             }
             let out = ahead.out;
             let stop = ahead.settle(now, &mut b.vu1, &mut b.gif, &mut b.vif1);
-            // Once disabled, a program runs here like without the thread.
+            // After a race a program runs here like without the thread.
             if out || stop.is_some() || !b.vu1.running() {
                 self.finish_vu(1, now, stop);
                 return;
@@ -1550,6 +1667,7 @@ impl Ps2 {
 
     /// Processes the video event due now; true at V-BLANK start.
     fn video_event(&mut self) -> bool {
+        self.settle_iop();
         #[cfg(target_arch="x86_64")]
         self.iop.flush_scheduled();
         let at = self.video.next;
@@ -1982,7 +2100,7 @@ fn raise_timers(b: &mut Bus, mask: u32) {
 }
 
 /// One VIF run with the machine's state lent to it.
-fn vif_run(b: &mut Bus, unit: usize) -> bool {
+pub(crate) fn vif_run(b: &mut Bus, unit: usize) -> bool {
     if (if unit == 0 { &b.vif0 } else { &b.vif1 }).no_work() {
         return false;
     }

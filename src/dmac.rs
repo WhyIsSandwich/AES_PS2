@@ -11,7 +11,9 @@
 //!
 //! Timing: [`QW_PER_BUSCLK`] quadwords per BUSCLK for the whole DMAC; the
 //! channels with work share it in [`SLICE_QW`]-quadword turns in channel
-//! order. A tag read costs one quadword slot.
+//! order. The scratchpad channels are burst channels: once one has data to
+//! move it keeps the bus to the end of its block. A tag read costs one
+//! quadword slot.
 
 use aruan_snap::{Reader, Writer};
 
@@ -192,6 +194,9 @@ pub struct Dmac {
     pub enable: u32,
     /// EE cycles not yet turned into transfer slots.
     pub frac: u64,
+    /// Quadwords VIF1 already has although their bus slots are still to come
+    /// (see [`Bus::feed_ahead`]).
+    pub(crate) fed: u32,
 }
 
 /// Does channel `c` move data to memory (peripheral -> RAM)?
@@ -254,6 +259,17 @@ impl Dmac {
     /// An address inside the MFIFO ring.
     pub fn ring(&self, a: u32) -> u32 {
         (a & self.rbsr) | self.rbor
+    }
+
+    /// The ring address of `a` and the quadwords from there to the ring's
+    /// end (0: an odd ring size or a ring outside plain RAM addresses, which
+    /// move one quadword at a time).
+    fn ring_span(&self, a: u32) -> (u32, u32) {
+        let at = self.ring(a);
+        let size = self.rbsr.wrapping_add(16);
+        let plain = size.is_power_of_two() && self.rbor & self.rbsr == 0 && self.rbor % 16 == 0
+            && at & 0x8000_000F == 0 && !in_vu_window(at);
+        (at, if plain { (size - (at & self.rbsr)) / 16 } else { 0 })
     }
 
     pub fn runnable(&self, c: usize) -> bool {
@@ -423,6 +439,7 @@ impl Dmac {
                         ch.chcr = v;
                         self.started &= !(1 << c);
                         ch.phase = Phase::Off;
+                        if c == CH_VIF1 { self.fed = 0; }
                     } else {
                         ch.pend_chcr = v;
                         ch.pending = true;
@@ -500,7 +517,7 @@ impl Dmac {
         ] {
             w.u32(v);
         }
-        w.u64(self.frac);
+        w.u64(self.frac | (self.fed as u64) << 32);
     }
 
     pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
@@ -543,7 +560,8 @@ impl Dmac {
         self.rbor = r.u32()?;
         self.stadr = r.u32()?;
         self.enable = r.u32()?;
-        self.frac = r.u64()?;
+        let frac = r.u64()?;
+        (self.frac, self.fed) = (frac & 0xFFFF_FFFF, (frac >> 32) as u32);
         self.started = self.ch.iter().enumerate().fold(0, |mask, (c, ch)|
             mask | ((ch.running() as u16) << c));
         Ok(())
@@ -714,11 +732,40 @@ impl Bus {
             && !self.vif1.can_accept()
     }
 
+    /// VIF1 waits for VU1 behind a full FIFO, and so does every other
+    /// running channel for something that cannot come before that: PATH3
+    /// opens its mask through VIF1, and the IPU takes no input between
+    /// commands. No channel reads memory until VU1 stops.
+    pub(crate) fn dma_held_by_vu1(&self) -> bool {
+        let others = self.dma_requests() & !(1 << CH_VIF1);
+        let full = |c: usize| {
+            let ch = &self.dmac.ch[c];
+            ch.phase == Phase::Data && ch.qwc != 0 && !self.dev_ready(c)
+        };
+        self.vu1.running() && self.vif1.waiting_on_vector() && !self.vif1.can_accept()
+            && self.dmac.started & 1 << CH_VIF1 != 0
+            && others & !(1 << CH_GIF | 1 << CH_IPU_TO) == 0
+            && (others & 1 << CH_GIF == 0 || full(CH_GIF) && self.gif.p3_held())
+            && (others & 1 << CH_IPU_TO == 0 || full(CH_IPU_TO) && !self.ipu.converting())
+    }
+
     pub fn dma_run(&mut self, spr: &mut [u8], slots: u64) -> u64 {
         let mut left = slots;
         while left > 0 {
             let mut any = false;
             let mut active = self.dma_requests();
+            // Silent Hill 2 copies VU0's results to the scratchpad and at
+            // once lets VIF0 unpack the next model over them: the copy, a
+            // burst, is through before VIF0 gets the bus.
+            for c in [CH_SPR_FROM, CH_SPR_TO] {
+                let ch = &self.dmac.ch[c];
+                if active & 1 << c != 0 && ch.phase == Phase::Data && ch.qwc != 0 && self.dmac.runnable(c) {
+                    let n = self.ch_run(c, spr, left.min(ch.qwc as u64) as u32);
+                    any |= n > 0;
+                    left -= n as u64;
+                    if left == 0 { return slots; }
+                }
+            }
             // With VIF1 alone there is no intervening channel to arbitrate.
             // Transfer up to a FIFO per turn, still charging each tag and
             // respecting the caller's slot deadline and channel stalls.
@@ -747,9 +794,39 @@ impl Bus {
         slots - left
     }
 
+    /// VIF1 alone has the bus and all it moves for the next `slots` at least
+    /// is texture data (DIRECT, inside an IMAGE tag) with VU1 idle: hands that
+    /// over now. The transfer takes as long as ever, only nobody has to look
+    /// at it every 16 quadwords. The last of them always go the ordinary way,
+    /// so the block, the VIF command and the tag end at their own times.
+    pub(crate) fn feed_ahead(&mut self, slots: u64) {
+        let ch = &self.dmac.ch[CH_VIF1];
+        if self.dmac.fed != 0 || self.dma_requests() != 1 << CH_VIF1 || !self.dmac.runnable(CH_VIF1)
+            || ch.phase != Phase::Data || ch.stall_ctl || ch.in_ring || to_memory(CH_VIF1, ch.chcr)
+            || ch.madr & 0x8000_0000 != 0 || self.vu1.running() || self.gs.stalled() { return; }
+        const REST: u32 = crate::vif::VIF1_FIFO_QW as u32;
+        let left = ch.qwc.min(self.vif1.direct_left()).min(self.gif.p2_image_left());
+        let n = left.saturating_sub(REST).min(slots as u32);
+        let from = (ch.madr & !15) as usize;
+        let to = from + n as usize * 16;
+        if n < REST || to > crate::bus::RAM_SIZE { return; }
+        self.gif.p2.extend(self.ram[from..to].chunks_exact(16).map(|q| rd_qw(q, 0)));
+        self.vif1.direct_done(n);
+        self.gif.service(&mut self.gs);
+        let ch = &mut self.dmac.ch[CH_VIF1];
+        ch.sis_seen = false;
+        ch.madr += n * 16;
+        ch.qwc -= n;
+        self.dmac.fed = n;
+    }
+
     /// Moves up to `max` quadwords on channel `c`; returns slots used.
     fn ch_run(&mut self, c: usize, spr: &mut [u8], max: u32) -> u32 {
         let mut used = 0;
+        if c == CH_VIF1 && self.dmac.fed != 0 {
+            used = self.dmac.fed.min(max);
+            self.dmac.fed -= used;
+        }
         while used < max && self.dmac.ch[c].running() {
             let ch = &self.dmac.ch[c];
             let to_mem = to_memory(c, ch.chcr);
@@ -773,7 +850,14 @@ impl Bus {
                     }
                     // Forward VIF1 and GIF payloads only append to their FIFOs.
                     // Keep the channel turn, tag, FIFO and mapping boundaries.
-                    if matches!(c, CH_VIF1 | CH_GIF) && !to_mem && !ch.stall_ctl && !ch.in_ring
+                    // The MFIFO drain stops at the producer's fill pointer.
+                    let (madr, room) = if ch.in_ring && self.dmac.mfifo_drain() == Some(c) {
+                        let (at, end) = self.dmac.ring_span(ch.madr);
+                        let fill = self.dmac.ring(self.dmac.ch[CH_SPR_FROM].madr);
+                        let ready = fill.wrapping_sub(at) & self.dmac.rbsr;
+                        (at, if at == ch.madr { end.min(ready / 16) } else { 0 })
+                    } else { (ch.madr, u32::MAX) };
+                    if matches!(c, CH_VIF1 | CH_GIF) && !to_mem && !ch.stall_ctl && room > 1
                         && ch.qwc > 1 && max - used > 1 && !in_vu_window(ch.madr)
                     {
                         let space = if c == CH_GIF {
@@ -787,7 +871,7 @@ impl Bus {
                         } else {
                             (&self.ram[..], (ch.madr & RAM_MASK & !15) as usize)
                         };
-                        let mut n = space.min(ch.qwc.min(max - used) as usize)
+                        let mut n = space.min(ch.qwc.min(max - used).min(room) as usize)
                             .min((mem.len() - offset) / 16);
                         // VU memory can interrupt a mirrored RAM span.
                         if ch.madr < crate::bus::VU_BASE {
@@ -800,17 +884,58 @@ impl Bus {
                             // SAFETY: an aligned, integral number of initialized
                             // words. The FIFO owns its copy before RAM is reused.
                             let words = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u32>(),n*4) };
-                            self.vif1.fifo.extend(words.iter().copied());
+                            self.vif1.fifo.push_slice(words);
                         } else {
                             self.vif1.fifo.extend(bytes.chunks_exact(4)
                                 .map(|w| u32::from_le_bytes(w.try_into().unwrap())));
                         }
+                        let next = madr.wrapping_add(n as u32 * 16);
+                        let next = if room != u32::MAX { self.dmac.ring(next) } else { next };
                         let ch = &mut self.dmac.ch[c];
                         ch.sis_seen = false;
-                        ch.madr = ch.madr.wrapping_add(n as u32 * 16);
+                        ch.madr = next;
                         ch.qwc -= n as u32;
                         used += n as u32;
                         continue;
+                    }
+                    // Scratchpad <-> RAM: one copy up to the end of the turn,
+                    // the block, the MFIFO ring or either memory. Interleaved
+                    // transfers and stall-controlled reads keep the single step.
+                    if matches!(c, CH_SPR_FROM | CH_SPR_TO) && ch.qwc > 1 && max - used > 1
+                        && ch.mode() != MOD_INTERLEAVE && ch.madr & 0x8000_0000 == 0
+                        && !in_vu_window(ch.madr) && ch.sadr & !0x3FF0 == 0
+                        && (to_mem || (!ch.stall_ctl && !ch.in_ring))
+                    {
+                        let ring = to_mem && self.dmac.mfifo_drain().is_some();
+                        let (madr, room) = if ring { self.dmac.ring_span(ch.madr) } else { (ch.madr, u32::MAX) };
+                        let off = (madr & RAM_MASK & !15) as usize;
+                        let at = ch.sadr as usize;
+                        let mut n = (ch.qwc.min(max - used).min(room) as usize)
+                            .min((self.ram.len() - off) / 16)
+                            .min((spr.len() - at) / 16);
+                        if madr < crate::bus::VU_BASE {
+                            n = n.min(((crate::bus::VU_BASE - (madr & !15)) / 16) as usize);
+                        }
+                        if n > 1 {
+                            if to_mem {
+                                self.ram.write_span(off, n * 16).copy_from_slice(&spr[at..at + n * 16]);
+                            } else {
+                                spr[at..at + n * 16].copy_from_slice(&self.ram[off..off + n * 16]);
+                            }
+                            let is_sts = to_mem && self.dmac.sts() == Some(c);
+                            let next = madr.wrapping_add(16 * n as u32);
+                            let next = if ring { self.dmac.ring(next) } else { next };
+                            let ch = &mut self.dmac.ch[c];
+                            if !to_mem { ch.sis_seen = false; }
+                            ch.sadr = (ch.sadr + 16 * n as u32) & 0x3FF0;
+                            ch.madr = next;
+                            ch.qwc -= n as u32;
+                            if is_sts && ch.stall_ctl {
+                                self.dmac.stadr = ch.madr & 0x7FFF_FFF0;
+                            }
+                            used += n as u32;
+                            continue;
+                        }
                     }
                     // IPU output to RAM: the quadwords the decoder does not
                     // react to (see Ipu::idle_output) move as one copy.
@@ -1079,6 +1204,35 @@ mod tests {
         b
     }
 
+    /// A scratchpad copy started before another channel is through before
+    /// that one moves anything, in whatever portions the bus is served
+    /// (Silent Hill 2 reads VU0's results while VIF0 brings the next input).
+    #[test]
+    fn a_scratchpad_block_keeps_the_bus() {
+        for c in [CH_SPR_TO, CH_SPR_FROM] {
+            let mut b = dma_bus();
+            let mut spr = vec![0u8; 0x4000];
+            for i in 0..240u32 {
+                b.dma_write(&mut spr, crate::bus::VU0_DATA + 16 * i, [i + 1; 4]);
+            }
+            let mut start = |c: usize, madr: u32, qwc: u32, chcr: u32| {
+                b.dmac.write(CH_BASE[c] + MADR, madr);
+                b.dmac.write(CH_BASE[c] + QWC, qwc);
+                b.dmac.write(CH_BASE[c] + CHCR, chcr | CHCR_STR);
+            };
+            start(c, if c == CH_SPR_TO { crate::bus::VU0_DATA } else { 0x10000 }, 240, 0);
+            start(CH_GIF, 0x20000, 12, CHCR_DIR);
+            for (turn, slots) in [7u64, 16, 1, 100, 116].into_iter().enumerate() {
+                assert_eq!(b.dmac.ch[CH_GIF].qwc, 12, "turn {turn}");
+                assert_eq!(b.dma_run(&mut spr, slots), slots);
+            }
+            assert_eq!(b.dmac.ch[c].qwc, 0);
+            b.dma_run(&mut spr, 32);
+            assert!(!b.dmac.ch[c].running() && !b.dmac.ch[CH_GIF].running());
+            if c == CH_SPR_TO { assert_eq!(rd_qw(&spr, 239 * 16), [240; 4]); }
+        }
+    }
+
     /// The PATH3 run into the GIF FIFO (DMA ch2) must leave the same FIFO
     /// contents, slot count and channel registers as moving one quadword
     /// per call, across FIFO refills, a scratchpad source and a RAM source
@@ -1119,6 +1273,146 @@ mod tests {
                 assert_eq!(*q, [i as u32, i as u32 + 1, i as u32 + 2, i as u32 + 3]);
             }
             assert_eq!(bulk, run(true), "base {base:08x}");
+        }
+    }
+
+    /// Scratchpad transfers move their quadwords in one copy where nothing
+    /// can look in between. The same memory, registers and slot counts as
+    /// one quadword per call: across the ends of the scratchpad, of RAM and
+    /// of the MFIFO ring, next to the VU window, in chains, with a stall
+    /// address to publish, and for the transfers that stay on single steps.
+    #[test]
+    fn scratchpad_bulk_copies_match_single_quadwords() {
+        // (channel, CHCR mode, D_CTRL bits, MADR, SADR)
+        let ring = 2 << 2;
+        let ring_end = 0x0010_0000 + 0x400 - 48;
+        let mut cases = Vec::new();
+        for c in [CH_SPR_FROM, CH_SPR_TO] {
+            for madr in [0x10_0000u32, 0x10_0008 & !15, crate::bus::RAM_MASK - 63, crate::bus::VU_BASE - 48, crate::bus::VU_BASE + 32] {
+                for sadr in [0u32, 0x3FD0] {
+                    cases.push((c, 0, 0, madr, sadr));
+                    cases.push((c, MOD_INTERLEAVE, 0, madr, sadr));
+                }
+            }
+        }
+        for madr in [0x0010_0000, ring_end, 0x0010_0000 + 0x400 * 5 + 0x3C0] {
+            // MFIFO, alone and with the stall source.
+            cases.push((CH_SPR_FROM, 0, ring, madr, 0x100));
+            cases.push((CH_SPR_FROM, 0, ring | 2 << 4, madr, 0x3FE0));
+        }
+        cases.push((CH_SPR_FROM, 0, 2 << 4, 0x20_0000, 0));
+        cases.push((CH_SPR_FROM, MOD_CHAIN, 2 << 4, 0, 0x200));
+        cases.push((CH_SPR_FROM, MOD_CHAIN, ring, 0, 0x200));
+        cases.push((CH_SPR_TO, MOD_CHAIN, 0, 0, 0x3F80));
+        for (c, mode, ctrl, madr, sadr) in cases {
+            let label = format!("channel {c} mode {mode} ctrl {ctrl:x} madr {madr:x} sadr {sadr:x}");
+            for rbsr in [0x3F0u32, 0x3D0] {
+                let run = |single: bool| {
+                    let mut b = dma_bus();
+                    b.dmac.write(D_CTRL, CTRL_DMAE | ctrl);
+                    b.dmac.write(D_RBOR, 0x0010_0000);
+                    b.dmac.write(D_RBSR, rbsr);
+                    b.dmac.write(D_SQWC, 3 << 16 | 2);
+                    let mut spr: Vec<u8> = (0..16384u32).map(|n| (n * 13 + n / 256) as u8).collect();
+                    for i in 0..0x400u32 {
+                        for at in [0x10_0000, 0x20_0000, crate::bus::RAM_MASK - 0x1FFF] {
+                            b.dma_write(&mut spr, at + i * 16 % 0x2000, [i, at, !i, i * 3]);
+                        }
+                    }
+                    if mode == MOD_CHAIN {
+                        let (id, at) = (TAG_CNT << 28 | 9, 0x10_0100);
+                        if c == CH_SPR_FROM {
+                            // CNTS, CNT and END tags out of the scratchpad.
+                            for (n, (kind, count)) in [(0, 9u32), (1, 5), (7, 12)].into_iter().enumerate() {
+                                let pos = sadr + 16 * [0, 10, 16][n];
+                                spr[pos as usize..pos as usize + 8].copy_from_slice(
+                                    &((kind as u64) << 28 | count as u64 | (at as u64 + 0x100 * n as u64) << 32).to_le_bytes());
+                            }
+                        } else {
+                            b.dma_write(&mut spr, 0x30_0000, [id, 0, 0, 0]);
+                            b.dma_write(&mut spr, 0x30_00A0, [TAG_END << 28 | 7, 0, 0, 0]);
+                            b.dmac.write(CH_BASE[c] + TADR, 0x30_0000);
+                        }
+                    } else {
+                        b.dmac.write(CH_BASE[c] + MADR, madr);
+                        b.dmac.write(CH_BASE[c] + QWC, 29);
+                    }
+                    b.dmac.write(CH_BASE[c] + SADR, sadr);
+                    b.dmac.write(CH_BASE[c] + CHCR, CHCR_STR | mode << 2);
+                    let mut trace = Vec::new();
+                    for slots in [5u64, 1, 3, 9, 2, 32, 64, 7] {
+                        let mut moved = 0;
+                        if single {
+                            for _ in 0..slots {
+                                let n = b.dma_run(&mut spr, 1);
+                                if n == 0 { break; }
+                                moved += n;
+                            }
+                        } else {
+                            moved = b.dma_run(&mut spr, slots);
+                        }
+                        trace.push((moved, b.dmac.clone()));
+                    }
+                    assert!(!b.dmac.ch[c].running(), "{label}");
+                    (trace, spr, b.ram.to_vec(), b.vu1.data.clone(), b.vu0.data.clone())
+                };
+                let (bulk, plain) = (run(false), run(true));
+                for (n, (x, y)) in bulk.0.iter().zip(&plain.0).enumerate() { assert_eq!(x, y, "{label} turn {n}"); }
+                assert!(bulk.1 == plain.1, "{label}: scratchpad");
+                assert!(bulk.2 == plain.2, "{label}: RAM");
+                assert!(bulk.3 == plain.3 && bulk.4 == plain.4, "{label}: VU memory");
+            }
+        }
+    }
+
+    /// The MFIFO drain takes a payload that is already in the ring in one
+    /// copy, up to the ring's end and never past the fill pointer.
+    #[test]
+    fn mfifo_drain_in_bulk_matches_single_quadwords() {
+        for (drain, c) in [(2u32, CH_VIF1), (3, CH_GIF)] {
+            for (tag_at, fills) in [(0u32, [20u32, 6, 0]), (0x300, [9, 1, 16]), (0x3F0, [17, 2, 7]), (0x340, [11, 12, 3])] {
+                for rbsr in [0x3F0u32, 0x3D0] {
+                    let run = |single: bool| {
+                        let mut b = dma_bus();
+                        b.dmac.write(D_CTRL, CTRL_DMAE | drain << 2);
+                        b.dmac.write(D_RBOR, 0x0080_0000);
+                        b.dmac.write(D_RBSR, rbsr);
+                        let mut spr = vec![0u8; 0x4000];
+                        for i in 0..64 { b.dma_write(&mut spr, 0x0080_0000 + i * 16, [i, 1, 2, 3]); }
+                        let tag_at = 0x0080_0000 | tag_at & rbsr;
+                        b.dma_write(&mut spr, tag_at, [TAG_CNT << 28 | 26, 0, 0, 0]);
+                        b.dmac.write(CH_BASE[c] + TADR, tag_at);
+                        let mut fill = tag_at + 16;
+                        b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, (fill & rbsr) | 0x0080_0000);
+                        b.dmac.write(CH_BASE[c] + CHCR, CHCR_DIR | (MOD_CHAIN << 2) | CHCR_STR);
+                        let mut trace = Vec::new();
+                        for n in fills {
+                            fill += n * 16;
+                            b.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, (fill & rbsr) | 0x0080_0000);
+                            for slots in [3u64, 8, 1, 16, 16] {
+                                let mut moved = 0;
+                                if single {
+                                    for _ in 0..slots {
+                                        let n = b.dma_run(&mut spr, 1);
+                                        if n == 0 { break; }
+                                        moved += n;
+                                    }
+                                } else {
+                                    moved = b.dma_run(&mut spr, slots);
+                                }
+                                let fifo = (b.gif.p3.drain_rest().collect::<Vec<_>>(), std::mem::take(&mut b.vif1.fifo).to_vec());
+                                trace.push((moved, fifo, b.dmac.clone()));
+                            }
+                        }
+                        trace
+                    };
+                    let (bulk, plain) = (run(false), run(true));
+                    assert!(plain.iter().map(|t| t.0).sum::<u64>() > 15);
+                    for (n, (x, y)) in bulk.iter().zip(&plain).enumerate() {
+                        assert_eq!(x, y, "drain {c} tag {tag_at:x} ring {rbsr:x} turn {n}");
+                    }
+                }
+            }
         }
     }
 

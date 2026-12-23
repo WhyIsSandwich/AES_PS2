@@ -793,6 +793,39 @@ fn line(k: i32, X: i32, Y: i32, native: vec2<u32>, fill: bool) -> Hit {
     return h;
 }
 
+// Texture position along one axis of a sprite with one Q: (c0 + (c1 - c0) *
+// n / d) / Q as a ratio of whole numbers (see `ratio`). `size`: the context
+// word with the texture's extent. A whole position is the exact result of
+// every binary64 step: c0, c1 and Q have 24 bits each, and the interpolated
+// coordinate, a multiple of Q's lowest bit / 2^14, stays below 2^53 of them.
+fn sprite_exact(a: u32, b: u32, n0: i64, d0: i64, size: u32) -> i32 {
+    let q = vq(0u);
+    let eq = q >> 23u;
+    if q != vq(1u) || eq == 0u || eq >= 255u { return UNDECIDED; }
+    let n = select(n0, 0li, d0 == 0li);
+    let d = select(d0, 1li, d0 == 0li);
+    let ea = (a >> 23u) & 255u;
+    let eb = (b >> 23u) & 255u;
+    let za = ea == 0u;
+    let zb = eb == 0u;
+    let top = max(ea, eb);
+    let low = min(top, min(select(ea, 255u, za), select(eb, 255u, zb)));
+    if top == 255u || top - low > 6u || (za && (a & 0x7FFFFFu) != 0u) || (zb && (b & 0x7FFFFFu) != 0u)
+        || abs(n) > 0xFFFFFli || d > 0xFFFFFli { return UNDECIDED; }
+    let ma = i32(select(((a & 0x7FFFFFu) | 0x800000u) << (ea - low), 0u, za));
+    let mb = i32(select(((b & 0x7FFFFFu) | 0x800000u) << (eb - low), 0u, zb));
+    let mq = (q & 0x7FFFFFu) | 0x800000u;
+    let sh = i32(low) - i32(eq) + i32(min(cw(size), 10u)) + 4;
+    // The rounding of the terms, as in `project_exact`. A sample may lie up
+    // to a native pixel off a sprite of any size, so leave more room.
+    if sh > 30 || f32(max(ma, mb)) * f32(abs(n) + d) >= f32(mq) * f32(d) * bitcast<f32>(u32(clamp(147 - sh, 1, 254)) << 23u) {
+        return UNDECIDED;
+    }
+    let sa = i64(select(ma, -ma, (a >> 31u) != 0u));
+    let sb = i64(select(mb, -mb, (b >> 31u) != 0u));
+    return ratio(sa * d + (sb - sa) * n, bitcast<u64>(d) * u64(mq), sh, true);
+}
+
 fn sprite_attr(k: i32, X: i32, Y: i32) -> Attr {
     let x0 = vx(0u) * k;
     let y0 = vy(0u) * k;
@@ -830,6 +863,15 @@ fn sprite_attr(k: i32, X: i32, Y: i32) -> Attr {
             a.v = lerp(vv(0u), vv(1u), ny, dy);
         }
     } else {
+        let u = sprite_exact(vs(0u), vs(1u), nx, dx, 4u);
+        let v = sprite_exact(vt(0u), vt(1u), ny, dy, 5u);
+        if u != UNDECIDED && v != UNDECIDED {
+            a.projected = true;
+            a.q = f32to64(vq(0u));
+            a.u = u;
+            a.v = v;
+            return a;
+        }
         a.s = f32to64(vs(0u));
         a.q = f32to64(vq(0u));
         a.t = f32to64(vt(0u));
@@ -910,8 +952,124 @@ fn tri_w(k: i32, X: i32, Y: i32) -> W3 {
     return W3(w0, w1, area-w0-w1, area);
 }
 
+// n / d for a quotient below 2^32 and d below 2^31. GPUs divide 64-bit
+// integers bit by bit in software; two binary32 estimates and their exact
+// remainders give the same quotient. The first is off by less than 2^11,
+// the second by at most one.
+fn quot(n: i64, d: i32) -> u32 {
+    let fd = f32(d);
+    var q = u32(min(f32(n) / fd, 4294967040.0));
+    var r = n - bitcast<i64>(u64(q) * u64(u32(d)));
+    let e = i32(floor(f32(r) / fd));
+    q += bitcast<u32>(e);
+    r -= i64(e) * i64(d);
+    if r < 0li {
+        q -= 1u;
+    } else if r >= i64(d) {
+        q += 1u;
+    }
+    return q;
+}
+
 fn sum3(w: W3, a: i64, b: i64, c: i64) -> i64 {
-    return divf(w.w0 * a + w.w1 * b + w.w2 * c, w.area);
+    let n = w.w0 * a + w.w1 * b + w.w2 * c;
+    if n >= 0li && w.area <= 2147483647li && (n >> 32u) < w.area {
+        return u2i(quot(n, i32(w.area)));
+    }
+    return divf(n, w.area);
+}
+
+// floor(n / d * 2^sh) for a ratio within +-2^18; UNDECIDED where rounding
+// in the reference's binary64 steps might tell (or the operands are too
+// large). n and d are exact, so the remainder shows how far the true ratio
+// is from a whole number: the reference is within 2^-27 of it (`project_exact`
+// bounds the cancellation), the guard is 2^-26. `whole`: the reference has
+// no rounding error when the ratio is a whole number.
+const UNDECIDED: i32 = -0x7FFFFFFF;
+
+fn ratio(n: i64, d0: u64, sh: i32, whole: bool) -> i32 {
+    if sh < -30 || sh > 60 { return UNDECIDED; }
+    let neg = n < 0li;
+    var m = bitcast<u64>(abs(n));
+    let est = f32(m) / f32(d0) * bitcast<f32>(u32(sh + 127) << 23u);
+    var d = d0;
+    if sh >= 0 {
+        // Only the low 64 bits matter: the remainder itself is small.
+        m = m << u32(sh);
+    } else {
+        d = d << u32(-sh);
+        if (d >> u32(-sh)) != d0 { return UNDECIDED; }
+    }
+    if est >= 262144.0 || d >= 0x4000000000000000lu || d == 0lu { return UNDECIDED; }
+    var q = i32(est);
+    let den = bitcast<i64>(d);
+    var r = bitcast<i64>(m - u64(u32(q)) * d);
+    if r < 0li {
+        q -= 1;
+        r += den;
+    } else if r >= den {
+        q += 1;
+        r -= den;
+    }
+    if r == 0li {
+        return select(UNDECIDED, select(q, -q, neg), whole);
+    }
+    if f32(min(r, den - r)) < f32(den) * 0.00000001490116119384765625 { return UNDECIDED; }
+    return select(q, -q - 1, neg);
+}
+
+// Perspective texture position of a covered sample. The area cancels in
+// (S / area) / (Q / area), so the position is a ratio of two sums of
+// weight times mantissa: whole numbers, exact in 64 bits when the
+// exponents of an attribute lie close together. z = 0: not decided here.
+fn project_exact(w: W3) -> vec3<i32> {
+    if w.area > 1073741824li || w.w0 < 0li || w.w1 < 0li || w.w2 < 0li { return vec3<i32>(0); }
+    let a = vec3<u32>(vs(0u), vt(0u), vq(0u));
+    let b = vec3<u32>(vs(1u), vt(1u), vq(1u));
+    let c = vec3<u32>(vs(2u), vt(2u), vq(2u));
+    let man = vec3<u32>(0x7FFFFFu);
+    let hid = vec3<u32>(0x800000u);
+    let zero = vec3<u32>(0u);
+    let ea = (a >> vec3<u32>(23u)) & vec3<u32>(255u);
+    let eb = (b >> vec3<u32>(23u)) & vec3<u32>(255u);
+    let ec = (c >> vec3<u32>(23u)) & vec3<u32>(255u);
+    // Zeros (and subnormal numbers, which are sent back below) have no
+    // exponent. S and T may be zero or negative, Q is positive.
+    let za = ea == zero;
+    let zb = eb == zero;
+    let zc = ec == zero;
+    let none = vec3<u32>(255u);
+    let top = max(ea, max(eb, ec));
+    let low = min(top, min(select(ea, none, za), min(select(eb, none, zb), select(ec, none, zc))));
+    // Mantissas grow by at most six bits: a sum stays below 2^61.
+    if any(top == none) || any(top - low > vec3<u32>(6u))
+        || any((za & ((a & man) != zero)) | (zb & ((b & man) != zero)) | (zc & ((c & man) != zero)))
+        || za.z || zb.z || zc.z || ((a.z | b.z | c.z) >> 31u) != 0u { return vec3<i32>(0); }
+    let ma = vec3<i32>(select(((a & man) | hid) << (ea - low), zero, za));
+    let mb = vec3<i32>(select(((b & man) | hid) << (eb - low), zero, zb));
+    let mc = vec3<i32>(select(((c & man) | hid) << (ec - low), zero, zc));
+    let sa = select(ma, -ma, a >= vec3<u32>(0x80000000u));
+    let sb = select(mb, -mb, b >= vec3<u32>(0x80000000u));
+    let sc = select(mc, -mc, c >= vec3<u32>(0x80000000u));
+    let s = i64(sa.x) * w.w0 + i64(sb.x) * w.w1 + i64(sc.x) * w.w2;
+    let t = i64(sa.y) * w.w0 + i64(sb.y) * w.w1 + i64(sc.y) * w.w2;
+    let q = bitcast<u64>(i64(ma.z) * w.w0 + i64(mb.z) * w.w1 + i64(mc.z) * w.w2);
+    let shift = vec2<i32>(low.xy) - i32(low.z) + vec2<i32>(i32(min(cw(4u), 10u)), i32(min(cw(5u), 10u))) + 4;
+    // The reference adds rounded products. With both signs in play its error
+    // follows the size of the terms, not of the sum: keep that below 2^24.
+    let size = vec2<f32>(max(ma.xy, max(mb.xy, mc.xy))) * (f32(w.area) / f32(q));
+    let limit = vec2<f32>(16777216.0) * vec2<f32>(bitcast<f32>(u32(clamp(127 - shift.x, 1, 254)) << 23u),
+        bitcast<f32>(u32(clamp(127 - shift.y, 1, 254)) << 23u));
+    if any(size >= limit) { return vec3<i32>(0); }
+    // One Q for all, and products and sums below 2^53 (in units of the
+    // lowest mantissa bit in use): every binary64 step of a whole position
+    // is exact.
+    let bits = ma | mb | mc;
+    let used = vec3<f32>(bits >> countTrailingZeros(vec3<u32>(bits))) * f32(w.area);
+    let flat = a.z == b.z && b.z == c.z && used.z < 4503599627370496.0;
+    let u = ratio(s, q, shift.x, bits.x == 0 || (flat && used.x < 4503599627370496.0));
+    let v = ratio(t, q, shift.y, bits.y == 0 || (flat && used.y < 4503599627370496.0));
+    return vec3<i32>(u, v, select(0, 1, u != UNDECIDED && v != UNDECIDED));
 }
 
 fn fl3(w: W3, s0: u32, s1: u32, s2: u32) -> u64 {
@@ -952,7 +1110,11 @@ fn tri_attr(w: W3) -> Attr {
         let c2 = vcol(2u);
         // For covered pixels the sum is bounded by area * 255.
         if covered && w.area <= 8421504li {
-            a.c = (c0 * i32(w.w0) + c1 * i32(w.w1) + c2 * i32(w.w2)) / i32(w.area);
+            let sum = c0 * i32(w.w0) + c1 * i32(w.w1) + c2 * i32(w.w2);
+            let den = vec4<i32>(i32(w.area));
+            let q = vec4<i32>(vec4<f32>(sum) / vec4<f32>(den));
+            let rest = sum - q * den;
+            a.c = q + select(vec4<i32>(0), vec4<i32>(1), rest >= den) - select(vec4<i32>(0), vec4<i32>(1), rest < vec4<i32>(0));
         } else {
             a.c = vec4<i32>(i32(sum3(w, i64(c0.x), i64(c1.x), i64(c2.x))), i32(sum3(w, i64(c0.y), i64(c1.y), i64(c2.y))),
             i32(sum3(w, i64(c0.z), i64(c1.z), i64(c2.z))), i32(sum3(w, i64(c0.w), i64(c1.w), i64(c2.w))));
@@ -971,7 +1133,8 @@ fn tri_attr(w: W3) -> Attr {
             a.v = i32(sum3(w, i64(vv(0u)), i64(vv(1u)), i64(vv(2u))));
         } else {
             let fixed_lod = (pw(37u) & 8u) != 0u || cw(16u) != 0u || (cw(18u) == (cw(19u) & 1u) && (cw(19u) & 6u) == 0u);
-            let scaled = project_triangle(w);
+            var scaled = project_exact(w);
+            if scaled.z == 0 { scaled = project_triangle(w); }
             if scaled.z != 0 {
                 a.projected = true;
                 if !fixed_lod { a.q = fl3(w, vq(0u), vq(1u), vq(2u)); }
@@ -1089,16 +1252,29 @@ fn rect_axis(pos:i32, k:i32, origin:i32, end:i32, uv:i32, limit:i32, anchor:bool
 // its native pixel). The compute kernels fill; the hardware pass draws the
 // native geometry as its own pass instead (see `native_fill`).
 fn raster(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) {
+    if covers(pi, X, Y, native, rect, fill) {
+        paint(X, Y, native, rect, fill);
+    }
+}
+
+// What `covers` found, for `paint`: a triangle's weights at the sample,
+// a rectangle's sample position.
+var<private> g_w: W3;
+var<private> g_pos: vec2<i32>;
+
+// The cheap half of `raster`: selects the primitive and tells whether it
+// may touch the sample. Exact for triangles and rectangles; `paint` tests
+// the coverage of points, lines and sprites itself.
+fn covers(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) -> bool {
     P = pi * PW;
     let lo = pw(38u);
     let hi = pw(39u);
     if native.x < (lo & 65535u) || native.y < (lo >> 16u)
         || native.x > (hi & 65535u) || native.y > (hi >> 16u) {
-        return;
+        return false;
     }
     C = pw(1u) * CW;
     let k = i32(g_k);
-    let kind = pw(0u);
     let x = i32(X);
     let y = i32(Y);
     if rect {
@@ -1111,9 +1287,40 @@ fn raster(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) {
             let nx = i32(native.x);
             let ny = i32(native.y);
             if !fill || k == 1 || nx < ceil16(min(vx(0u),vx(1u))) || nx >= ceil16(max(vx(0u),vx(1u)))
-                || ny < ceil16(min(vy(0u),vy(1u))) || ny >= ceil16(max(vy(0u),vy(1u))) { return; }
+                || ny < ceil16(min(vy(0u),vy(1u))) || ny >= ceil16(max(vy(0u),vy(1u))) { return false; }
             pos = vec2<i32>(nx * k, ny * k);
         }
+        g_pos = pos;
+        return true;
+    }
+    let kind = pw(0u);
+    if kind < 3u || kind == 6u { return true; }
+    let w = tri_w(k, x, y);
+    if tri_in(w.w0, 0u) && tri_in(w.w1, 1u) && tri_in(w.w2, 2u) {
+        g_w = w;
+        return true;
+    }
+    // F_SAMPLE_ONLY: stretching depth across a shared edge
+    // hides equal-depth overlays or applies a blend twice.
+    if !fill || k == 1 || (pw(3u) & 128u) != 0u { return false; }
+    // Outside the triangle at the sample position: the native
+    // pixel's own sample point is the 1x test point, and a pixel
+    // the 1x pass draws keeps all of its samples (clamped to the
+    // triangle's edges).
+    let wp = tri_w(k, i32(native.x) * k, i32(native.y) * k);
+    if !(tri_in(wp.w0, 0u) && tri_in(wp.w1, 1u) && tri_in(wp.w2, 2u)) { return false; }
+    g_w = tri_near(w);
+    return true;
+}
+
+// The costly half: draws the sample of the primitive `covers` selected.
+fn paint(X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) {
+    let k = i32(g_k);
+    let kind = pw(0u);
+    let x = i32(X);
+    let y = i32(Y);
+    if rect {
+        let pos = g_pos;
         var a: Attr;
         a.z = vz(1u);
         a.c = vcol(1u);
@@ -1141,19 +1348,7 @@ fn raster(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) {
             h = sprite(k, x, y, native, fill);
         }
         default: {
-            var w = tri_w(k, x, y);
-            if !(tri_in(w.w0, 0u) && tri_in(w.w1, 1u) && tri_in(w.w2, 2u)) {
-                // F_SAMPLE_ONLY: stretching depth across a shared edge
-                // hides equal-depth overlays or applies a blend twice.
-                if !fill || k == 1 || (pw(3u) & 128u) != 0u { return; }
-                // Outside the triangle at the sample position: the native
-                // pixel's own sample point is the 1x test point, and a pixel
-                // the 1x pass draws keeps all of its samples (clamped to the
-                // triangle's edges).
-                let wp = tri_w(k, i32(native.x) * k, i32(native.y) * k);
-                if !(tri_in(wp.w0, 0u) && tri_in(wp.w1, 1u) && tri_in(wp.w2, 2u)) { return; }
-                w = tri_near(w);
-            }
+            let w = g_w;
             let te = cw(34u);
             var z = 0u;
             // Depth has no consumer when disabled, or when the test
@@ -1283,7 +1478,14 @@ fn setup(hi: bool, k: u32) {
 @compute @workgroup_size(64)
 fn draw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
     @builtin(local_invocation_index) li: u32) {
-    draw_group(wg.x + wg.y * nw.x, li, false, 0u);
+    draw_group(wg.x + wg.y * nw.x, li, false, false, 0u);
+}
+
+// For batches of large primitives.
+@compute @workgroup_size(64)
+fn broad(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
+    @builtin(local_invocation_index) li: u32) {
+    draw_group(wg.x + wg.y * nw.x, li, false, true, 0u);
 }
 
 // Keep the extra texture source and particle resolve out of normal draws.
@@ -1291,22 +1493,27 @@ fn draw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
 fn effect(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
     @builtin(local_invocation_index) li: u32) {
     g_snapshot = opw(8u) != 0u;
-    draw_group(wg.x + wg.y * nw.x, li, false, opw(9u));
+    draw_group(wg.x + wg.y * nw.x, li, false, false, opw(9u));
 }
 
 @compute @workgroup_size(64)
 fn rectangles(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
     @builtin(local_invocation_index) li: u32) {
-    draw_group(wg.x + wg.y * nw.x, li, true, 0u);
+    draw_group(wg.x + wg.y * nw.x, li, true, true, 0u);
 }
 
-fn draw_group(group:u32, li:u32, rect:bool, planes:u32) {
-    let k = opw(1u);
+fn draw_group(wg: u32, li: u32, rect: bool, step: bool, planes: u32) {
+    // Both resolutions in one dispatch: the native groups come first.
+    let pass_ = opw(2u);
+    let tiles = opw(3u);
+    let scaled = pass_ == 1u || (pass_ == 2u && wg >= tiles);
+    let k = select(1u, opw(1u), scaled);
+    let group = select(wg, wg - tiles, scaled && pass_ == 2u);
     let t = group / (k * k);
-    if t >= opw(3u) {
+    if t >= tiles {
         return;
     }
-    setup(opw(2u) != 0u, k);
+    setup(scaled, k);
     var ls = opw(0u);
     let width = opw(4u);
     var txy = opw(5u);
@@ -1338,6 +1545,10 @@ fn draw_group(group:u32, li:u32, rect:bool, planes:u32) {
         y = oy + (sub / k) * 8u + li / 8u;
         pixel = vec2<u32>(x, y) / k;
     }
+    // The native pixels the group touches.
+    let corner = vec2<u32>(ox + (sub % k) * 8u, oy + (sub / k) * 8u);
+    let first = corner / k;
+    let last = (corner + 7u) / k;
     var word = 0u;
     var before = 0u;
     if planes != 0u && ln != 0u {
@@ -1346,8 +1557,35 @@ fn draw_group(group:u32, li:u32, rect:bool, planes:u32) {
         word = addr32(cw(36u) * 32u, cw(37u), x, y, 0u);
         before = atomicLoad(&nat[word]);
     }
-    for (var i = 0u; i < ln; i++) {
-        raster(bins[ls + i], x, y, pixel, rect, true);
+    // The lanes of a group run in step. Large primitives (`step`) occupy
+    // most of them at once and share the reads of their record. With small
+    // ones that would cost the group one full paint for each primitive
+    // that touches any of its pixels: there, search 32 primitives with a
+    // cheap test and let every pixel then paint its own hits. Pixels are
+    // independent, and each sees its primitives in submission order.
+    if step {
+        for (var i = 0u; i < ln; i++) {
+            raster(bins[ls + i], x, y, pixel, rect, true);
+        }
+    } else {
+        for (var i = 0u; i < ln; i += 32u) {
+            let n = min(ln - i, 32u);
+            var hits = 0u;
+            for (var b = 0u; b < n; b++) {
+                let base = bins[ls + i + b] * PW;
+                let lo = prims[base + 38u];
+                let hi = prims[base + 39u];
+                // Off the whole group.
+                if first.x > (hi & 65535u) || first.y > (hi >> 16u)
+                    || last.x < (lo & 65535u) || last.y < (lo >> 16u) { continue; }
+                if covers(bins[ls + i + b], x, y, pixel, rect, true) { hits |= 1u << b; }
+            }
+            while hits != 0u {
+                let b = firstTrailingBit(hits);
+                hits &= hits - 1u;
+                raster(bins[ls + i + b], x, y, pixel, rect, true);
+            }
+        }
     }
     if planes != 0u && ln != 0u {
         let after = atomicLoad(&nat[word]);

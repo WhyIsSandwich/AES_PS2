@@ -19,8 +19,9 @@
 //! CLUT snapshot slot, so the primitives before and after a load in one
 //! batch each see their own palette.
 
-use crate::gs::prim::{DrawCtx, Prim, Strip, Vertex};
+use crate::gs::prim::{DrawCtx, Prim, Vertex, vertices_needed};
 use crate::gs::regs::*;
+use crate::gs::run::{Feed, RunStart};
 use crate::gs::tex::tex_log2;
 use crate::gs::transfer::{Transfer, XFER_HOST_TO_LOCAL};
 use crate::gs::{Gs, GsEvent};
@@ -79,6 +80,15 @@ const F_SMOOTH_3D: u32 = 64;
 const F_SAMPLE_ONLY: u32 = 128;
 const F_PROJECTED_MAG: u32 = 256;
 
+/// Resolutions a draw op covers (parameter word 2).
+const PASS_NATIVE: u32 = 0;
+const PASS_SCALED: u32 = 1;
+const PASS_BOTH: u32 = 2;
+
+/// Mean bounding box, in native pixels, from which a batch counts as one of
+/// large primitives (`Kernel::Broad`).
+const BROAD_AREA: u64 = 512;
+
 /// Q can carry an arbitrary projection scale. With one texture level and
 /// opposite min/mag filters, compare projected texel area with the scaled
 /// triangle before choosing the game's magnification filter.
@@ -103,6 +113,8 @@ pub enum Kernel {
     Upload,
     Copy,
     Expand,
+    /// `Draw` for batches of large primitives.
+    Broad,
 }
 
 /// One dispatch: kernel, 16 parameter words, workgroup count.
@@ -113,10 +125,23 @@ pub struct Op {
     pub groups: u32,
 }
 
-/// 512-bit set of 8 KiB pages.
+/// The parts of a word a storage mode touches (see [`Pages`]): bits 0-23,
+/// 24-27 and 28-31. A 24-bit frame or Z buffer leaves the upper byte alone,
+/// where games keep PSMT8H / PSMT4HL / PSMT4HH textures.
+fn word_parts(psm: u32) -> u32 {
+    match psm {
+        PSMCT24 | PSMZ24 => 1,
+        PSMT8H => 6,
+        PSMT4HL => 2,
+        PSMT4HH => 4,
+        _ => 7,
+    }
+}
+
+/// Set of 8 KiB pages (512 bits) for each of the three parts of a word.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pages {
-    w: [u64; 8],
+    w: [u64; 24],
     /// False only while every word is zero: `hits` and `add` skip a set
     /// that holds nothing without reading its words. Equality is the set
     /// itself, so a cleared set equals a fresh one.
@@ -134,11 +159,14 @@ impl Eq for Pages {}
 impl Pages {
     /// Every page (conservative: wrapping rectangles).
     pub fn full() -> Pages {
-        Pages { w: [!0; 8], any: true }
+        Pages { w: [!0; 24], any: true }
     }
-    pub fn set(&mut self, p: u32) {
+    /// Adds page `p`, the word parts `parts` of it.
+    pub fn set(&mut self, p: u32, parts: u32) {
         let p = p & 511;
-        self.w[(p >> 6) as usize] |= 1 << (p & 63);
+        for part in 0..3 {
+            self.w[(part * 8 + (p >> 6)) as usize] |= ((parts >> part & 1) as u64) << (p & 63);
+        }
         self.any = true;
     }
     pub fn hits(&self, o: &Pages) -> bool {
@@ -189,15 +217,16 @@ pub fn rect_pages(out: &mut Pages, bp: u32, bw: u32, psm: u32, x0: u32, y0: u32,
         }
         return;
     }
+    let parts = word_parts(psm);
     let ppr = (bw >> sh).max(1);
     let base = bp >> 5;
     let spill = bp & 31 != 0;
     for py in (y0 >> hp)..=(y1 >> hp) {
         for px in (x0 >> wp)..=(x1 >> wp) {
             let p = base + py * ppr + px;
-            out.set(p);
+            out.set(p, parts);
             if spill {
-                out.set(p + 1);
+                out.set(p + 1, parts);
             }
         }
     }
@@ -266,6 +295,37 @@ impl XferRec {
     }
 }
 
+/// The geometry run being unpacked (`GsEvent::RunStart` / `RunData`). Its
+/// events are always submitted together.
+struct Run {
+    feed: Feed,
+    needed: usize,
+    descs: u64,
+    nreg: u32,
+    /// Next descriptor.
+    reg: u32,
+    ctx: DrawCtx,
+    off: XyOffset,
+    /// Index of `ctx` in this submit once a primitive used it.
+    known: Option<u32>,
+}
+
+impl Run {
+    fn new(r: &RunStart) -> Run {
+        let (ctx, off) = r.context();
+        Run {
+            feed: r.feed,
+            needed: vertices_needed(r.feed.kind),
+            descs: r.descs,
+            nreg: r.nreg,
+            reg: 0,
+            ctx,
+            off,
+            known: None,
+        }
+    }
+}
+
 /// Per-submit output plus the state that carries between submits.
 pub struct Recorder {
     pub triangle_pass: bool,
@@ -284,6 +344,7 @@ pub struct Recorder {
     last_tex_pages: Pages,
     last_load: Option<(ClutLoad, Pages)>,
     xfer: Option<XferRec>,
+    run: Option<Run>,
     // Current batch.
     pre: Vec<PreOp>,
     batch: Vec<(u32, [i32; 4])>,
@@ -296,6 +357,8 @@ pub struct Recorder {
     /// Pages drawn at k x since their last native write (upload, copy of
     /// native data, expand): their sample planes differ.
     hi: Pages,
+    /// Field positions of the pictures copied into display buffers.
+    pub(super) phases: super::phase::Phases,
     // Binning scratch.
     count: Vec<u32>,
     fill: Vec<u32>,
@@ -422,6 +485,7 @@ impl Recorder {
             last_tex_pages: Pages::default(),
             last_load: None,
             xfer: None,
+            run: None,
             pre: Vec::new(),
             batch: Vec::new(),
             key: None,
@@ -430,6 +494,7 @@ impl Recorder {
             bf: Pages::default(),
             bz: Pages::default(),
             hi: Pages::default(),
+            phases: Default::default(),
             count: vec![0; TILES_SIDE * TILES_SIDE],
             fill: vec![0; TILES_SIDE * TILES_SIDE],
             touched: Vec::new(),
@@ -499,7 +564,8 @@ impl Recorder {
         }
         match e {
             GsEvent::Prim(p) => self.prim(p),
-            GsEvent::Strip(strip) => self.strip(strip),
+            GsEvent::RunStart(r) => self.run = Some(Run::new(r)),
+            GsEvent::RunData(d) => self.run_data(d.quads()),
             GsEvent::ClutLoad { tex0, texclut } => self.clut(tex0, texclut),
             GsEvent::Transfer {
                 bitbltbuf,
@@ -807,22 +873,27 @@ impl Recorder {
         let _ = self.record(p.kind, &p.v, &p.ctx, None);
     }
 
-    /// Records a PATH1 triangle-strip chunk: the context is decoded and
-    /// resolved once and reused for every drawing kick, and each kick
-    /// records straight from the expanded vertices (no `Prim` copies).
-    fn strip(&mut self, s: &Strip) {
-        let (dc, vertices, mut draws) = s.expand();
-        let mut ctx = None;
-        while draws != 0 {
-            let end = draws.trailing_zeros() as usize;
-            draws &= draws - 1;
-            let tri: &[Vertex; 3] = (&vertices[end - 2..=end])
-                .try_into()
-                .expect("a drawing kick spans three vertices");
-            if let Some(i) = self.record(PRIM_TRIANGLE_STRIP, tri, &dc, ctx) {
-                ctx = Some(i);
-            }
+    /// Unpacks the next quadwords of the open geometry run and records
+    /// the primitives they complete.
+    fn run_data(&mut self, data: &[[u32; 4]]) {
+        let Some(mut run) = self.run.take() else { return };
+        for q in data {
+            let d = (run.descs >> (4 * run.reg)) as u32 & 15;
+            run.reg = if run.reg + 1 == run.nreg { 0 } else { run.reg + 1 };
+            let (kind, n, off, ctx) = (run.feed.kind, run.needed, run.off, &run.ctx);
+            let known = &mut run.known;
+            run.feed.quad(d, q, |vq| {
+                let mut v = *vq;
+                for p in v.iter_mut().take(n) {
+                    p.x -= off.ofx as i32;
+                    p.y -= off.ofy as i32;
+                }
+                if let Some(i) = self.record(kind, &v, ctx, *known) {
+                    *known = Some(i);
+                }
+            });
         }
+        self.run = Some(run);
     }
 
     /// Records one primitive. `known` carries the context index when the
@@ -837,6 +908,7 @@ impl Recorder {
         dc: &DrawCtx,
         known: Option<u32>,
     ) -> Option<u32> {
+        self.phases.note(kind, verts, dc);
         // Triangle setup as the software renderer does it. A zero-area
         // triangle is dropped before anything is read about its pages.
         let mut v = *verts;
@@ -988,9 +1060,15 @@ impl Recorder {
         if area != 0 && narrow_edges(&v, self.k) {
             tl |= 16;
         }
-        if area != 0 && dc.attr.tme && !dc.attr.fst
-            && let Some(lod) = uniform_lod(&dc.tex1, &v)
-        {
+        // A sprite is flat as long as its two Q agree (any sample then has
+        // that Q); UV coordinates come with Q = 1.
+        let lod_of = match kind {
+            _ if !dc.attr.tme => None,
+            _ if dc.attr.fst => Some([Vertex { q: 1.0, ..Vertex::default() }; 3]),
+            PRIM_SPRITE => (v[0].q == v[1].q).then_some([v[0]; 3]),
+            _ => (area != 0).then_some(v),
+        };
+        if let Some(lod) = lod_of.and_then(|v| uniform_lod(&dc.tex1, &v)) {
             tl |= 8 | ((lod as u32) << 16);
         }
         w[37] = tl;
@@ -1383,7 +1461,12 @@ impl Recorder {
                 (extent * self.k as u64 + 16) * uv <= i32::MAX as u64
             }))
         }) { Kernel::Rect } else { Kernel::Draw };
-        let groups = ntiles;
+        // Large primitives cover most pixels of a tile at once, small ones
+        // only a few: each kind has its own way through the lists.
+        let covered: u64 = self.batch.iter()
+            .map(|(_, b)| ((b[2] - b[0] + 1) * (b[3] - b[1] + 1)) as u64).sum();
+        let broad = covered >= BROAD_AREA * self.batch.len() as u64;
+        let kernel = if kernel == Kernel::Draw && broad { Kernel::Broad } else { kernel };
         let (base, words) = self.feedback.filter(|_| self.batch.len() > 1).unwrap_or_default();
         // Dense alpha clouds with no Z or alpha writes: resolve the
         // lighting delta at native density, retaining the background
@@ -1401,19 +1484,22 @@ impl Recorder {
             });
         let planes = if cloud { self.k * self.k } else { 0 };
         let kernel = if cloud || words != 0 { Kernel::Effect } else { kernel };
-        self.ops.push(Op {
+        let mut op = |k: u32, pass: u32, groups: u32| self.ops.push(Op {
             kernel,
-            p: [tiles_base, 1, 0, ntiles, width, origin, count, base, words, planes, 0, 0, 0, 0, 0, 0],
+            p: [tiles_base, k, pass, ntiles, width, origin, count, base, words, planes, 0, 0, 0, 0, 0, 0],
             groups,
         });
-        if self.k > 1 && !cloud {
-            self.ops.push(Op {
-                kernel,
-                p: [
-                    tiles_base, self.k, 1, ntiles, width, origin, count, base, words, 0, 0, 0, 0, 0, 0, 0,
-                ],
-                groups: groups * self.k * self.k,
-            });
+        let kk = self.k * self.k;
+        if self.k == 1 || cloud {
+            op(1, PASS_NATIVE, ntiles);
+        } else if kernel == Kernel::Effect {
+            // Each resolution reads its own copy of the picture before it.
+            op(1, PASS_NATIVE, ntiles);
+            op(self.k, PASS_SCALED, ntiles * kk);
+        } else {
+            // The two resolutions live in different buffers. In one
+            // dispatch the GPU works on both at once, without a barrier.
+            op(self.k, PASS_BOTH, ntiles * (1 + kk));
         }
     }
 }
@@ -1433,7 +1519,7 @@ fn texture_footprint_tracks_context_and_submit_boundaries() {
     assert_eq!(r.ctx_index(&ctx), 0);
     assert_eq!(r.ctx_index(&ctx), 0);
     let mut mip = Pages::default();
-    mip.set(96);
+    mip.set(96, 7);
     assert!(r.last_tex_pages.hits(&mip));
     ctx.mip[1].0 = 120 * 32;
     assert_eq!(r.ctx_index(&ctx), 1);
@@ -1539,10 +1625,14 @@ fn rect_pages_shifts_match_the_page_size_reference() {
                     let mut pg = Pages::default();
                     rect_pages(&mut pg, bp, bw, psm, x0, y0, x1, y1);
                     let want = reference(bp, bw, psm, x0, y0, x1, y1);
-                    assert_eq!(
-                        pg.w, want,
-                        "psm {psm:#x} bp {bp} bw {bw} rect {x0},{y0}..={x1},{y1}"
-                    );
+                    // A wrapping rectangle stands for every page and part.
+                    let parts = match psm { _ if x1 >= 2048 || y1 >= 2048 => 7, PSMCT24 => 1, PSMT4HL => 2, _ => 7 };
+                    for part in 0..3 {
+                        assert_eq!(
+                            pg.w[part * 8..part * 8 + 8], if parts >> part & 1 != 0 { want } else { [0; 8] },
+                            "psm {psm:#x} part {part} bp {bp} bw {bw} rect {x0},{y0}..={x1},{y1}"
+                        );
+                    }
                     assert_eq!(pg.hits(&Pages::full()), want != [0; 8]);
                 }
             }
@@ -1556,12 +1646,12 @@ fn pages_skip_empty_sets_and_compare_by_bits() {
     let full = Pages::full();
     assert!(!a.hits(&Pages::default()) && !a.hits(&full));
     let mut b = Pages::default();
-    b.set(10);
+    b.set(10, 7);
     assert!(!a.hits(&b));
     a.add(&b);
     assert!(a.hits(&b) && a.hits(&full));
     let mut m = Pages::default();
-    m.set(400);
+    m.set(400, 7);
     a.add(&m);
     assert!(a.hits(&m));
     a.remove(&m);
@@ -1572,13 +1662,13 @@ fn pages_skip_empty_sets_and_compare_by_bits() {
     let mut c = full;
     c.remove(&full);
     assert_eq!(c, Pages::default());
-    c.set(511);
+    c.set(511, 7);
     assert!(c.hits(&full));
     let mut d = Pages::default();
-    d.set(511);
+    d.set(511, 7);
     assert_eq!(c, d);
     let mut e = Pages::default();
-    e.set(1);
+    e.set(1, 7);
     assert!(!c.hits(&e) && !e.hits(&c));
 }
 
@@ -1692,7 +1782,7 @@ fn degenerate_and_culled_primitives_leave_the_batch_untouched() {
 }
 
 #[test]
-fn strip_events_record_the_same_as_their_expanded_primitives() {
+fn a_run_records_the_same_as_its_single_primitives() {
     for k in [1, 4] {
         let mut gs = Gs::new();
         gs.write_reg(SCISSOR_1, 639 << 16 | 447 << 48);
@@ -1703,38 +1793,95 @@ fn strip_events_record_the_same_as_their_expanded_primitives() {
         gs.write_reg(TEX1_1, 1 << 5 | 1 << 6);
         gs.write_reg(XYOFFSET_1, 16 | 32 << 32);
         gs.write_reg(PRIM, PRIM_TRIANGLE_STRIP as u64 | 1 << 3 | 1 << 4 | 1 << 8);
-        let mut strip = Strip::start(&gs);
-        for (i, v) in strip.vertices.iter_mut().enumerate() {
-            let n = i as i32;
-            *v = Vertex {
-                x: 0x100 + 200 * n - 400 * (n & 1),
-                y: 0x100 + 150 * n,
-                z: 10 + n as u32,
-                f: 0x40,
-                rgba: [0x10 + i as u8, 0x20, 0x30, 0x80],
-                s: 0.25 * n as f32,
-                t: 0.5,
-                q: 1.0,
-                u: 16 * n as u32,
-                v: 32,
-            };
-        }
-        strip.vertices[3].x += 500;
-        strip.vertices[4].y += 300;
-        strip.draws = 0b111_1100;
+        gs.local_draw = false;
+        gs.events = Some(Vec::new());
+        // Quadwords of nine ST, RGBAQ, XYZF2 records with one ADC kick.
+        let data: Vec<[u32; 4]> = (0..9u32).flat_map(|n| [
+            [(0.25 * n as f32).to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits(), 0],
+            [0x10 + n, 0x20, 0x30, 0x80],
+            [0x1000 + 200 * n - 400 * (n & 1), 0x1000 + 150 * n, (10 + n) << 4, 0x40 << 4 | u32::from(n == 5) << 15],
+        ]).collect();
+        let (used, _) = crate::gs::run::take(&mut gs, 0x412, 3, 0, &data).unwrap();
+        assert_eq!(used, data.len());
+        let run = gs.events.take().unwrap();
+        let single = crate::gs::run::expand(&run);
         let mut a = Recorder::new();
         a.begin(k);
-        a.event(&GsEvent::Strip(strip));
+        run.iter().for_each(|e| a.event(e));
         a.end();
         let mut b = Recorder::new();
         b.begin(k);
-        strip.for_each(|p| b.event(&GsEvent::Prim(*p)));
+        single.iter().for_each(|e| b.event(e));
         b.end();
-        assert_eq!(a.stat_prims, 5);
+        assert_eq!((single.len(), a.stat_prims), (6, 6));
         assert_eq!((a.stat_batches, a.stat_prims), (b.stat_batches, b.stat_prims));
         assert_eq!(a.prims, b.prims);
         assert_eq!(a.ctxs, b.ctxs);
         assert_eq!(a.stream, b.stream);
         assert_eq!(format!("{:?}", a.ops), format!("{:?}", b.ops));
+    }
+}
+
+/// Final Fantasy X keeps its textures in the upper byte of its 24-bit
+/// frame and Z buffers. They neither split the batch nor count as drawn at
+/// k x, and uploading them leaves the picture below what it was.
+#[test]
+fn upper_byte_textures_are_apart_from_the_24_bit_buffers_below() {
+    for (psm, other) in [(PSMT8H, None), (PSMT4HL, Some(PSMT4HH)), (PSMT4HH, Some(PSMT4HL))] {
+        let mut g = Gs::new();
+        g.events = Some(Vec::new());
+        g.write_reg(FRAME_1, 1 << 16 | (PSMCT24 as u64) << 24);
+        g.write_reg(ZBUF_1, 2 | 1 << 24);
+        g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+        g.write_reg(TEST_1, 1 << 16 | 1 << 17);
+        let tex = |bp: u64, psm: u32| bp | 1 << 14 | (psm as u64) << 20 | 6 << 26 | 6 << 30 | 1 << 35;
+        let draw = |g: &mut Gs, tex0: Option<u64>| {
+            if let Some(t) = tex0 { g.write_reg(TEX0_1, t); }
+            g.write_reg(PRIM, PRIM_TRIANGLE as u64 | (tex0.is_some() as u64) << 4 | 1 << 8);
+            for (x, y) in [(0u64, 0u64), (60, 4), (8, 60)] {
+                g.write_reg(UV, x * 16 | (y * 16) << 16);
+                g.write_reg(XYZ2, x * 16 | (y * 16) << 16 | 5 << 32);
+            }
+        };
+        let upload = |g: &mut Gs, bp: u64| {
+            g.write_reg(BITBLTBUF, bp << 32 | 1 << 48 | (psm as u64) << 56);
+            g.write_reg(TRXPOS, 0);
+            g.write_reg(TRXREG, 64 | 64 << 32);
+            g.write_reg(TRXDIR, 0);
+            for _ in 0..64 * 64 * psm_bits(psm) / 64 { g.write_reg(HWREG, 0x0123_4567_89AB_CDEF); }
+        };
+        draw(&mut g, None);
+        for bp in [0, 64] {
+            upload(&mut g, bp);
+            draw(&mut g, Some(tex(bp, psm)));
+            draw(&mut g, None);
+        }
+        let mut rec = Recorder::new();
+        rec.begin(4);
+        for e in g.events.replace(Vec::new()).unwrap() { rec.event(&e); }
+        rec.end();
+        assert_eq!((rec.stat_prims, rec.stat_batches), (5, 1), "{psm:#x}");
+        let native = |rec: &Recorder, n: usize| rec.prims[n * PW + 3] & F_NATIVE_TEX != 0;
+        assert!(native(&rec, 1) && native(&rec, 3), "{psm:#x}: uploads hold native texels");
+
+        // The buffers below still hold k x samples, and a mode whose bits
+        // nobody uploaded is native as it always was.
+        g.write_reg(FRAME_1, 8 | 1 << 16 | (PSMCT24 as u64) << 24);
+        g.write_reg(ZBUF_1, 10 | 1 << 24);
+        for t in [PSMCT24, PSMCT32] { draw(&mut g, Some(tex(0, t))); }
+        if let Some(o) = other { draw(&mut g, Some(tex(0, o))); }
+        // A 32-bit frame covers the upper byte as well.
+        g.write_reg(FRAME_1, 1 << 16);
+        draw(&mut g, None);
+        g.write_reg(FRAME_1, 8 | 1 << 16);
+        draw(&mut g, Some(tex(0, psm)));
+        rec.begin(4);
+        for e in g.events.replace(Vec::new()).unwrap() { rec.event(&e); }
+        rec.end();
+        let last = rec.stat_prims as usize - 1;
+        assert!(!native(&rec, 0) && !native(&rec, 1), "{psm:#x}: the frame below is upscaled");
+        if other.is_some() { assert!(native(&rec, 2)); }
+        assert!(!native(&rec, last), "{psm:#x}: drawn over in 32 bits");
+        assert!(rec.stat_batches >= 3);
     }
 }
