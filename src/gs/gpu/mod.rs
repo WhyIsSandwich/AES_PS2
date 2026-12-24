@@ -41,7 +41,7 @@ mod record;
 mod tests;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::swizzle::{MEM_SIZE, PAGE4, PAGE8, PAGE16, PAGE16S, PAGE32};
@@ -86,6 +86,8 @@ const STORAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
 /// Device, queue, the kernels and the swizzle tables (one per process;
 /// no emulated state lives here).
 pub struct Core {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub name: String,
@@ -157,6 +159,14 @@ pub fn forced_software() -> bool {
 
 fn core() -> Result<Arc<Core>, String> {
     CORE.get_or_init(|| Core::new().map(Arc::new)).clone()
+}
+
+/// Creates a window surface for the same device used by the GS renderer.
+pub fn create_window_surface<W: wgpu::DisplayAndWindowHandle + 'static>(
+    window: Arc<W>,
+) -> Result<wgpu::Surface<'static>, String> {
+    let core = core()?;
+    core.instance.create_surface(window).map_err(|e| format!("GPU window surface: {e}"))
 }
 
 fn swizzle_tables() -> Vec<u32> {
@@ -387,6 +397,8 @@ impl Core {
             return Err(format!("GPU kernels: {e}"));
         }
         Ok(Core {
+            instance: inst,
+            adapter,
             device,
             queue,
             name: format!("{} ({:?})", info.name, info.backend),
@@ -495,8 +507,140 @@ struct Pending {
     mapped: Arc<AtomicBool>,
 }
 
+const DIRECT_OUTPUT_SRC: &str = r#"
+struct Dims { image_w: u32, image_h: u32, surface_w: u32, surface_h: u32, srgb: u32 };
+@group(0) @binding(0) var<storage, read> pixels: array<u32>;
+@group(0) @binding(1) var<uniform> dims: Dims;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    return vec4<f32>(p[i], 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let x = min(u32(pos.x * f32(dims.image_w) / f32(dims.surface_w)), dims.image_w - 1u);
+    let y = min(u32(pos.y * f32(dims.image_h) / f32(dims.surface_h)), dims.image_h - 1u);
+    let c = pixels[y * dims.image_w + x];
+    let rgb = vec3<f32>(f32((c >> 16u) & 255u), f32((c >> 8u) & 255u), f32(c & 255u)) / 255.0;
+    if dims.srgb != 0u {
+        let linear = select(rgb / 12.92, pow((rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), rgb > vec3<f32>(0.04045));
+        return vec4<f32>(linear, 1.0);
+    }
+    return vec4<f32>(rgb, 1.0);
+}
+"#;
+
+struct DirectOutput {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    dims: wgpu::Buffer,
+    surface_srgb: bool,
+}
+
+impl DirectOutput {
+    fn new(core: &Core, surface: wgpu::Surface<'static>, width: u32, height: u32) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err("GPU window surface has zero size".into());
+        }
+        let caps = surface.get_capabilities(&core.adapter);
+        let Some(mut config) = surface.get_default_config(&core.adapter, width, height) else {
+            return Err("GPU adapter cannot present to this window".into());
+        };
+        config.present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        surface.configure(&core.device, &config);
+        let layout = core.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("GS direct output"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let shader = core.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("GS direct output"), source: wgpu::ShaderSource::Wgsl(DIRECT_OUTPUT_SRC.into()),
+        });
+        let pipeline_layout = core.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("GS direct output"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
+        });
+        let pipeline = core.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("GS direct output"), layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs"), targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: None, write_mask: wgpu::ColorWrites::ALL })], compilation_options: Default::default() }),
+            primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
+        });
+        let dims = core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("GS direct output dimensions"), size: 20,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        let surface_srgb = config.format.is_srgb();
+        Ok(Self { surface, config, layout, pipeline, dims, surface_srgb })
+    }
+
+    fn resize(&mut self, core: &Core, width: u32, height: u32) {
+        if width == 0 || height == 0 || (width, height) == (self.config.width, self.config.height) { return; }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&core.device, &self.config);
+    }
+
+    fn encode(&self, core: &Core, enc: &mut wgpu::CommandEncoder, pixels: &wgpu::Buffer, w: u32, h: u32) -> Result<Option<wgpu::SurfaceTexture>, String> {
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(None),
+            other => return Err(format!("GPU window surface: {other:?}")),
+        };
+        core.queue.write_buffer(&self.dims, 0, &bytemuck_dims(w, h, self.config.width, self.config.height, self.surface_srgb));
+        let bind = core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("GS direct output"), layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: pixels.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.dims.as_entire_binding() },
+            ],
+        });
+        let view = frame.texture.create_view(&Default::default());
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("GS direct output"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        Ok(Some(frame))
+    }
+}
+
+fn bytemuck_dims(iw: u32, ih: u32, sw: u32, sh: u32, srgb: bool) -> [u8; 20] {
+    let mut bytes = [0; 20];
+    for (i, value) in [iw, ih, sw, sh, u32::from(srgb)].into_iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
 /// One machine's GS on the GPU.
 pub struct GsGpu {
+    pub(crate) measure_waits: bool,
+    readback_poll_ns: AtomicU64,
+    scanout_poll_ns: u64,
+
     core: Arc<Core>,
     k: u32,
     nat: wgpu::Buffer,
@@ -519,6 +663,7 @@ pub struct GsGpu {
     pbind: Option<[wgpu::BindGroup; 2]>,
     pending: VecDeque<Pending>,
     spare: Vec<(wgpu::Buffer, u64)>,
+    direct_output: Option<DirectOutput>,
     rb_native: wgpu::Buffer,
     rb_clut: wgpu::Buffer,
     clut_tmp: wgpu::Buffer,
@@ -575,6 +720,9 @@ impl GsGpu {
         let clut_tmp = mk(2048, STORAGE, "gs clut carry");
         let mut g = GsGpu {
             core: core.clone(),
+            measure_waits: false,
+            readback_poll_ns: AtomicU64::new(0),
+            scanout_poll_ns: 0,
             k: 1,
             nat,
             him,
@@ -595,6 +743,7 @@ impl GsGpu {
             pbind: None,
             pending: VecDeque::new(),
             spare: Vec::new(),
+            direct_output: None,
             rb_native,
             rb_clut,
             clut_tmp,
@@ -604,6 +753,28 @@ impl GsGpu {
         ensure(dev, &mut g.cluts, 2048, STORAGE, "gs cluts");
         // Power-on: memory and CLUT zero (buffers are zeroed on creation).
         Ok(g)
+    }
+
+    /// Enable direct presentation to a window surface. The normal path
+    /// still produces CPU pixels for headless callers.
+    pub fn set_direct_surface(
+        &mut self,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.direct_output = Some(DirectOutput::new(&self.core, surface, width, height)?);
+        Ok(())
+    }
+
+    pub fn direct_surface(&self) -> bool {
+        self.direct_output.is_some()
+    }
+
+    pub fn resize_direct_surface(&mut self, width: u32, height: u32) {
+        if let Some(output) = &mut self.direct_output {
+            output.resize(&self.core, width, height);
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -912,7 +1083,11 @@ impl GsGpu {
         self.core.queue.submit([enc.finish()]);
         let slice = dst.slice(..size);
         slice.map_async(wgpu::MapMode::Read, |_| {});
+        let start = self.measure_waits.then(std::time::Instant::now);
         let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+        if let Some(start) = start {
+            self.readback_poll_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let out = slice
             .get_mapped_range()
             .map(|v| v.to_vec())
@@ -1171,6 +1346,19 @@ impl GsGpu {
             cur = 1 - cur;
         }
         let size = (ow * oh) as u64 * 4;
+        if let Some(output) = self.direct_output.as_mut() {
+            let frame = match output.encode(&self.core, &mut enc, buf(&self.pics[cur]), ow as u32, oh as u32) {
+                Ok(frame) => frame,
+                Err(e) => {
+                    let mut error = self.core.error.lock().unwrap_or_else(|p| p.into_inner());
+                    if error.is_none() { *error = Some(e); }
+                    return false;
+                }
+            };
+            self.core.queue.submit([enc.finish()]);
+            if let Some(frame) = frame { self.core.queue.present(frame); }
+            return true;
+        }
         let rb = match self.spare.iter().position(|s| s.1 >= size) {
             Some(i) => self.spare.swap_remove(i).0,
             None => dev.create_buffer(&wgpu::BufferDescriptor {
@@ -1218,7 +1406,8 @@ impl GsGpu {
     /// The oldest picture in flight (waits for the GPU); None when none.
     pub fn finish(&mut self) -> Option<Picture> {
         let p = self.pending.pop_front()?;
-        let (pic, buf) = Self::read_scanout(&self.core.device, p);
+        let (pic, buf, poll_ns) = Self::read_scanout(&self.core.device, p, self.measure_waits);
+        self.scanout_poll_ns += poll_ns;
         self.recycle_buffer(buf);
         Some(pic)
     }
@@ -1230,19 +1419,32 @@ impl GsGpu {
         }
     }
 
-    // Only the staged copy and its submission fence leave the GS.
-    // The device handle is shared, all rendering state stays here.
-    pub(crate) fn pending_scanout(&mut self) -> Option<impl FnOnce() -> (Picture, wgpu::Buffer) + Send + 'static + use<>> {
-        let p = self.pending.pop_front()?;
-        let device = self.core.device.clone();
-        Some(move || Self::read_scanout(&device, p))
+    pub(crate) fn take_wait_polls(&mut self) -> (u64, u64) {
+        (
+            std::mem::take(self.readback_poll_ns.get_mut()),
+            std::mem::take(&mut self.scanout_poll_ns),
+        )
     }
 
-    fn read_scanout(device: &wgpu::Device, p: Pending) -> (Picture, wgpu::Buffer) {
+    // Only the staged copy and its submission fence leave the GS.
+    // The device handle is shared, all rendering state stays here.
+    pub(crate) fn pending_scanout(&mut self) -> Option<impl FnOnce() -> (Picture, wgpu::Buffer, u64) + Send + 'static + use<>> {
+        let p = self.pending.pop_front()?;
+        let device = self.core.device.clone();
+        let measure = self.measure_waits;
+        Some(move || Self::read_scanout(&device, p, measure))
+    }
+
+    fn read_scanout(device: &wgpu::Device, p: Pending, measure: bool) -> (Picture, wgpu::Buffer, u64) {
+        let mut poll_ns = 0;
         if !p.mapped.load(Ordering::Acquire) {
+            let start = measure.then(std::time::Instant::now);
             let _ = device.poll(wgpu::PollType::Wait {
                 submission_index: Some(p.submission), timeout: None,
             });
+            if let Some(start) = start {
+                poll_ns = start.elapsed().as_nanos() as u64;
+            }
         }
         let n = p.w * p.h;
         let mut px = SCANOUT.try_lock().map(|mut v|std::mem::take(&mut *v)).unwrap_or_default();
@@ -1267,7 +1469,7 @@ impl GsGpu {
             }
         }
         p.buf.unmap();
-        (Picture { pixels: Arc::new(px), w: p.w, h: p.h, k: p.k }, p.buf)
+        (Picture { pixels: Arc::new(px), w: p.w, h: p.h, k: p.k }, p.buf, poll_ns)
     }
 
     /// The newest finished picture without waiting (older finished ones

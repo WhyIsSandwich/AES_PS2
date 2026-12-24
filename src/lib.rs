@@ -51,7 +51,7 @@ pub mod vif;
 
 #[cfg(feature = "debug")]
 pub use machine::debug;
-pub use machine::{Profile, Ps2};
+pub use machine::{GpuWaitBreakdown, Profile, Ps2};
 
 #[cfg(test)]
 mod tests;

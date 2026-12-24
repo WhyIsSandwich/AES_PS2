@@ -9,7 +9,7 @@
 
 use std::time::Instant;
 
-use super::{RenderedPicture, Renderer};
+use super::{GpuWaitBreakdown, RenderedPicture, Renderer};
 use crate::gs::gpu::{Crtc, GsGpu, Picture, PresentOpts};
 use crate::gs::{Gs, GsEvent};
 
@@ -20,6 +20,7 @@ pub struct GpuRenderer {
     g: GsGpu,
     /// Nanoseconds spent waiting for the GPU since `take_waited`.
     waited: u64,
+    waits: GpuWaitBreakdown,
     /// A finished picture collected while making room in `present`.
     done: Option<Picture>,
     previous: Option<(Crtc, u16, bool)>,
@@ -51,10 +52,12 @@ fn shown(p: Picture) -> RenderedPicture {
 }
 
 impl GpuRenderer {
-    pub fn new(g: GsGpu) -> Self {
+    pub fn new(mut g: GsGpu) -> Self {
+        g.measure_waits = std::env::var_os("PS2PROF_GPU_WAITS").is_some();
         GpuRenderer {
             g,
             waited: 0,
+            waits: GpuWaitBreakdown::default(),
             done: None,
             previous: None,
         }
@@ -66,14 +69,28 @@ impl GpuRenderer {
         GsGpu::open().map(Self::new)
     }
 
+    pub fn open_with_surface(
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let mut renderer = Self::open()?;
+        renderer.g.set_direct_surface(surface, width, height)?;
+        Ok(renderer)
+    }
+
     pub fn gpu(&self) -> &GsGpu {
         &self.g
     }
 
-    fn wait<T>(&mut self, f: impl FnOnce(&mut GsGpu) -> T) -> T {
+    fn wait<T>(&mut self, bucket: fn(&mut GpuWaitBreakdown) -> &mut u64, f: impl FnOnce(&mut GsGpu) -> T) -> T {
         let t = Instant::now();
         let v = f(&mut self.g);
-        self.waited += t.elapsed().as_nanos() as u64;
+        let ns = t.elapsed().as_nanos() as u64;
+        self.waited += ns;
+        if self.g.measure_waits {
+            *bucket(&mut self.waits) += ns;
+        }
         v
     }
 }
@@ -102,11 +119,15 @@ impl Renderer for GpuRenderer {
 
     fn sync_to(&mut self, gs: &mut Gs) {
         timed!(crate::observe::Activity::Readback);
-        self.wait(|g| g.sync_to(gs));
+        self.wait(|w| &mut w.readback_mixed_ns, |g| g.sync_to(gs));
     }
 
     fn set_smooth_textures(&mut self, enabled: bool) {
         self.g.set_smooth_textures(enabled);
+    }
+
+    fn resize_surface(&mut self, width: u32, height: u32) {
+        self.g.resize_direct_surface(width, height);
     }
 
     fn set_scale(&mut self, k: u32) {
@@ -122,7 +143,7 @@ impl Renderer for GpuRenderer {
         // for the oldest picture itself).
         while self.g.in_flight() >= MAX_IN_FLIGHT {
             timed!(crate::observe::Activity::Scanout);
-            if let Some(p) = self.wait(|g| g.finish()) {
+            if let Some(p) = self.wait(|w| &mut w.queue_backpressure_ns, |g| g.finish()) {
                 self.done = Some(p);
             }
         }
@@ -142,7 +163,7 @@ impl Renderer for GpuRenderer {
         let mut last = self.done.take();
         while self.g.in_flight() > 0 {
             timed!(crate::observe::Activity::Scanout);
-            if let Some(p) = self.wait(|g| g.finish()) {
+            if let Some(p) = self.wait(|w| &mut w.scanout_mixed_ns, |g| g.finish()) {
                 last = Some(p);
             }
         }
@@ -155,6 +176,12 @@ impl Renderer for GpuRenderer {
 
     fn take_waited(&mut self) -> u64 {
         std::mem::take(&mut self.waited)
+    }
+
+    fn take_wait_breakdown(&mut self) -> GpuWaitBreakdown {
+        let mut waits = std::mem::take(&mut self.waits);
+        (waits.readback_poll_ns, waits.scanout_poll_ns) = self.g.take_wait_polls();
+        waits
     }
 
     fn report(&self) -> String {
@@ -181,7 +208,7 @@ impl GpuRenderer {
 
 }
 
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
 /// Reusable command buffers. Drawing comes in bursts: with two of them the
 /// machine waited for a GS worker that idles most of the field.
@@ -199,10 +226,11 @@ enum Command {
     Barrier,
 }
 enum Reply {
-    Complete(Batch, Option<RenderedPicture>, Option<String>),
+    Complete(Batch, Option<RenderedPicture>, Option<String>, u64),
     Idle(Box<GpuRenderer>),
 }
 struct Parallel {
+    measure_waits: bool,
     scale: u32,
     name: String,
     tx: SyncSender<Command>,
@@ -213,6 +241,7 @@ struct Parallel {
     picture: Option<RenderedPicture>,
     error: Option<String>,
     waited: u64,
+    waits: GpuWaitBreakdown,
 }
 
 pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
@@ -227,13 +256,14 @@ pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
     let (reply, rx) = sync_channel(BUFFERS + 1);
     // Keep completion in submission order, including barriers. The reader owns no
     // rendering state and can return a picture during GS preparation.
-    type Read = Box<dyn FnOnce() -> (Picture, wgpu::Buffer) + Send>;
+    type Read = Box<dyn FnOnce() -> (Picture, wgpu::Buffer, u64) + Send>;
     let (send, ready) = sync_channel::<(Reply, Option<Read>)>(BUFFERS + 1);
     let (recycle, spare) = sync_channel(2);
     let reader = std::thread::Builder::new().name("PS2 scanout".into()).spawn(move || {
         while let Ok((mut result, read)) = ready.recv() {
-            if let (Reply::Complete(_, pic, _), Some(read)) = (&mut result, read) {
-                let (frame, buffer) = read();
+            if let (Reply::Complete(_, pic, _, poll_ns), Some(read)) = (&mut result, read) {
+                let (frame, buffer, ns) = read();
+                *poll_ns = ns;
                 *pic = Some(shown(frame));
                 let _ = recycle.try_send(buffer);
             }
@@ -262,7 +292,7 @@ pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
                         g.g.pending_scanout().map(|f| Box::new(f) as Read)
                     });
                     g.take_waited();
-                    (Reply::Complete(batch, None, g.error()), read)
+                    (Reply::Complete(batch, None, g.error(), 0), read)
                 }
             };
             if send.send(result).is_err() { break; }
@@ -271,18 +301,24 @@ pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
     if worker.is_err() { return Box::new(gpu); }
     Box::new(Parallel {
         scale: gpu.g.scale(), name: gpu.name().to_owned(), tx, rx,
+        measure_waits: gpu.g.measure_waits,
+        waits: GpuWaitBreakdown::default(),
         waited: 0, picture: None, local: Some(Box::new(gpu)),
         free: (0..BUFFERS).map(|_| Vec::new()).collect(), presenting: false, error: None,
     })
 }
 
 impl Parallel {
-    fn collect(&mut self, block: bool) -> bool {
-        let result = if block {
+    fn collect(&mut self, bucket: Option<fn(&mut GpuWaitBreakdown) -> &mut u64>) -> bool {
+        let result = if let Some(bucket) = bucket {
             let start = Instant::now();
             timed!(crate::observe::Activity::WorkerWait);
             let ready = self.rx.recv().expect("GS worker stopped");
-            self.waited += start.elapsed().as_nanos() as u64;
+            let ns = start.elapsed().as_nanos() as u64;
+            self.waited += ns;
+            if self.measure_waits {
+                *bucket(&mut self.waits) += ns;
+            }
             ready
         } else {
             let Ok(ready) = self.rx.try_recv() else { return false };
@@ -290,7 +326,8 @@ impl Parallel {
         };
         match result {
             Reply::Idle(g) => self.local = Some(g),
-            Reply::Complete(batch, pic, error) => {
+            Reply::Complete(batch, pic, error, poll_ns) => {
+                self.waits.scanout_worker_poll_ns += poll_ns;
                 if batch.display.is_some() {
                     self.picture = pic;
                     self.presenting = false;
@@ -305,9 +342,15 @@ impl Parallel {
     fn enqueue(&mut self, events:&mut Vec<GsEvent>, display:Option<(Crtc,u16,PresentOpts)>) -> bool {
         while self.free.is_empty() {
             timed!(crate::observe::Activity::Queue);
-            self.collect(true);
+            self.collect(Some(|w| &mut w.queue_backpressure_ns));
         }
         if self.error().is_some() { return false; }
+        // Keep caller waits with the caller when handing the renderer back
+        // to the worker before the next machine profile drain.
+        if self.measure_waits && let Some(g) = self.local.as_mut() {
+            self.waited += g.take_waited();
+            self.waits += g.take_wait_breakdown();
+        }
         let show = display.is_some();
         let events = std::mem::replace(events,self.free.pop().unwrap());
         self.tx.send(Command::Submit(self.local.take(),Batch { events, display }))
@@ -316,7 +359,7 @@ impl Parallel {
         // latency, including during load.
         if show {
             timed!(crate::observe::Activity::Scanout);
-            while self.presenting { self.collect(true); }
+            while self.presenting { self.collect(Some(|w| &mut w.presentation_worker_mixed_ns)); }
             self.presenting = true;
         }
         true
@@ -325,8 +368,22 @@ impl Parallel {
     fn renderer(&mut self) -> &mut GpuRenderer {
         if self.local.is_none() {
             timed!(crate::observe::Activity::Barrier);
-            self.tx.send(Command::Barrier).expect("GS worker stopped");
-            while self.local.is_none() { self.collect(true); }
+            if self.measure_waits {
+                match self.tx.try_send(Command::Barrier) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(barrier)) => {
+                        let start = Instant::now();
+                        self.tx.send(barrier).expect("GS worker stopped");
+                        let ns = start.elapsed().as_nanos() as u64;
+                        self.waited += ns;
+                        self.waits.queue_backpressure_ns += ns;
+                    }
+                    Err(TrySendError::Disconnected(_)) => panic!("GS worker stopped"),
+                }
+            } else {
+                self.tx.send(Command::Barrier).expect("GS worker stopped");
+            }
+            while self.local.is_none() { self.collect(Some(|w| &mut w.barrier_worker_mixed_ns)); }
         }
         self.local.as_mut().unwrap()
     }
@@ -344,6 +401,9 @@ impl Renderer for Parallel {
     }
     fn set_smooth_textures(&mut self, enabled: bool) {
         self.renderer().set_smooth_textures(enabled);
+    }
+    fn resize_surface(&mut self, width: u32, height: u32) {
+        self.renderer().resize_surface(width, height);
     }
     fn actual_scale(&self) -> Option<u32> { Some(self.scale) }
     fn set_scale(&mut self, k: u32) {
@@ -368,7 +428,7 @@ impl Renderer for Parallel {
         self.renderer().present(gs, o)
     }
     fn take_picture(&mut self) -> Option<RenderedPicture> {
-        while self.collect(false) {}
+        while self.collect(None) {}
         self.picture.take().or_else(|| self.local.as_mut()?.take_picture())
     }
     fn finish(&mut self) -> Option<RenderedPicture> {
@@ -378,9 +438,35 @@ impl Renderer for Parallel {
     fn take_waited(&mut self) -> u64 {
         std::mem::take(&mut self.waited) + self.local.as_mut().map_or(0, |g| g.take_waited())
     }
+    fn take_wait_breakdown(&mut self) -> GpuWaitBreakdown {
+        let mut waits = std::mem::take(&mut self.waits);
+        if let Some(g) = &mut self.local {
+            waits += g.take_wait_breakdown();
+        }
+        waits
+    }
     fn report(&self) -> String {
         self.local.as_ref().map_or_else(|| format!("GPU renderer {} at {}x (worker owns renderer)\n", self.name, self.scale), |g| g.report())
     }
+}
+
+#[test]
+fn queued_readback_keeps_the_caller_wait() {
+    let mut gpu = match GpuRenderer::open() {
+        Ok(g) => g,
+        Err(e) if e.contains("adapter") || e.contains("64-bit") || e.contains("forced") => return,
+        Err(e) => panic!("{e}"),
+    };
+    gpu.g.measure_waits = true;
+    let mut renderer = with_worker(gpu);
+    renderer.sync_to(&mut Gs::new());
+    renderer.queue_batch(&mut Vec::new());
+
+    let waits = renderer.take_wait_breakdown();
+    assert_eq!(renderer.take_waited(), waits.readback_mixed_ns);
+    assert!(waits.readback_poll_ns > 0);
+    assert!(waits.readback_poll_ns <= waits.readback_mixed_ns);
+    let _ = renderer.finish();
 }
 
 #[test]

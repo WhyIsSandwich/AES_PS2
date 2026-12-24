@@ -126,6 +126,35 @@ const STATE_VERSION: u32 = 6;
 /// Savestates before manual SPU2 DMA timing. Version 5 also stored dirty lines.
 const STATE_VERSION_LINES: u32 = 5;
 
+/// Host time at GS synchronization boundaries, in nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuWaitBreakdown {
+    // Caller-side categories partition Profile::gpu_wait.
+    pub scanout_mixed_ns: u64,
+    pub readback_mixed_ns: u64,
+    pub queue_backpressure_ns: u64,
+    pub presentation_worker_mixed_ns: u64,
+    pub barrier_worker_mixed_ns: u64,
+    // Local device polls are nested inside the caller-side categories.
+    pub readback_poll_ns: u64,
+    pub scanout_poll_ns: u64,
+    // May overlap the caller-side measurements or another field.
+    pub scanout_worker_poll_ns: u64,
+}
+
+impl std::ops::AddAssign for GpuWaitBreakdown {
+    fn add_assign(&mut self, rhs: Self) {
+        self.scanout_mixed_ns += rhs.scanout_mixed_ns;
+        self.readback_mixed_ns += rhs.readback_mixed_ns;
+        self.queue_backpressure_ns += rhs.queue_backpressure_ns;
+        self.presentation_worker_mixed_ns += rhs.presentation_worker_mixed_ns;
+        self.barrier_worker_mixed_ns += rhs.barrier_worker_mixed_ns;
+        self.readback_poll_ns += rhs.readback_poll_ns;
+        self.scanout_poll_ns += rhs.scanout_poll_ns;
+        self.scanout_worker_poll_ns += rhs.scanout_worker_poll_ns;
+    }
+}
+
 /// Host time per block, for the front end's Auto resolution logic.
 /// Every field is nanoseconds except `frames`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -141,6 +170,7 @@ pub struct Profile {
     pub spu2: u64,
     pub ipu: u64,
     pub gpu_wait: u64,
+    pub gpu_wait_breakdown: GpuWaitBreakdown,
 }
 
 impl Profile {
@@ -208,6 +238,7 @@ pub trait Renderer: Send {
     /// Internal resolution 1..=8.
     fn set_scale(&mut self, _k: u32) {}
     fn set_smooth_textures(&mut self, _enabled: bool) {}
+    fn resize_surface(&mut self, _width: u32, _height: u32) {}
     /// Return the actual scale if device limits may reduce the request.
     fn actual_scale(&self) -> Option<u32> { None }
     /// Transfer a complete mid-field batch without presenting. Subsequent
@@ -238,6 +269,9 @@ pub trait Renderer: Send {
     /// Nanoseconds spent waiting for the device since the last call.
     fn take_waited(&mut self) -> u64 {
         0
+    }
+    fn take_wait_breakdown(&mut self) -> GpuWaitBreakdown {
+        GpuWaitBreakdown::default()
     }
     /// Lines for `Ps2::debug_report`.
     fn report(&self) -> String {
@@ -345,6 +379,7 @@ pub struct Ps2 {
     title: Option<String>,
     prof: Profile,
     detailed_profile: bool,
+    measure_gpu_waits: bool,
     /// Why the machine runs the way it does (a chosen BIOS that was
     /// missing / invalid, ...); empty when nothing to say.
     pub(crate) boot_note: String,
@@ -446,6 +481,7 @@ impl Ps2 {
             title: None,
             prof: Profile::default(),
             detailed_profile: true,
+            measure_gpu_waits: std::env::var_os("PS2PROF_GPU_WAITS").is_some(),
             boot_note: String::new(),
             bios_stem: None,
             #[cfg(target_arch = "x86_64")]
@@ -678,6 +714,47 @@ impl Ps2 {
         } else {
             self.detach();
             self.want_gpu = false;
+        }
+    }
+
+    /// Use a GPU window surface for scan-out, without producing a CPU
+    /// framebuffer for each field. The regular renderer API remains the
+    /// default for headless runs and picture verification.
+    #[cfg(feature = "host-gpu")]
+    pub fn set_renderer_gpu_surface(
+        &mut self,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.detach();
+        self.renderer = None;
+        self.want_gpu = true;
+        self.gpu_note.clear();
+        let renderer = match gpu::GpuRenderer::open_with_surface(surface, width, height) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                self.want_gpu = false;
+                self.gpu_note = error.clone();
+                return Err(error);
+            }
+        };
+        self.renderer = Some(gpu::with_worker(renderer));
+        self.attach();
+        if self.gpu_active() {
+            Ok(())
+        } else {
+            let error = self.gpu_note.clone();
+            self.renderer = None;
+            self.want_gpu = false;
+            Err(error)
+        }
+    }
+
+    #[cfg(feature = "host-gpu")]
+    pub fn resize_renderer_gpu_surface(&mut self, width: u32, height: u32) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.resize_surface(width, height);
         }
     }
 
@@ -922,7 +999,12 @@ impl Ps2 {
     }
 
     fn take_waited(&mut self) -> u64 {
-        let ns = self.renderer.as_mut().map_or(0, |r| r.take_waited());
+        let ns = self.renderer.as_mut().map_or(0, |r| {
+            if self.measure_gpu_waits {
+                self.prof.gpu_wait_breakdown += r.take_wait_breakdown();
+            }
+            r.take_waited()
+        });
         observe!(GpuWait { ns });
         ns
     }
