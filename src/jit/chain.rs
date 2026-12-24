@@ -8,6 +8,8 @@ pub(super) type Run = unsafe extern "win64" fn(*mut u128,*const Entry,*const usi
 // Additional data banks stable until the next hardware event. Pointers
 // belong to this chain call only. No direct writes into device registers.
 pub(super) struct Banks {
+    #[cfg(feature = "observe")]
+    pub exit: std::cell::Cell<crate::observe::ChainExit>,
     pub poll: *mut std::mem::MaybeUninit<[u128; 32]>,
     pub scratch:*mut u8,
     pub trace:bool,
@@ -52,16 +54,25 @@ pub(super) fn mode(m:&Access, index:usize) -> i32 {
 /// An operand whose page has no entry in the table: its host address, or null
 /// for an access the chain cannot make.
 pub(super) extern "win64" fn special(banks:&Banks, va:u32, mode:u32)->*mut u8 {
+    // This helper runs under the native ABI. Defer callback delivery until
+    // the driver has returned to Rust.
+    macro_rules! reject {
+        ($reason:ident) => {{
+            #[cfg(feature = "observe")]
+            banks.exit.set(crate::observe::ChainExit::$reason);
+            return std::ptr::null_mut();
+        }};
+    }
     let store=mode & 1 != 0;
     let span=(mode >> 1) & 0x1fff;
     let size=((mode >> 14) & 31) as u8;
     let index=(mode >> 19 & 0xfff) as usize;
     let off=va & 4095;
     let need=if store {3} else {1};
-    if banks.segments & (1 << (va >> 29)) == 0 { return std::ptr::null_mut(); }
+    if banks.segments & (1 << (va >> 29)) == 0 { reject!(PageMapping); }
     // SAFETY: the table covers every guest page.
     let pte=unsafe { *banks.pages.add((va >> 12) as usize) };
-    if pte & need != need || off+span>4096 { return std::ptr::null_mut(); }
+    if pte & need != need || off+span>4096 { reject!(PageMapping); }
     let (host,page)=if pte & 4 != 0 {
         (banks.scratch.wrapping_add((pte & 0x3000) as usize),None)
     } else if pte < RAM_WINDOW_END {
@@ -70,7 +81,7 @@ pub(super) extern "win64" fn special(banks:&Banks, va:u32, mode:u32)->*mut u8 {
         // code overlap and disarms the page for ordinary stores.
         // SAFETY: one stamp per RAM page.
         if store && unsafe { (*banks.stamps.add(page)).load(std::sync::atomic::Ordering::Relaxed) } != 0 {
-            return std::ptr::null_mut();
+            reject!(ProtectedStore);
         }
         (banks.ram.wrapping_add(page << 12),Some(page))
     } else { (std::ptr::null_mut(),None) };
@@ -80,7 +91,7 @@ pub(super) extern "win64" fn special(banks:&Banks, va:u32, mode:u32)->*mut u8 {
         if store { set.store(va,host,page); } else { set.load(va,host); }
         return host.wrapping_add(off as usize);
     }
-    if store || banks.trace || mode >> 31 != 0 { return std::ptr::null_mut(); }
+    if store || banks.trace || mode >> 31 != 0 { reject!(Device); }
     let pa=(pte & !4095) | off;
     let word=match pa {
         crate::intc::I_STAT if span<=4 =>banks.intc,
@@ -88,10 +99,11 @@ pub(super) extern "win64" fn special(banks:&Banks, va:u32, mode:u32)->*mut u8 {
         0x1000a000 if span<=4 =>banks.gif,
         0x1000a030 if span<=4 =>banks.tag,
         _=>{
-            if banks.crossing && !stable_past_slice(pa) { return std::ptr::null_mut(); }
+            if banks.crossing && !stable_past_slice(pa) { reject!(Device); }
             // SAFETY: the caller lent the bus and the slots for this call.
             let (bus,slot)=unsafe { (&mut *banks.bus, (*banks.samples.add(index)).write([0;18])) };
-            return sample_device(bus,pa,size,span as u16,slot,banks.busy).unwrap_or(std::ptr::null_mut());
+            let Some(ptr) = sample_device(bus,pa,size,span as u16,slot,banks.busy) else { reject!(Device); };
+            return ptr;
         }
     };
     word.cast_mut().cast()
@@ -206,7 +218,12 @@ pub(super) fn driver(arena:&mut Arena)->Option<Native> {
         ; sub rsp,32; call rax; add rsp,32
         ; mov rcx,[rsp+336]; mov r8,rax; test r8,r8; ret
     );
-    arena.install(a.finalize().ok()?)
+    let bytes = a.finalize().ok()?;
+    #[cfg(feature = "observe")]
+    let len = bytes.len();
+    let driver = arena.install(bytes)?;
+    observe!(Code { unit: crate::observe::Unit::Driver, pc: None, host: arena.address(&driver)? as usize, len });
+    Some(driver)
 }
 
 // The slot is still in the first way, since the table cannot change
@@ -220,7 +237,7 @@ fn fetch(a:&mut Asm,pc:u32,pa:u32,guard:i32,miss:dynasmrt::DynamicLabel) {
         dynasm!(a;test ebp,seg;jz =>miss);
     }
     let off=((pa&RAM_MASK)>>12)*8;
-    dynasm!(a;mov rax,[r14+guard];cmp rax,[rbx+off as i32];jne =>miss);
+    dynasm!(a;mov rax,[r14+guard];cmp rax,[rbx+off as i32];jne >changed_exit);
 }
 
 /// What the linked form of a block has to know about it.
@@ -280,7 +297,7 @@ pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
     // A trailing macro needs one issue slot. The run itself stops at
     // the precise deadline, even when only part of the run will fit.
     let required = count + i32::from(macros.is_some());
-    dynasm!(a;cmp edi,required;jb =>miss);
+    dynasm!(a;cmp edi,required;jb >budget_exit);
     if macros.is_some() || cop2.is_some() {
         // Bit 11 requires CU2, idle VU0 and an unextended scheduler slice.
         dynasm!(a;test ebp,2048;jz =>miss);
@@ -445,7 +462,7 @@ pub(super) fn leave(&self,a:&mut Asm,guards:Guards) {
         let helper = divide as *const () as i64;
         dynasm!(a;mov [rsp+328],rcx;mov rcx,[rsp+8+BANKS];mov edx,word as i32;mov r8d,edi
             ;mov rax,QWORD helper;sub rsp,40;call rax;add rsp,40;mov rcx,[rsp+328]
-            ;and ebp,!256;sub edi,eax;cmp edi,2;jl =>miss);
+            ;and ebp,!256;sub edi,eax;cmp edi,2;jl >budget_exit);
     }
     if let Some(run) = macros {
         // The helper returns issue count and cycles separately. A last
@@ -456,7 +473,7 @@ pub(super) fn leave(&self,a:&mut Asm,guards:Guards) {
         dynasm!(a;mov [rsp+328],rcx;mov rcx,[rsp+8+BANKS]
             ;mov rdx,QWORD ptr;mov r8d,edi;mov rax,QWORD helper
             ;sub rsp,40;call rax;add rsp,40;mov rcx,[rsp+328]
-            ;lea esi,[rsi+rax*4];shr rax,32;sub edi,eax;cmp edi,2;jl =>miss);
+            ;lea esi,[rsi+rax*4];shr rax,32;sub edi,eax;cmp edi,2;jl >budget_exit);
     }
     if !read_only {
         dynasm!(a;mov QWORD [rsp+POLL_PC],0);
@@ -485,24 +502,45 @@ pub(super) fn leave(&self,a:&mut Asm,guards:Guards) {
             // A collision or replacement still returns at the actual PC.
             let alt = (cache_index(fall)*stride) as i32;
             dynasm!(a;cmp esi,taken as i32;je >taken
-                ;cmp [r14+alt],esi;jne =>miss
-                ;mov rax,[r14+alt+8];test rax,rax;jz =>miss;jmp rax
+                ;cmp [r14+alt],esi;jne >collision_exit
+                ;mov rax,[r14+alt+8];test rax,rax;jz >link_exit;jmp rax
                 ;taken:);
         }
-        dynasm!(a;cmp [r14+slot],esi;jne =>miss
-            ;mov rax,[r14+slot+8];test rax,rax;jz =>miss;jmp rax);
+        dynasm!(a;cmp [r14+slot],esi;jne >collision_exit
+            ;mov rax,[r14+slot+8];test rax,rax;jz >link_exit;jmp rax);
     } else {
         dynasm!(a;mov eax,esi;shr eax,2;mov edx,esi;shr edx,HASH_SHIFT as i8
         ;xor eax,edx;and eax,(SIZE-1) as i32;lea rax,[rax+rax*4]
-        ;cmp [r14+rax*8],esi;jne =>miss
-        ;mov rax,[r14+rax*8+8];test rax,rax;jz =>miss;jmp rax);
+        ;cmp [r14+rax*8],esi;jne >collision_exit
+        ;mov rax,[r14+rax*8+8];test rax,rax;jz >link_exit;jmp rax);
     }
 
     for (slow,ready,m,index) in extended {
         let mode=mode(m,index);
         dynasm!(a;=>slow;mov r9d,mode;call r12;jnz =>ready;ret);
     }
-    dynasm!(a;=>miss;ret);
+    // In normal builds all named exits share the original return. In observed
+    // builds write a valid repr(u32) discriminant into this invocation's Cell.
+    // Only RAX is scratch here. No callback or thread address enters the slab.
+    macro_rules! exit {
+        ($label:ident, $reason:ident) => {{
+            dynasm!(a; $label:);
+            #[cfg(feature = "observe")]
+            {
+                let at = std::mem::offset_of!(Banks, exit) as i32;
+                let reason = crate::observe::ChainExit::$reason as i32;
+                dynasm!(a; mov rax,[rsp+8+BANKS]; mov DWORD [rax+at],reason; ret);
+            }
+        }};
+    }
+    exit!(budget_exit, Budget);
+    exit!(changed_exit, CodeChanged);
+    exit!(collision_exit, Collision);
+    exit!(link_exit, NoLink);
+    dynasm!(a;=>miss);
+    exit!(guard_exit, Guard);
+    #[cfg(not(feature = "observe"))]
+    dynasm!(a;ret);
     if let Some((label,first)) = table {
         dynasm!(a;=>label);
         a.extend(first);

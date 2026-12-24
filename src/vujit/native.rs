@@ -39,6 +39,8 @@ unsafe fn judge(events:*mut [u32;2],n:usize) {
 }
 
 unsafe extern "win64" fn commit(v:*mut Vu, events:*mut [u32;2],bytes:usize) {
+    #[cfg(feature="observe")]
+    if unsafe { (*v).unit } == 1 { crate::observe::VU.update(|[e,c]| [e,c+1]); }
     // SAFETY: the block owns the machine and appends at most one initialized
     // record per pair into its aligned stack buffer, valid throughout this call.
     unsafe {
@@ -700,6 +702,21 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
     let guarded=matches!(up,Upper::Arith{op,..} if op.flags())
         || matches!(up,Upper::Opmula{..}|Upper::Opmsub{..});
     let slow = (guarded && simd).then(|| a.new_dynamic_label());
+    // Each VU1 chain has five counter words after the swift slots. Preserve
+    // flags and the scratch register. VU0 macro callers use a different frame.
+    #[cfg(feature = "observe")]
+    if data_mask == 1023 {
+        let count = [guarded, matches!(up,Upper::Itof{..}),
+            matches!(lo,Lower::Div{..}|Lower::Sqrt{..}|Lower::Rsqrt{..}),
+            flags_due, matches!(lo,Lower::Xgkick{..})];
+        for (i, yes) in count.into_iter().enumerate() {
+            if yes {
+                let slot = (8 * (2 * super::BAILS + 2 + i)) as i32;
+                dynasm!(a; pushfq; push rax; mov rax,[rsp+16+super::swift::TABLE]
+                    ; inc QWORD [rax+slot]; pop rax; popfq);
+            }
+        }
+    }
     let (target,mask)=match up {
         Upper::Invalid(_)=>(Some(0),0),
         Upper::Itof{ft,dest,..} if !simd=>{
@@ -987,11 +1004,15 @@ unsafe extern "win64" fn observe_clips(v:&mut Vu,events:*mut [u32;2],bytes:u64,a
 }
 extern "win64" fn sync(v:&mut Vu,ready:u64,wait:u32)->u64 {v.native_scalar_sync(ready,wait)}
 extern "win64" fn compute(v:&Vu,pair:&MicroPair,out:&mut [u32;4])->u32 {
+    #[cfg(feature="observe")]
+    if v.unit == 1 && !matches!(pair.pipes().0,Upper::Itof{..}) { crate::observe::VU.update(|[e,c]| [e+1,c]); }
     v.native_result(pair,out) as u32
 }
 /// `compute` for a silent operation: nothing reads the status register
 /// before the operation has landed, so its sticky flags may go in now.
 extern "win64" fn compute_sticky(v:&mut Vu,pair:&MicroPair,out:&mut [u32;4])->u32 {
+    #[cfg(feature="observe")]
+    if v.unit == 1 { crate::observe::VU.update(|[e,c]| [e+1,c]); }
     let mac=v.native_result(pair,out);
     v.stick(mac);
     0

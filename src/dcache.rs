@@ -222,6 +222,8 @@ impl Coherence {
     fn restore(&mut self, i: usize, line: u32, ram: &mut EeRam) {
         let Some(s) = self.slots.get_mut(i) else { return };
         if s.line == line && s.held {
+            #[cfg(feature = "debug")]
+            ram.note_write(line as usize, &s.memory, crate::debug::Source::Cache);
             ram.write_span(line as usize, 64).copy_from_slice(&s.memory);
             s.held = false;
         }

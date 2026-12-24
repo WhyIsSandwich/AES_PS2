@@ -62,7 +62,7 @@ impl Cache {
         Self {
             generation: None,
             pool: Pool::default(),
-            links: vec![0; 2 * BAILS + 1 + cfg!(test) as usize].into_boxed_slice(),
+            links: vec![0; 2 * BAILS + 1 + cfg!(any(test, feature = "observe")) as usize + 5 * cfg!(feature = "observe") as usize].into_boxed_slice(),
             counted: 0,
             entries: (0..2048).map(|_| Entry::default()).collect(),
             enabled: std::env::var_os("ARUANPS2_INTERPRETER").is_none(),
@@ -107,6 +107,7 @@ impl Cache {
         let generation=(UNIT,generation);
         if self.generation != Some(generation) {
             self.links[..BAILS].fill(0);
+            observe!(VuReset { unit: UNIT, generation: generation.1 });
             self.generation = Some(generation);
         }
         let end = vu.cycle.saturating_add(cycles);
@@ -137,6 +138,8 @@ impl Cache {
                 u32, *mut usize) -> u32;
             // SAFETY: the pair array remains pinned for the lifetime of the
             // executable buffer. Both arguments are exclusive for this call.
+            #[cfg(feature = "observe")]
+            let before = (vu.cycle, self.links[2 * BAILS] as u32, self.links[2 * BAILS + 1] as u32);
             let stop = unsafe {
                 let call: Code = std::mem::transmute(block.code.at(0));
                 // Local data RAM has fixed size. No issue helper can
@@ -146,6 +149,17 @@ impl Cache {
                 // point supplies Vu1Host. VU0 peer accesses exit first.
                 call(vu, (host as *mut H).cast(), end, data, vu.native_delay(), self.links.as_mut_ptr())
             };
+            #[cfg(feature="observe")]
+            if UNIT == 1 {
+                let [exact,commits] = crate::observe::VU.take();
+                crate::observe::flush_kicks();
+                let mut paths = self.links[2 * BAILS + 2..].iter_mut().map(|v| std::mem::take(v) as u64);
+                let [fmac,itof,division,flags,kick] = std::array::from_fn(|_| paths.next().unwrap());
+                observe!(VuPaths {fmac,exact,itof,division,flags,kick,commits});
+            }
+            observe!(VuRun { unit: UNIT, pc: pc as u32, next: vu.tpc as u32, start: before.0, end: vu.cycle,
+                commits: (self.links[2 * BAILS + 1] as u32).wrapping_sub(before.2),
+                rollbacks: (self.links[2 * BAILS] as u32).wrapping_sub(before.1), fallback: stop >> 31 != 0 });
             if self.links[2 * BAILS] >= BAILS_LOOK { self.recount(vu.cycle); }
             if let Some(reason)=vu.native_exit(stop & 0x7fff_ffff) {return reason;}
             if stop>>31!=0 {
@@ -180,6 +194,7 @@ impl Cache {
 }
 
 fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift: bool) -> Option<Block> {
+    timed!(crate::observe::Activity::CompileVu);
     let data_mask=if unit==0 {255i32} else {1023};
     let pc_mask=2*data_mask+1;
     // Stop the guard and generated body after an unconditional delay
@@ -230,6 +245,8 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
     // A nonzero link was byte-validated in the current generation.
     // Micro RAM is immutable while VU1 executes.
     let table = delay + 8;
+    #[cfg(feature = "observe")]
+    if unit == 1 { dynasm!(a; mov rax,[rsp+table]; mov [rsp+swift::TABLE],rax); }
     if unit == 1 {
         for n in 0..10u8 { dynasm!(a; movups [rsp+saved+16*n as i32],Rx(6+n)); }
         dynasm!(a; xorps xmm6,xmm6; xorps xmm7,xmm7; lea rbp,[rbx+native::vi(0)]);
@@ -250,24 +267,26 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
     let fast = (unit == 1).then(|| {
         let mut dry = Assembler::new(0);
         let mut scratch = decoded.clone();
-        let deps = body(&mut dry, &mut scratch, &shape, None, &mut native::Exits::default());
+        let deps = body(&mut dry, &mut scratch, &shape, None, &mut native::Exits::default(), #[cfg(feature="observe")] &mut Vec::new());
         native::Plan::new(&decoded, deps)
     });
     let mut fast_exits = native::Exits::new(modal);
+    #[cfg(feature="observe")]
+    let mut marks = Vec::new();
     let finish = a.new_dynamic_label();
     if let Some(plan) = &fast {
         let precise = a.new_dynamic_label();
         if swift {
             let exact = a.new_dynamic_label();
-            swift::emit(&mut a, &decoded, pc, touch, exact, finish, table);
+            swift::emit(&mut a, &decoded, pc, touch, exact, finish, table, #[cfg(feature="observe")] &mut marks);
             dynasm!(a; =>exact);
         }
         dynasm!(a; lea rax,[r9+plan.bound]; cmp rax,rdi; ja =>precise);
-        body(&mut a, &mut fast_pairs, &shape, Some(plan), &mut fast_exits);
+        body(&mut a, &mut fast_pairs, &shape, Some(plan), &mut fast_exits, #[cfg(feature="observe")] &mut marks);
         dynasm!(a; jmp >done; =>precise);
     }
     let mut exits=native::Exits::new(modal);
-    body(&mut a, &mut pairs, &shape, None, &mut exits);
+    body(&mut a, &mut pairs, &shape, None, &mut exits, #[cfg(feature="observe")] &mut marks);
     dynasm!(a; done:);
     // These forms compare whatever the unused lanes hold: the exceptions that
     // leaves are not the next swift block's.
@@ -296,7 +315,13 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
     exits.emit(&mut a,&pairs);
     fast_exits.emit(&mut a,&fast_pairs);
     native::constants(&mut a);
-    Some(Block { unit, words, chain, _pairs: pairs, _fast_pairs: fast_pairs, code: pool.install(&a.finalize().ok()?)? })
+    let bytes = a.finalize().ok()?;
+    let code = pool.install(&bytes)?;
+    observe!(Code { unit: if unit == 0 { crate::observe::Unit::Vu0 } else { crate::observe::Unit::Vu1 },
+        pc: Some(pc as u32), host: code.at(0) as usize, len: bytes.len() });
+    #[cfg(feature="observe")]
+    for (offset,pc) in marks { observe!(Mark {host:code.at(0) as usize,offset,pc}); }
+    Some(Block { unit, words, chain, _pairs: pairs, _fast_pairs: fast_pairs, code })
 }
 
 /// What a translated body depends on besides its pairs.
@@ -305,7 +330,8 @@ struct Shape { unit: u8, pc: usize, data_mask: i32, pc_mask: i32, simd: bool, vi
 /// Translates `pairs` once: the precise form (a budget check after every
 /// pair) or, with a plan, the form for a block that fits in the budget.
 /// Returns the dependency tracker (what the body waited for).
-fn body(a: &mut Assembler, pairs: &mut [MicroPair], shape: &Shape, plan: Option<&native::Plan>, exits: &mut native::Exits) -> native::Dependencies {
+fn body(a: &mut Assembler, pairs: &mut [MicroPair], shape: &Shape, plan: Option<&native::Plan>, exits: &mut native::Exits,
+    #[cfg(feature="observe")] marks: &mut Vec<(usize,u32)>) -> native::Dependencies {
     let Shape { unit, pc, data_mask, pc_mask, simd, vi, touch } = *shape;
     let mut deps = native::Dependencies::micro(unit);
     deps.plan = plan.cloned();
@@ -313,6 +339,8 @@ fn body(a: &mut Assembler, pairs: &mut [MicroPair], shape: &Shape, plan: Option<
     let count=pairs.len();
     let mut prev_control=false;
     for (n,pair) in pairs.iter_mut().enumerate() {
+        #[cfg(feature="observe")]
+        marks.push((a.offset().0, (pc+n) as u32));
         if unit==0 { native::guard_zero(a,pair,(pc+n) as i32); }
         // The issue clock before this pair's stalls: a budget end E runs the
         // pair iff it is below E. A VU1 on its own thread reports it for
@@ -469,6 +497,7 @@ impl MacroRun {
     }
 
     fn build(raw: &[u32], pool: &Mutex<Pool>) -> Option<MacroRun> {
+        timed!(crate::observe::Activity::CompileMacro);
         let pairs = raw.iter().map(|&w| Self::pair(w)).collect::<Option<Box<[MicroPair]>>>()?;
         let mut a = Assembler::new(0);
         let clock = std::mem::offset_of!(Vu, cycle) as i32;
@@ -510,7 +539,9 @@ impl MacroRun {
         exits.emit(&mut a, &pairs);
         native::constants(&mut a);
         let code = a.finalize().ok()?;
-        Some(MacroRun { _pairs: pairs, code: pool.lock().unwrap().install(&code)? })
+        let piece = pool.lock().unwrap().install(&code)?;
+        observe!(Code { unit: crate::observe::Unit::Macro, pc: None, host: piece.at(0) as usize, len: code.len() });
+        Some(MacroRun { _pairs: pairs, code: piece })
     }
 
     /// Issue operations while the clock is below `start + budget`: returns
@@ -598,6 +629,7 @@ impl Worker {
         let start = vu.cycle;
         let stop = self.finish(vu,gif);
         if !reached {
+            observe!(WorkerRollback { cycle: start });
             vu.rollback_from(&mut self.spare.as_mut().unwrap().vu);
             gif.p1.clear();
             self.backoff = 32;
@@ -608,6 +640,7 @@ impl Worker {
     }
 
     pub fn begin(&mut self, vu: &mut Vu, gif: &mut GifUnit, end: u64, generation: u64) {
+        observe!(WorkerStart { cycle: vu.cycle, deadline: end });
         let mut job = self.spare.take().unwrap();
         std::mem::swap(&mut job.vu,vu);
         std::mem::swap(&mut job.gif,gif);
@@ -617,10 +650,12 @@ impl Worker {
         self.tx.send(job).expect("VU1 worker stopped");
     }
     pub fn finish(&mut self, vu: &mut Vu, gif: &mut GifUnit) -> VuStop {
+        timed!(crate::observe::Activity::Join);
         let (mut job,stop) = receive(&self.rx).expect("VU1 worker stopped");
         std::mem::swap(&mut job.vu,vu);
         std::mem::swap(&mut job.gif,gif);
         self.spare = Some(job);
+        observe!(WorkerEnd { cycle: vu.cycle });
         stop
     }
 }
@@ -1071,6 +1106,21 @@ mod tests {
             undone += cache.links[2 * BAILS];
         }
         assert!(left > 2_000 && undone > 500, "{left} swift blocks, {undone} undone");
+    }
+
+    #[cfg(feature = "observe")]
+    #[test]
+    fn observe_vu_chain() {
+        use crate::observe::{Event, with_observer};
+        use std::cell::Cell;
+        thread_local! { static TOTAL: Cell<Option<u32>> = const { Cell::new(None) }; }
+        let mut vu = Vu::new(1);
+        let committed = with_observer(|event| {
+            if let Event::VuRun { commits, .. } = event {
+                TOTAL.set(Some(TOTAL.get().unwrap_or(0) + commits));
+            }
+        }, || one_swift_program(&mut vu, &[0x8000_033c; 8]));
+        assert_eq!(TOTAL.get(), Some(committed as u32));
     }
 
     /// Runs `lowers` (no upper operations) as one VU1 program and hands out

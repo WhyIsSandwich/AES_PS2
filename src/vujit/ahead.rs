@@ -848,6 +848,7 @@ impl Run {
     /// before `stamp`, the first write it still waits for, or will take them
     /// as they are: nothing before that write can change.
     fn restart(&mut self, s: &Shared, job: &mut Job, stamp: u64) -> u64 {
+        observe!(Replay { stamp });
         let Job { vu, start, .. } = job;
         let mut touch = vu.touch.take().unwrap();
         vu.rollback_from(start);

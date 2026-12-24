@@ -901,7 +901,11 @@ impl Bus {
                     // Scratchpad <-> RAM: one copy up to the end of the turn,
                     // the block, the MFIFO ring or either memory. Interleaved
                     // transfers and stall-controlled reads keep the single step.
-                    if matches!(c, CH_SPR_FROM | CH_SPR_TO) && ch.qwc > 1 && max - used > 1
+                    #[cfg(feature = "debug")]
+                    let bulk = self.ram.debug.is_none();
+                    #[cfg(not(feature = "debug"))]
+                    let bulk = true;
+                    if bulk && matches!(c, CH_SPR_FROM | CH_SPR_TO) && ch.qwc > 1 && max - used > 1
                         && ch.mode() != MOD_INTERLEAVE && ch.madr & 0x8000_0000 == 0
                         && !in_vu_window(ch.madr) && ch.sadr & !0x3FF0 == 0
                         && (to_mem || (!ch.stall_ctl && !ch.in_ring))
@@ -939,7 +943,7 @@ impl Bus {
                     }
                     // IPU output to RAM: the quadwords the decoder does not
                     // react to (see Ipu::idle_output) move as one copy.
-                    if c == CH_IPU_FROM && to_mem && ch.madr & 0x8000_0000 == 0 && max - used > 1
+                    if bulk && c == CH_IPU_FROM && to_mem && ch.madr & 0x8000_0000 == 0 && max - used > 1
                         && !in_vu_window(ch.madr)
                     {
                         let off = (ch.madr & RAM_MASK & !15) as usize;
@@ -1061,6 +1065,13 @@ impl Bus {
         let a = self.dmac.ch[c].madr;
         let a = if mfifo { self.dmac.ring(a) } else { a };
         if c != CH_SIF0 || !self.sif0_held(a, q) {
+            #[cfg(feature = "debug")]
+            if self.ram.debug.is_some() && a & 0x8000_0000 == 0 && !in_vu_window(a) {
+                let mut bytes = [0; 16];
+                wr_qw(&mut bytes, 0, q);
+                self.ram.note_write((a & RAM_MASK & !15) as usize, &bytes,
+                    crate::debug::Source::Dma { channel: c, madr: a });
+            }
             self.dma_write(spr, a, q);
         }
         let next = a.wrapping_add(16);

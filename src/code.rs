@@ -118,6 +118,8 @@ pub(crate) struct Pool {
 
 /// One block's code, which keeps its memory alive.
 pub(crate) struct Piece {
+    #[cfg(feature = "observe")]
+    _range: crate::observe::Range,
     at: *const u8,
     _keep: Keep,
 }
@@ -154,14 +156,20 @@ impl Pool {
             buf.set_len(code.len());
             buf.copy_from_slice(code);
             let own = buf.make_exec().ok()?;
-            return Some(Piece { at: own.as_ptr(), _keep: Keep::Own(own) });
+            return Some(Piece {
+                #[cfg(feature = "observe")]
+                _range: crate::observe::Range(own.as_ptr() as usize, code.len()),
+                at: own.as_ptr(), _keep: Keep::Own(own) });
         };
         let start = used.next_multiple_of(Self::ALIGN);
         // SAFETY: only this pool writes here, and nothing past `used` was
         // handed out.
         unsafe { views.put(start, code); }
         *used = start + code.len();
-        Some(Piece { at: views.run.wrapping_add(start), _keep: Keep::Shared(views.clone()) })
+        Some(Piece {
+            #[cfg(feature = "observe")]
+            _range: crate::observe::Range(views.run.wrapping_add(start) as usize, code.len()),
+            at: views.run.wrapping_add(start), _keep: Keep::Shared(views.clone()) })
     }
 }
 

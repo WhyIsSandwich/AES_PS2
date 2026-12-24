@@ -1902,6 +1902,8 @@ impl IopKernel {
 }
 
 impl IopSide for IopKernel {
+    #[cfg(feature="observe")]
+    fn observed_pc(&self) -> Option<u32> { Some(self.iop.cpu.pc) }
     #[cfg(target_arch="x86_64")]
     fn idle_cycles(&self) -> u64 {
         // Kernel events run *before* device retirement. Preserve their last
@@ -1968,6 +1970,7 @@ impl IopSide for IopKernel {
                     continue;
                 }
                 self.iop.hw.now = self.iop.cpu.cycles;
+                observe!(IopPc {pc:self.iop.cpu.pc, cycle:self.iop.cpu.cycles});
                 self.iop.cpu.step(&mut IopView {
                     hw: &mut self.iop.hw,
                     ctx,

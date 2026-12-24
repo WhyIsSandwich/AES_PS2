@@ -267,6 +267,8 @@ impl GifUnit {
     /// rewrites the area before the GIF has read it would see the old
     /// data go out); a packet longer than the memory is cut there.
     pub fn xgkick(&mut self, data: &[u8], qaddr: u16) -> u32 {
+        #[cfg(feature="observe")]
+        let start = std::time::Instant::now();
         let nq = (data.len() / 16) as u32;
         let rd = |q: u32| -> [u32; 4] {
             let o = ((q % nq) * 16) as usize;
@@ -312,6 +314,8 @@ impl GifUnit {
             }
             total+=count;
             if eop || total >= nq {
+                #[cfg(feature="observe")]
+                crate::observe::KICK_NS.update(|ns| ns + start.elapsed().as_nanos() as u64);
                 return total;
             }
         }
@@ -333,6 +337,7 @@ impl GifUnit {
 
     /// Moves queued data into the GS until a path stalls.
     pub fn service(&mut self, gs: &mut Gs) -> bool {
+        timed!(crate::observe::Activity::Gif);
         let mut progress = false;
         loop {
             if self.ctrl & CTRL_PSE != 0 || gs.stalled() {
