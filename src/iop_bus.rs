@@ -180,6 +180,13 @@ pub trait IopSide: Send {
     fn as_real(&mut self) -> Option<&mut RealIop> {
         None
     }
+    /// Only a hardware DMA receiver can consume bursts between IOP ticks.
+    /// Kernel implementations deliver RPCs on their own service schedule.
+    fn sif1_receiving(&self) -> bool { false }
+    /// Takes waiting SIF1 FIFO data into IOP memory so EE DMA can continue
+    /// in the same pump. Hardware drains that FIFO with IOP DMA while the
+    /// EE channel is still running.
+    fn drain_sif1(&mut self, _ctx: &mut IopCtx) {}
 }
 
 // ---- interrupt controller -------------------------------------------
@@ -721,16 +728,7 @@ impl IopHw {
                 _ => true,
             };
             if done {
-                if let Some(t) = self.trace.as_mut() {
-                    let ch = &self.dma.ch[c];
-                    t.line(format!(
-                        "IOP DMA{c} done, MADR {:06X} BCR {:08X} DICR {:08X} DICR2 {:08X}",
-                        ch.madr, ch.bcr, self.dma.dicr, self.dma.dicr2
-                    ));
-                }
-                if self.dma.complete(c) {
-                    self.intc.raise(IOP_INT_DMA);
-                }
+                self.finish_dma(c);
             } else if c == IOP_CH_SIO2_OUT {
                 // CH12 remains started, but an empty reply FIFO cannot
                 // progress with time. Only a SIO2 control write produces
@@ -1111,6 +1109,19 @@ impl IopHw {
         }
     }
 
+    fn finish_dma(&mut self, c: usize) {
+        if let Some(t) = self.trace.as_mut() {
+            let ch = &self.dma.ch[c];
+            t.line(format!(
+                "IOP DMA{c} done, MADR {:06X} BCR {:08X} DICR {:08X} DICR2 {:08X}",
+                ch.madr, ch.bcr, self.dma.dicr, self.dma.dicr2
+            ));
+        }
+        if self.dma.complete(c) {
+            self.intc.raise(IOP_INT_DMA);
+        }
+    }
+
     /// SIF1 (EE -> IOP); true when the chain has ended.
     fn sif1_step(&mut self, sif: &mut Sif) -> bool {
         loop {
@@ -1481,6 +1492,22 @@ impl RealIop {
 impl IopSide for RealIop {
     #[cfg(feature="observe")]
     fn observed_pc(&self) -> Option<u32> { Some(self.cpu.pc) }
+    fn sif1_receiving(&self) -> bool {
+        self.hw.dma.ch[IOP_CH_SIF1].chcr & IOP_CHCR_START != 0
+    }
+
+    fn drain_sif1(&mut self, ctx: &mut IopCtx) {
+        // An EE FIFO refill is not an IOP tick. Leave other DMA channels
+        // and their wakeups to the normal scheduler.
+        let hw = &mut self.hw;
+        if hw.dma.ch[IOP_CH_SIF1].chcr & IOP_CHCR_START != 0
+            && !ctx.sif.fifo1.is_empty()
+            && hw.sif1_step(ctx.sif)
+        {
+            hw.finish_dma(IOP_CH_SIF1);
+        }
+    }
+
     #[cfg(target_arch="x86_64")]
     fn run_scheduled(&mut self,until:u64,ctx:&mut IopCtx) { self.scheduled(until,ctx); }
     #[cfg(target_arch="x86_64")]
@@ -1820,6 +1847,35 @@ mod device_tests {
         assert_eq!(r.with(|v| v.read32(SIO2_BASE + sio2::R_RECV1)), sio2::RECV1_CONNECTED);
         r.advance(0, 0);
         assert_ne!(r.hw.intc.stat & 1 << IOP_INT_SIO2, 0);
+    }
+
+    #[test]
+    fn sif1_refill_does_not_advance_concurrent_spu_dma() {
+        let mut iop = RealIop::new();
+        let mut sif = Sif::new();
+        let mut pads = [Pad::new(), Pad::new()];
+        let mut ctx = IopCtx {
+            ee_ram: &[], sif: &mut sif, rom: &[], rom1: &[], rom2: &[],
+            cdvd: None, disc: None, pads: &mut pads,
+        };
+        {
+            let mut v = IopView { hw: &mut iop.hw, ctx: &mut ctx };
+            v.write32(0x1F80_1538, IOP_CHCR_START);
+            v.write32(0x1F80_10C0, 0x5000);
+            v.write32(0x1F80_10C4, 0x0004_0010);
+            v.write32(0x1F80_10C8, IOP_CHCR_START | 0x201);
+        }
+        ctx.sif.fifo1.extend([0x8000 | SIF_TAG_END, 4, 0, 0, 1, 2]);
+        iop.drain_sif1(&mut ctx);
+        assert_ne!(iop.hw.dma.ch[IOP_CH_SIF1].chcr & IOP_CHCR_START, 0);
+        ctx.sif.fifo1.extend([3, 4]);
+        iop.drain_sif1(&mut ctx);
+        assert!(ctx.sif.fifo1.is_empty());
+        assert_eq!(get(&iop.hw.ram, 0x800C), 4);
+        assert_eq!(iop.hw.dma.ch[IOP_CH_SIF1].chcr & IOP_CHCR_START, 0);
+        assert_eq!(iop.hw.dma.ch[IOP_CH_SPU0].madr, 0x5000);
+        iop.hw.dma_run(&mut ctx);
+        assert_eq!(iop.hw.dma.ch[IOP_CH_SPU0].madr, 0x5100);
     }
 
     #[test]

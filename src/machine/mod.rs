@@ -1197,6 +1197,11 @@ impl Ps2 {
     }
 
     #[inline]
+    fn live_sif1(&self) -> bool {
+        self.bus.dmac.ch[dmac::CH_SIF1].running() && self.iop.sif1_receiving()
+    }
+
+    #[inline]
     fn ee_deadline(&self, now: u64, end: u64) -> u64 {
         // Service the VIF1 stream at most one 16-QW FIFO ahead of
         // the EE. Otherwise a producer reusing a small DMA buffer can
@@ -1217,6 +1222,10 @@ impl Ps2 {
         } else {
             self.quantum()
         };
+        // Apply both deadlines when VIF1 and a live SIF1 source overlap.
+        let quantum = if self.live_sif1() {
+            quantum.min((crate::sif::SIF_FIFO_WORDS as u64 / 4) * crate::timer::EE_PER_BUSCLK)
+        } else { quantum };
         end.min(self.video.next).min(now.saturating_add(quantum))
     }
 
@@ -1665,6 +1674,8 @@ impl Ps2 {
 
     /// DMAC, VIF0 / VIF1 and GIF until nothing moves.
     fn pump(&mut self, mut slots: u64) {
+        // A final burst may retire the EE channel before the IOP sees it.
+        let live = self.live_sif1();
         loop {
             let mut progress = false;
             if slots > 0 && self.bus.dma_requests() != 0 {
@@ -1672,6 +1683,15 @@ impl Ps2 {
                 let used = self.bus.dma_run(&mut self.ee.scratchpad[..], slots);
                 slots -= used;
                 progress |= used > 0;
+            }
+            if live {
+                // A list can exceed the eight-quadword FIFO. Make room
+                // for the next burst while there are still bus slots.
+                let before = self.bus.sif.fifo1.len();
+                if before != 0 {
+                    self.drain_sif1();
+                    progress |= self.bus.sif.fifo1.len() < before;
+                }
             }
             progress |= vif_run(&mut self.bus, 0);
             let b = &mut self.bus;
@@ -1689,22 +1709,34 @@ impl Ps2 {
         }
     }
 
+    fn iop_ctx<'a>(
+        bus: &'a mut Bus,
+        disc: Option<&'a mut Disc>,
+        pads: &'a mut [Pad; 2],
+    ) -> IopCtx<'a> {
+        IopCtx {
+            ee_ram: &bus.ram,
+            sif: &mut bus.sif,
+            rom: &bus.rom,
+            rom1: &bus.rom1,
+            rom2: &bus.rom2,
+            cdvd: Some(&mut bus.cdvd),
+            disc,
+            pads,
+        }
+    }
+
+    fn drain_sif1(&mut self) {
+        let mut ctx = Self::iop_ctx(&mut self.bus, self.disc.as_mut(), &mut self.pads);
+        self.iop.drain_sif1(&mut ctx);
+    }
+
     fn run_iop(&mut self, now: u64) {
         observe!(IopService { start:self.iop.cycles()*IOP_DIV,end:now });
         #[cfg(feature="observe")]
         if let Some(pc) = self.iop.observed_pc() { observe!(IopBoundary {pc, cycle:self.iop.cycles()}); }
         timed!(crate::observe::Activity::Iop);
-        let b = &mut self.bus;
-        let mut ctx = IopCtx {
-            ee_ram: &b.ram,
-            sif: &mut b.sif,
-            rom: &b.rom,
-            rom1: &b.rom1,
-            rom2: &b.rom2,
-            cdvd: Some(&mut b.cdvd),
-            disc: self.disc.as_mut(),
-            pads: &mut self.pads,
-        };
+        let mut ctx = Self::iop_ctx(&mut self.bus, self.disc.as_mut(), &mut self.pads);
         #[cfg(target_arch="x86_64")]
         self.iop.run_scheduled(now/IOP_DIV,&mut ctx);
         #[cfg(not(target_arch="x86_64"))]
@@ -2101,6 +2133,40 @@ impl Ps2 {
     /// Writes an attached GPU renderer's local memory back into `Gs`.
     pub(crate) fn sync_gs(&mut self) {
         self.gpu_sync();
+    }
+}
+
+#[test]
+fn live_sif1_drains_multiple_fifo_loads_before_source_reuse() {
+    use crate::dmac::*;
+    use crate::iop_bus::{IopView, IOP_CHCR_START, SIF_TAG_END};
+    use aruanps2_iop::IopBus;
+
+    let mut p = Ps2::new();
+    let mut ctx = Ps2::iop_ctx(&mut p.bus, None, &mut p.pads);
+    let hw = &mut p.iop.as_real().unwrap().hw;
+    IopView { hw, ctx: &mut ctx }.write32(0x1F80_1538, IOP_CHCR_START);
+    // A chain tag followed by the IOP header and sixteen payload QWs.
+    let words = [TAG_END << 28 | 17, 0, 0, 0, SIF_TAG_END | 0x8000, 64, 0, 0];
+    let ram = &mut p.bus.ram;
+    for (i, w) in words.into_iter().chain(1..=64).enumerate() {
+        let at = 0x1000 + i * 4;
+        ram[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let d = &mut p.bus.dmac;
+    d.write(D_CTRL, CTRL_DMAE);
+    d.write(CH_BASE[CH_SIF1] + TADR, 0x1000);
+    d.write(CH_BASE[CH_SIF1] + CHCR, MOD_CHAIN << 2 | CHCR_DIR | CHCR_STR);
+    assert!(p.live_sif1());
+    p.pump(64);
+    assert!(!p.live_sif1());
+    p.bus.ram[0x1000..0x1120].fill(0);
+    assert!(!p.bus.dmac.ch[CH_SIF1].running());
+    assert!(p.bus.sif.fifo1.is_empty());
+    let ram = &p.iop.as_real().unwrap().hw.ram;
+    for (i, w) in (1u32..=64).enumerate() {
+        let at = 0x8000 + i * 4;
+        assert_eq!(ram[at..at + 4], w.to_le_bytes());
     }
 }
 
