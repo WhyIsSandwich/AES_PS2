@@ -1,5 +1,22 @@
 //! AruanPS2 - PlayStation 2 emulator core.
 
+#[cfg(feature = "observe")]
+pub mod observe;
+
+macro_rules! observe {
+    ($event:ident { $($fields:tt)* }) => {
+        #[cfg(feature = "observe")]
+        crate::observe::emit(crate::observe::Event::$event { $($fields)* });
+    };
+}
+
+macro_rules! timed {
+    ($activity:expr) => {
+        #[cfg(feature = "observe")]
+        let _timer = crate::observe::Timer($activity, std::time::Instant::now());
+    };
+}
+
 pub mod disc;
 pub mod elf;
 pub mod gs;
@@ -32,7 +49,15 @@ pub mod spu2;
 pub mod timer;
 pub mod vif;
 
+#[cfg(feature = "debug")]
+pub use machine::debug;
 pub use machine::{Profile, Ps2};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, not(feature = "observe")))]
+#[test]
+fn disabled_observation_does_not_evaluate_arguments() {
+    observe!(Retire { cycle: panic!("disabled probe ran") });
+}

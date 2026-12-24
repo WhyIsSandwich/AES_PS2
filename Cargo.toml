@@ -25,6 +25,8 @@ wgpu = { version = "30.0.1", optional = true, features = ["static-dxc"] }
 dynasmrt = "5"
 
 [features]
+observe = []
+debug = []
 jit-metrics = []
 default = ["host-gpu"]
 host-gpu = ["dep:wgpu"]
@@ -39,3 +41,7 @@ codegen-units = 1
 # Game tests run many millions of instructions.
 [profile.test]
 opt-level = 3
+
+[[example]]
+name = "observe_jit"
+required-features = ["observe"]

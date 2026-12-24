@@ -110,6 +110,8 @@ pub trait EeBus {
     fn read8(&mut self, addr: u32) -> u8;
     fn read16(&mut self, addr: u32) -> u16;
     fn read32(&mut self, addr: u32) -> u32;
+    /// Separate instruction fetches from data watchpoints.
+    fn fetch32(&mut self, addr: u32) -> u32 { self.read32(addr) }
     fn read64(&mut self, addr: u32) -> u64;
     fn read128(&mut self, addr: u32) -> u128;
     fn write8(&mut self, addr: u32, v: u8);
@@ -883,7 +885,7 @@ impl Ee {
             return Err(Exc::AdEL(va));
         }
         Ok(match self.xlate(va, false)? {
-            Loc::Bus(a) => bus.read32(a),
+            Loc::Bus(a) => bus.fetch32(a),
             Loc::Spr(o) => u32::from_le_bytes(from(&self.scratchpad[o..o + 4])),
         })
     }

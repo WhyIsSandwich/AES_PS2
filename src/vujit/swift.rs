@@ -80,8 +80,8 @@ pub(super) const FAST: i32 = FRAME + 4;
 const NOW: i32 = FRAME + 8; // MXCSR as the block leaves
 const LOADED: i32 = FRAME + 12; // the I register, after a load in the block
 const START: i32 = FRAME + 16; // the clock at the entry
-/// Unit tests count the blocks that made it, past the bails.
-const TABLE: i32 = FRAME + 24;
+/// Tests and observers count the blocks that made it, past the bails.
+pub(super) const TABLE: i32 = FRAME + 24;
 const KEPT: i32 = FRAME + 32; // what `undo` puts back: VI registers, and
 const SCALARS: i32 = KEPT + 32; // [`Kept`] ranges, 16 bytes each
 const SPILL: i32 = SCALARS + 16 * 6;
@@ -1071,7 +1071,7 @@ impl Emit<'_> {
             Target::Pc(pc) => dynasm!(self.a; mov DWORD [rbx + PC], pc),
             Target::Register => dynasm!(self.a; mov [rbx + PC], r8d),
         }
-        if cfg!(test) { dynasm!(self.a; mov rdx, [rsp + TABLE]; inc DWORD [rdx + 8 * (2 * BAILS + 1) as i32]); }
+        if cfg!(any(test, feature = "observe")) { dynasm!(self.a; mov rdx, [rsp + TABLE]; inc DWORD [rdx + 8 * (2 * BAILS + 1) as i32]); }
         dynasm!(self.a; jmp =>done);
     }
 }
@@ -1095,7 +1095,8 @@ fn kept(pairs: &[MicroPair]) -> Vec<i32> {
 /// It continues at `done`; `exact` is the block's other form. Bails out are
 /// counted at `[links + 8 * count]`, where the link table is at
 /// `[rsp + table]`.
-pub(super) fn emit(a: &mut Assembler, pairs: &[MicroPair], pc: usize, touch: bool, exact: Label, done: Label, table: i32) {
+pub(super) fn emit(a: &mut Assembler, pairs: &[MicroPair], pc: usize, touch: bool, exact: Label, done: Label, table: i32,
+    #[cfg(feature="observe")] marks: &mut Vec<(usize,u32)>) {
     let count = pairs.len();
     let times = timetable(pairs);
     assert_eq!(times.issue.len(), count, "a block with a swift form");
@@ -1185,7 +1186,7 @@ pub(super) fn emit(a: &mut Assembler, pairs: &[MicroPair], pc: usize, touch: boo
     }
     // What `undo` needs.
     let ranges = kept(pairs);
-    if cfg!(test) { dynasm!(a; mov rdx, [rsp + table]; mov [rsp + TABLE], rdx); }
+    if cfg!(all(test, not(feature = "observe"))) { dynasm!(a; mov rdx, [rsp + table]; mov [rsp + TABLE], rdx); }
     let halves = [0, 1].map(|h| pairs.iter().any(|p| integer_write(p.pipes().1).is_some_and(|r| r / 8 == h)));
     dynasm!(a; mov [rsp + START], r9);
     for h in (0..2).filter(|&h| halves[h]) {
@@ -1208,6 +1209,8 @@ pub(super) fn emit(a: &mut Assembler, pairs: &[MicroPair], pc: usize, touch: boo
         clock: 0, stores: 0, loaded: None, q: Q::Unknown, flow: &flow, written: [None; 128], fence: i32::MIN, exits: Vec::new(), zero: Vec::new(), undo, touch, stash,
     };
     for (n, pair) in pairs.iter().enumerate() {
+        #[cfg(feature="observe")]
+        marks.push((e.a.offset().0, (pc+n) as u32));
         let (up, lo, uw, lw) = pair.pipes();
         let at = last(n);
         e.pinned = 0;

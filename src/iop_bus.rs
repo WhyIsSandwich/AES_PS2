@@ -145,6 +145,8 @@ pub struct IopCtx<'a> {
 /// emulated IOP hardware; an HLE implementation can answer the EE's SIF
 /// traffic (RPC) itself instead.
 pub trait IopSide: Send {
+    #[cfg(feature="observe")]
+    fn observed_pc(&self) -> Option<u32> { None }
     /// Runs until the IOP clock reaches `until` (IOP cycles, EE / 8).
     fn run(&mut self, until: u64, ctx: &mut IopCtx);
     /// Machine dispatch can batch local clocks on the firmware processor.
@@ -1477,6 +1479,8 @@ impl RealIop {
 }
 
 impl IopSide for RealIop {
+    #[cfg(feature="observe")]
+    fn observed_pc(&self) -> Option<u32> { Some(self.cpu.pc) }
     #[cfg(target_arch="x86_64")]
     fn run_scheduled(&mut self,until:u64,ctx:&mut IopCtx) { self.scheduled(until,ctx); }
     #[cfg(target_arch="x86_64")]
@@ -1510,6 +1514,7 @@ impl IopSide for RealIop {
             #[cfg(target_arch = "x86_64")]
             if self.block(until, ctx) { continue; }
             self.hw.now = self.cpu.cycles;
+            observe!(IopPc {pc:self.cpu.pc, cycle:self.cpu.cycles});
             self.cpu.step(&mut IopView {
                 hw: &mut self.hw,
                 ctx,

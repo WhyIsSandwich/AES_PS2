@@ -92,6 +92,8 @@ struct Prefix {
 // TLB locality. Only this machine can invoke the code, synchronously.
 use std::sync::Arc;
 struct Native {
+    #[cfg(feature = "observe")]
+    _range: crate::observe::Range,
     // Host address of the optional guarded entry in this same slab.
     link: usize,
     slab: usize,
@@ -136,7 +138,10 @@ impl Arena {
         let (buf, start) = buf.push(&bytes)?;
         self.links_lost=lost || old.is_some_and(|p|p!=buf.base());
         slab.code = Some(buf);
-        Some(Native { link:0, slab: index, offset: AssemblyOffset(start), _lease: slab.lease.clone() })
+        Some(Native {
+            #[cfg(feature = "observe")]
+            _range: crate::observe::Range(slab.code.as_ref()?.base().wrapping_add(start) as usize, bytes.len()),
+            link:0, slab: index, offset: AssemblyOffset(start), _lease: slab.lease.clone() })
     }
 
     #[inline]
@@ -167,9 +172,13 @@ fn sample_device(b: &mut Bus, pa: u32, size: u8, span: u16, slot: &mut [u32; 18]
     if (crate::bus::IPU_CMD..=0x1000_203f).contains(&pa) && pa + span as u32 <= 0x1000_2040 {
         let from = pa & !3;
         let n = (pa + span as u32 - from).div_ceil(4) as usize;
+        #[cfg(feature="observe")]
+        let timer = std::time::Instant::now();
         for (k, w) in slot[..n].iter_mut().enumerate() {
             *w = b.hw_read32(from + 4 * k as u32);
         }
+        #[cfg(feature="observe")]
+        crate::observe::IPU.update(|[calls,words,ns]| [calls+1,words+n as u64,ns+timer.elapsed().as_nanos() as u64]);
         return Some(slot.as_mut_ptr().cast::<u8>().wrapping_add((pa & 3) as usize));
     }
     if span != size as u16 { return None; }
@@ -524,6 +533,11 @@ impl Cache {
     ) -> (bool, Option<aruanps2_vu::VuStop>) {
         let mut busy = false;
         let done = self.run_blocks(cpu, b, end, horizon, &mut busy, worker.as_deref_mut());
+        #[cfg(feature="observe")]
+        {
+            let [calls,words,ns] = crate::observe::IPU.take();
+            if calls != 0 { observe!(IpuSample {calls,words,ns}); }
+        }
         let stop = if busy {
             worker.and_then(|w| w.finish_ee(&mut b.vu1, &mut b.gif, cpu.cycles >= end))
         } else {
@@ -607,6 +621,7 @@ impl Cache {
                     stalls = 0;
                 }
                 if cpu.cycles >= end || b.kick { return true; }
+                observe!(EeStep { pc:cpu.pc, cycle:cpu.cycles });
                 cpu.step(b);
                 // The call may start DMA or change interrupt masks: native
                 // code no longer crosses the next service point.
@@ -623,6 +638,7 @@ impl Cache {
                 let key = visit_index(pc);
                 if self.visits[key] < ADMIT {
                     self.visits[key] += weight.min(ADMIT - self.visits[key]);
+                    observe!(Cold { pc });
                     self.cold = true;
                     break 'blocks;
                 }
@@ -665,6 +681,8 @@ impl Cache {
                 // SAFETY: just made from a reference.
                 let table=unsafe { (*direct).table() };
                 let extra=chain::Banks {
+                    #[cfg(feature = "observe")]
+                    exit: std::cell::Cell::new(crate::observe::ChainExit::Poll),
                     direct, pages, segments:mask, ram, stamps:b.ram.stamps(),
                     hilo: &raw mut hilo,
                     scratch:cpu.scratchpad.as_mut_ptr(),
@@ -702,6 +720,7 @@ impl Cache {
                 let extra_cycles = extra.stalls.get();
                 let ran = budget.wrapping_sub(left) - extra_cycles;
                 let left = (left as i32).max(0) as u32;
+                observe!(Chain { pc, next: packed as u32, issued: ran, stalls: extra_cycles, left, reason: extra.exit.get() });
                 stalls += extra_cycles;
                 if ran!=0 {
                     #[cfg(feature="jit-metrics")]
@@ -724,6 +743,7 @@ impl Cache {
             let e = &mut self.entries[slot];
             if e.hot < EE_HOT {
                 e.hot += 1;
+                observe!(Cold { pc });
                 self.cold = true;
                 break 'blocks;
             }
@@ -755,6 +775,7 @@ impl Cache {
                     }
                     for _ in 0..2 {
                         if cpu.cycles >= end || b.kick { return true; }
+                        observe!(EeStep { pc:cpu.pc, cycle:cpu.cycles });
                         cpu.step(b);
                         if !cpu.in_delay || b.vu0.running() { break; }
                     }
@@ -939,6 +960,7 @@ impl Cache {
                             0,ptr,1,std::ptr::null_mut(),0)
                     };
                     let ran = issued(packed,1,count);
+                    observe!(Block { unit: crate::observe::Unit::Ee, pc, next: packed as u32, issued: ran });
                     if ran == 0 { break; }
                     #[cfg(feature = "jit-metrics")]
                     self.stats.as_mut().map(|s| s.native.record(block,ran,1));
@@ -1214,6 +1236,7 @@ impl Cache {
                 }
             };
             let ran = issued(packed, loops, count);
+            observe!(Block { unit: crate::observe::Unit::Ee, pc, next: packed as u32, issued: ran });
             cut_at = None;
             // A trap in the first instruction must return for precise
             // single-step handling, even after a successful predecessor.
@@ -1334,6 +1357,7 @@ impl Cache {
     }
     #[inline]
     pub(crate) fn retire_idle(cpu:&mut aruanps2_iop::Iop, head:u32, until:u64) {
+        observe!(IopIdle { pc: head, start: cpu.cycles, end: until });
         cpu.cop0[aruanps2_iop::COP0_CAUSE] &= !aruanps2_iop::CAUSE_IP2;
         cpu.in_delay ^= (until - cpu.cycles) & 1 != 0;
         cpu.pc = if cpu.in_delay { head.wrapping_add(4) } else { head };
@@ -1449,6 +1473,7 @@ impl Cache {
         };
         cpu.cop0[COP0_CAUSE] &= !CAUSE_IP2;
         cpu.cycles += (loops - (packed >> 32) as u32) as u64 * count;
+        observe!(Block { unit: crate::observe::Unit::Iop, pc, next: packed as u32, issued: ((loops - (packed >> 32) as u32) as u64 * count) as u32 });
         cpu.jump_to(packed as u32);
         true
     }
@@ -1649,6 +1674,7 @@ fn join_call(arena:&mut Arena,cpu:&Ee,b:&Bus,pc:u32,pa:u32,head:&Block)->Option<
 fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Target,
                 continuation:Option<(usize,u32)>) -> Option<Block> {
     let iop = matches!(target, Target::Iop);
+    timed!(if iop {crate::observe::Activity::CompileIop} else {crate::observe::Activity::CompileEe});
     let place = at.map(|pa| pa & !4095);
     // Short prefixes are called through their parent only. No cache
     // entry can jump to them, so omit the second guarded body.
@@ -1853,7 +1879,10 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
             let next = pc.wrapping_add(4 * upper.len() as u32);
             chain::Link { pc,at:place,successor:Some((next,next)),macros:Some(run),..Default::default() }
                 .emit(&mut a).and_then(|at| {
+                    #[cfg(feature = "observe")]
+                    let len = a.offset().0;
                     let mut code = arena.install(a.finalize().ok()?)?;
+                    observe!(Code { unit: crate::observe::Unit::Ee, pc: Some(pc), host: arena.address(&code)? as usize, len });
                     code.link = arena.address(&code)?.wrapping_add(at) as usize;
                     Some(code)
                 })
@@ -2115,9 +2144,13 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         allocated_until=alloc::transfer(&mut a,pc,&ops,split,access.len()==1,
                                          &mut slot,&displacements);
     }
+    #[cfg(feature = "observe")]
+    let mut marks = vec![(start, 0)];
     for (n, i) in ops.iter().enumerate() {
         use Op::*;
         if n < allocated_until { continue; }
+        #[cfg(feature = "observe")]
+        if n != 0 { marks.push((a.offset().0, n)); }
         if let Some((at,reg)) = delayed {
             if n == at {
                 dynasm!(a;movd DWORD [rcx+reg],xmm2);
@@ -2745,7 +2778,18 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         dynasm!(a;annul:;dec r9d;bts r9d,31;mov eax,r10d;shl r9,32;or rax,r9;ret);
     }
     if let Some(l) = linked.filter(|_| !tail_link) { entry = l.emit(&mut a); }
+    #[cfg(feature = "observe")]
+    let len = a.offset().0;
     let mut native=arena.install(a.finalize().ok()?)?;
+    #[cfg(feature = "observe")]
+    {
+        use crate::observe::Unit;
+        let host = arena.address(&native)? as usize;
+        observe!(Code { unit: if iop { Unit::Iop } else { Unit::Ee }, pc: Some(pc), host, len });
+        for (offset, n) in marks {
+            observe!(Mark { host, offset, pc: pc_at(n) });
+        }
+    }
     if let Some(at)=entry {
         native.link=arena.address(&native)?.wrapping_add(at) as usize;
     }
@@ -2780,6 +2824,40 @@ mod tests {
     use super::*;
     use aruanps2_ee::{EeBus, reg};
     const COLLISION_STRIDE: u32 = (1 << HASH_SHIFT) + 4;
+    #[cfg(feature = "observe")]
+    #[test]
+    fn observe_native_chain_and_code_lifetime() {
+        use crate::observe::{ChainExit, Event, Unit, with_observer};
+        use std::cell::RefCell;
+        thread_local! { static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) }; }
+        with_observer(|event| EVENTS.with_borrow_mut(|v| v.push(event)), || {
+            let mut cache = Cache::new();
+            cache.enabled = true;
+            let mut cpu = running();
+            let mut bus = Bus::new();
+            let pc = 0x8000_4000;
+            cpu.jump(pc);
+            // Two branches with incrementing delay slots, both targets hot.
+            for (i, word) in [0x10000001, 0x24210001, 0x1000fffd, 0x24420002].into_iter().enumerate() {
+                bus.write32(0x4000 + i as u32 * 4, word);
+            }
+            cache.entry(pc).hot = 12;
+            cache.entry(pc + 8).hot = 12;
+            for end in [32, 64, 96] {
+                assert!(cache.run(&mut cpu, &mut bus, end));
+            }
+            assert_eq!(cpu.cycles, 96);
+        });
+        let events = EVENTS.take();
+        let host = events.iter().find_map(|e| match e {
+            Event::Code { unit: Unit::Ee, host, .. } => Some(*host),
+            _ => None,
+        }).unwrap();
+        assert!(events.iter().any(|e| matches!(e, Event::Mark { host: h, .. } if *h == host)));
+        assert!(events.iter().any(|e| matches!(e, Event::Unload { host: h, .. } if *h == host)));
+        assert!(events.iter().any(|e| matches!(e, Event::Chain { issued: 32, reason: ChainExit::Budget, .. })), "{events:?}");
+    }
+
 
     /// A CPU past its reset, as a kernel leaves it: Status.ERL is clear, so
     /// chains are allowed, and the TLB maps the device registers.
@@ -2920,7 +2998,10 @@ mod tests {
         let read = |crossing: bool, b: &mut Bus, slots: &mut [std::mem::MaybeUninit<[u32; 18]>; MAX], va: u32, m: Access, i: usize| {
             let mut pages = vec![0; 1 << 20];
             pages[(va >> 12) as usize] = (va & !4095) | 1;
-            let banks = chain::Banks { direct: std::ptr::null_mut(), pages: pages.as_ptr(), segments: 0xff, ram: std::ptr::null_mut(),
+            let banks = chain::Banks {
+                #[cfg(feature = "observe")]
+                exit: std::cell::Cell::new(crate::observe::ChainExit::Poll),
+                direct: std::ptr::null_mut(), pages: pages.as_ptr(), segments: 0xff, ram: std::ptr::null_mut(),
                 stamps: std::ptr::null(), cpu: std::ptr::null_mut(), scratch: std::ptr::null_mut(), trace: false, busy: false, intc, vif, gif, tag,
                 bus: std::ptr::from_mut(b), samples: slots.as_mut_ptr(), poll: std::ptr::null_mut(), crossing, hilo:std::ptr::null_mut(), deadline:0, stalls:std::cell::Cell::new(0) };
             chain::special(&banks, va, chain::mode(&m, i) as u32)

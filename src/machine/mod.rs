@@ -30,6 +30,8 @@
 //! [`HBLANK_EE_PAL`] cycles. `run_frame` runs one field and returns right
 //! after V-BLANK start.
 
+#[cfg(feature = "debug")]
+pub mod debug;
 pub mod gif;
 #[cfg(feature = "host-gpu")]
 pub mod gpu;
@@ -836,12 +838,14 @@ impl Ps2 {
 
     /// Submits the first `n` buffered events.
     fn gpu_submit(&mut self, n: usize) {
+        timed!(crate::observe::Activity::Submit);
         if n == 0 || !self.attached {
             return;
         }
         let (Some(r), Some(ev)) = (self.renderer.as_mut(), self.bus.gs.events.as_mut()) else {
             return;
         };
+        observe!(GpuSubmit { events: n });
         r.submit(&ev[..n]);
         ev.drain(..n);
         self.scanned = self.scanned.saturating_sub(n);
@@ -918,11 +922,14 @@ impl Ps2 {
     }
 
     fn take_waited(&mut self) -> u64 {
-        self.renderer.as_mut().map_or(0, |r| r.take_waited())
+        let ns = self.renderer.as_mut().map_or(0, |r| r.take_waited());
+        observe!(GpuWait { ns });
+        ns
     }
 
     /// The V-BLANK picture through the renderer; `wait` collects it now.
     fn gpu_present(&mut self, wait: bool) {
+        timed!(crate::observe::Activity::Present);
         if !wait && self.attached && let Some(r) = self.renderer.as_mut()
             && r.queue_field(&mut self.bus.gs, &self.present_opts)
         {
@@ -1077,6 +1084,7 @@ impl Ps2 {
             let start = PROFILE.then(Instant::now);
             let limit = end.min(self.video.next);
             let crossed = self.execute_ee(deadline, limit);
+            observe!(Slice { start: now, end:self.ee.cycles, next:self.ee.pc, crossed, deadline, limit, video:self.video.next, stop_at_vblank, kick:self.bus.kick });
             if let Some(t) = start { self.prof.ee += t.elapsed().as_nanos() as u64; }
             if crossed {
                 // Keep original IOP service times, including audio and DMA.
@@ -1088,7 +1096,10 @@ impl Ps2 {
                 // Retry a failed guard or shared access with devices current
                 // and the remainder of the original service interval.
                 let t = PROFILE.then(Instant::now);
+                #[cfg(feature="observe")]
+                let retry = self.ee.cycles;
                 self.execute_ee(limit.min(last + self.quantum()), last);
+                observe!(Slice { start:retry, end:self.ee.cycles, next:self.ee.pc, crossed:false, deadline:limit.min(last+self.quantum()), limit:last, video:self.video.next, stop_at_vblank, kick:self.bus.kick });
                 if let Some(t) = t { self.prof.ee += t.elapsed().as_nanos() as u64; }
             }
             self.retire_devices::<PROFILE>(self.ee.cycles);
@@ -1181,6 +1192,7 @@ impl Ps2 {
             now = last;
         }
         self.wait.finish(now - start, &mut self.ee, &mut self.bus);
+        observe!(EeWait { start, end: now });
         vblank
     }
 
@@ -1228,14 +1240,27 @@ impl Ps2 {
         // stops at device reads before crossing this window.
         let vu_visible = b.vu1.running()
             && b.intc.mask & ((1 << intc::INT_VU1) | (1 << intc::INT_GS)) != 0;
-        if limit <= end || end.saturating_sub(now) != self.quantum()
-            || b.vu0.running() || vu_visible || b.dma_requests() != 0 || b.ipu.converting()
-            || !b.vif0.no_work() || !b.vif1.no_work() || b.gif.queued()
-            || b.gif.vif_mask != b.vif1.mskpath3 || b.vif0.irq || b.vif1.irq
-            || b.sif.sbus_to_ee || !b.sif.fifo1.is_empty() || b.gs.irq() != self.gs_irq
-            || b.trace.is_some() || !self.iop.fifo_signalling()
-            || (self.attached && b.gs.events.as_ref().is_some_and(|ev| ev.len() != self.scanned))
-        { return end; }
+        // Keep a single list of guards. Observers see concurrent blockers,
+        // while ordinary dispatch retains short-circuit evaluation.
+        macro_rules! blocked {
+            ($($gate:expr),+ $(,)?) => {{
+                #[cfg(feature="observe")]
+                {
+                    let blocked = [$($gate),+];
+                    observe!(Gates { dma:b.dma_requests() as u32, blocked });
+                    blocked.into_iter().any(|v| v)
+                }
+                #[cfg(not(feature="observe"))]
+                { $($gate)||+ }
+            }};
+        }
+        if blocked!(
+            limit <= end, end.saturating_sub(now) != self.quantum(), b.vu0.running(), vu_visible,
+            b.dma_requests() != 0, b.ipu.converting(), !b.vif0.no_work(), !b.vif1.no_work(),
+            b.gif.queued(), b.gif.vif_mask != b.vif1.mskpath3, b.vif0.irq, b.vif1.irq,
+            b.sif.sbus_to_ee, !b.sif.fifo1.is_empty(), b.gs.irq() != self.gs_irq, b.trace.is_some(),
+            !self.iop.fifo_signalling(), self.attached && b.gs.events.as_ref().is_some_and(|ev| ev.len() != self.scanned),
+        ) { return end; }
         // IOP data delivered at the first service point can first reach
         // EE RAM via a sleeping SIF0 at the *following* DMA pump.
         let wake = if b.dmac.ch[dmac::CH_SIF0].running() {
@@ -1249,7 +1274,12 @@ impl Ps2 {
 
     #[inline]
     fn step_ee(&mut self, slice_end: u64) {
+        timed!(crate::observe::Activity::Interpreter);
+        observe!(EeStep { pc: self.ee.pc, cycle: self.ee.cycles });
         if self.ee.try_step(&mut self.bus) == 0 {
+            observe!(Cop2Wait { pc:self.ee.pc });
+            #[cfg(feature="debug")]
+            if let Some(h) = &mut self.bus.ram.debug { h.stalled = true; }
             // Only COP2 interlocks suspend issue. Catch VU0 up and
             // stop at the first event or program end, whichever is
             // earlier. Short microprograms can finish between two
@@ -1270,9 +1300,13 @@ impl Ps2 {
 
     #[inline]
     fn execute_ee(&mut self, slice_end: u64, _limit: u64) -> bool {
+        timed!(crate::observe::Activity::Ee);
+        observe!(EeRun { pc: self.ee.pc, cycle: self.ee.cycles, deadline: slice_end });
         self.bus.kick = false;
         #[cfg(target_arch = "x86_64")]
         let mut horizon = self.native_horizon(slice_end, _limit);
+        #[cfg(target_arch = "x86_64")]
+        observe!(Horizon { deadline: slice_end, horizon, limit: _limit, dma_requests: self.bus.dma_requests() as u32 });
         self.lend_iop_ram();
         if self.jumps.is_some() {
             while self.ee.cycles < slice_end && !self.bus.kick {
@@ -1309,6 +1343,8 @@ impl Ps2 {
                         if self.vu_worker.is_none() { self.vu_overlap = false; }
                     }
                     let worker = if eligible { self.vu_worker.as_mut() } else { None };
+                    #[cfg(feature="observe")]
+                    let from = (self.ee.pc, self.ee.cycles, Instant::now());
                     let (done, stop) = self.jit.run_window_job(
                         &mut self.ee,
                         &mut self.bus,
@@ -1316,6 +1352,7 @@ impl Ps2 {
                         &mut horizon,
                         worker,
                     );
+                    observe!(Window {pc:from.0, next:self.ee.pc, start:from.1, end:self.ee.cycles, deadline:slice_end, done, delay:self.ee.in_delay, kick:self.bus.kick, ns:from.2.elapsed().as_nanos() as u64});
                     if let Some(stop) = stop {
                         // The job ran VU1 to the slice end (or stopped it):
                         // same retirement as `run_vu` would give at this
@@ -1364,6 +1401,8 @@ impl Ps2 {
 
     /// Brings every unit up to the EE's clock.
     fn retire_devices<const PROFILE: bool>(&mut self, now: u64) {
+        timed!(crate::observe::Activity::Retire);
+        observe!(Retire { cycle: now });
         let dt = now - self.synced;
         self.synced = now;
         self.bus.now = now;
@@ -1406,6 +1445,7 @@ impl Ps2 {
             self.finish_vu(1, now, Some(stop));
         }
         if !overlap { self.run_vu(1, now); }
+        observe!(Devices {start:now-dt,end:now,overlap});
         let dma_start = PROFILE.then(Instant::now);
         if let (Some(a), Some(b)) = (vu_start, dma_start) {
             // Account for the critical path once, charging only exposed
@@ -1474,6 +1514,7 @@ impl Ps2 {
     }
 
     fn pump_elapsed(&mut self, dt: u64) {
+        timed!(crate::observe::Activity::Pump);
         let b = &mut self.bus;
         b.dmac.frac += dt * dmac::QW_PER_BUSCLK;
         let slots = b.dmac.frac / crate::timer::EE_PER_BUSCLK;
@@ -1505,10 +1546,12 @@ impl Ps2 {
         {
             self.pump(slots);
         }
+        else { observe!(EmptyPump { slots }); }
     }
 
     /// Interrupt lines sampled after a sync.
     fn lines(&mut self) {
+        timed!(crate::observe::Activity::Lines);
         let b = &mut self.bus;
         let g = b.gs.irq();
         if g && !self.gs_irq {
@@ -1539,6 +1582,8 @@ impl Ps2 {
         #[cfg(not(target_arch = "x86_64"))]
         let join = None;
         let mut host = Vu0Host { vu1: &mut b.vu1, join };
+        #[cfg(feature = "debug")]
+        if let Some(h) = &mut b.ram.debug { return h.run(&mut b.vu0, budget, &mut host); }
         #[cfg(target_arch="x86_64")]
         let stop = self.vu0_jit.run_zero(&mut b.vu0, &mut host, budget, b.micro_gen[0]);
         #[cfg(not(target_arch="x86_64"))]
@@ -1547,6 +1592,8 @@ impl Ps2 {
     }
 
     fn run_vu(&mut self, unit: usize, now: u64) {
+        observe!(VuService {unit:unit as u8, start:if unit==0 {self.bus.vu0.cycle} else {self.bus.vu1.cycle}, end:now});
+        timed!(if unit == 0 { crate::observe::Activity::VU0 } else { crate::observe::Activity::VU1 });
         #[cfg(target_arch = "x86_64")]
         if unit == 1 && self.bus.vu1_ahead.is_some() {
             let b = &mut self.bus;
@@ -1570,6 +1617,12 @@ impl Ps2 {
                 self.issue_vu0(budget)
             } else {
                 let mut host = Vu1Host { gif: &mut b.gif };
+                #[cfg(feature = "debug")]
+                if let Some(h) = &mut b.ram.debug {
+                    let stop = h.run(&mut b.vu1, budget, &mut host);
+                    self.finish_vu(1, now, Some(stop));
+                    return;
+                }
                 #[cfg(target_arch = "x86_64")]
                 let stop = self.vu_jit.run_generation(&mut b.vu1, &mut host, budget, b.micro_gen[1]);
                 #[cfg(not(target_arch = "x86_64"))]
@@ -1583,6 +1636,8 @@ impl Ps2 {
     }
 
     fn finish_vu(&mut self, unit: usize, now: u64, result: Option<VuStop>) {
+        #[cfg(feature="observe")]
+        crate::observe::flush_kicks();
         let b = &mut self.bus;
         if let Some(stop) = result {
             let line = if unit == 0 {
@@ -1613,6 +1668,7 @@ impl Ps2 {
         loop {
             let mut progress = false;
             if slots > 0 && self.bus.dma_requests() != 0 {
+                timed!(crate::observe::Activity::Dma);
                 let used = self.bus.dma_run(&mut self.ee.scratchpad[..], slots);
                 slots -= used;
                 progress |= used > 0;
@@ -1634,6 +1690,10 @@ impl Ps2 {
     }
 
     fn run_iop(&mut self, now: u64) {
+        observe!(IopService { start:self.iop.cycles()*IOP_DIV,end:now });
+        #[cfg(feature="observe")]
+        if let Some(pc) = self.iop.observed_pc() { observe!(IopBoundary {pc, cycle:self.iop.cycles()}); }
+        timed!(crate::observe::Activity::Iop);
         let b = &mut self.bus;
         let mut ctx = IopCtx {
             ee_ram: &b.ram,
@@ -1671,6 +1731,7 @@ impl Ps2 {
         #[cfg(target_arch="x86_64")]
         self.iop.flush_scheduled();
         let at = self.video.next;
+        observe!(Video {cycle:at, vblank:!self.video.in_hblank && self.video.line == self.video.vblank_line});
         if self.video.in_hblank {
             self.bus.timers.hblank_end();
             self.video.in_hblank = false;

@@ -101,6 +101,7 @@ impl Renderer for GpuRenderer {
     }
 
     fn sync_to(&mut self, gs: &mut Gs) {
+        timed!(crate::observe::Activity::Readback);
         self.wait(|g| g.sync_to(gs));
     }
 
@@ -120,6 +121,7 @@ impl Renderer for GpuRenderer {
         // Make room first, timed as a wait (`GsGpu::present` would wait
         // for the oldest picture itself).
         while self.g.in_flight() >= MAX_IN_FLIGHT {
+            timed!(crate::observe::Activity::Scanout);
             if let Some(p) = self.wait(|g| g.finish()) {
                 self.done = Some(p);
             }
@@ -139,6 +141,7 @@ impl Renderer for GpuRenderer {
     fn finish(&mut self) -> Option<RenderedPicture> {
         let mut last = self.done.take();
         while self.g.in_flight() > 0 {
+            timed!(crate::observe::Activity::Scanout);
             if let Some(p) = self.wait(|g| g.finish()) {
                 last = Some(p);
             }
@@ -277,6 +280,7 @@ impl Parallel {
     fn collect(&mut self, block: bool) -> bool {
         let result = if block {
             let start = Instant::now();
+            timed!(crate::observe::Activity::WorkerWait);
             let ready = self.rx.recv().expect("GS worker stopped");
             self.waited += start.elapsed().as_nanos() as u64;
             ready
@@ -300,6 +304,7 @@ impl Parallel {
 
     fn enqueue(&mut self, events:&mut Vec<GsEvent>, display:Option<(Crtc,u16,PresentOpts)>) -> bool {
         while self.free.is_empty() {
+            timed!(crate::observe::Activity::Queue);
             self.collect(true);
         }
         if self.error().is_some() { return false; }
@@ -310,6 +315,7 @@ impl Parallel {
         // Offer work before the rendezvous. Keep the same one-field
         // latency, including during load.
         if show {
+            timed!(crate::observe::Activity::Scanout);
             while self.presenting { self.collect(true); }
             self.presenting = true;
         }
@@ -318,6 +324,7 @@ impl Parallel {
 
     fn renderer(&mut self) -> &mut GpuRenderer {
         if self.local.is_none() {
+            timed!(crate::observe::Activity::Barrier);
             self.tx.send(Command::Barrier).expect("GS worker stopped");
             while self.local.is_none() { self.collect(true); }
         }

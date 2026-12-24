@@ -197,6 +197,8 @@ pub fn cfc2_observes_vu1(reg: u32) -> bool {
 /// disarms it before touching RAM, including through a bus mirror.
 /// Stamps are host cache metadata, never part of a save state.
 pub struct EeRam {
+    #[cfg(feature = "debug")]
+    pub(crate) debug: Option<Box<crate::debug::Hooks>>,
     data: Box<[u8]>,
     #[cfg(target_arch="x86_64")]
     stamps: Box<[std::sync::atomic::AtomicU64]>,
@@ -206,8 +208,14 @@ pub struct EeRam {
     fresh: ([std::sync::atomic::AtomicU64; RAM_SIZE / 4096 / 64], std::sync::atomic::AtomicBool, std::sync::atomic::AtomicU64),
 }
 impl EeRam {
+    #[cfg(feature = "debug")]
+    pub(crate) fn debug_parts(&mut self) -> (&[u8], &mut crate::debug::Hooks) {
+        (&self.data, self.debug.as_deref_mut().expect("active session"))
+    }
     fn new() -> Self {
         Self {
+            #[cfg(feature = "debug")]
+            debug: None,
             data: vec![0; RAM_SIZE].into_boxed_slice(),
             #[cfg(target_arch="x86_64")]
             stamps: (0..RAM_SIZE/4096).map(|_| 0.into()).collect(),
@@ -272,6 +280,9 @@ impl EeRam {
 
     #[inline]
     pub(crate) fn invalidate(&self, _off:usize) {
+        #[cfg(target_arch="x86_64")]
+        #[cfg(feature="observe")]
+        if self.stamps[_off>>12].load(std::sync::atomic::Ordering::Relaxed) != 0 { observe!(Invalidate { page: (_off >> 12) as u32 }); }
         #[cfg(target_arch="x86_64")]
         self.stamps[_off>>12].store(0,std::sync::atomic::Ordering::Relaxed);
     }
@@ -830,6 +841,8 @@ impl Bus {
     #[inline(always)]
     fn ram_write(&mut self, addr: u32, v: &[u8]) {
         let o = (addr & RAM_MASK) as usize;
+        #[cfg(feature = "debug")]
+        self.ram.note_write(o, v, crate::debug::Source::Ee);
         self.ram.write_span(o,v.len()).copy_from_slice(v);
     }
 
@@ -936,6 +949,11 @@ impl Bus {
 }
 
 impl EeBus for Bus {
+    #[cfg(feature = "debug")]
+    fn fetch32(&mut self, addr:u32) -> u32 {
+        if addr < RAM_WINDOW_END { u32::from_le_bytes(self.ram_read(addr)) }
+        else { u32::from_le_bytes(self.read_slow(addr)) }
+    }
     fn cache_op(&mut self, op: u32, addr: u32) {
         // Index ops carry a virtual address (set / way bits only).
         if matches!(op, 0x14 | 0x16) || addr < RAM_WINDOW_END {
@@ -945,6 +963,8 @@ impl EeBus for Bus {
     #[inline(always)]
     fn read8(&mut self, addr: u32) -> u8 {
         if addr < RAM_WINDOW_END {
+            #[cfg(feature = "debug")]
+            self.ram.note_read((addr & RAM_MASK) as usize, 1);
             return self.ram[(addr & RAM_MASK) as usize];
         }
         self.read_slow::<1>(addr)[0]
@@ -952,6 +972,8 @@ impl EeBus for Bus {
     #[inline(always)]
     fn read16(&mut self, addr: u32) -> u16 {
         if addr < RAM_WINDOW_END {
+            #[cfg(feature = "debug")]
+            self.ram.note_read((addr & RAM_MASK) as usize, 2);
             return u16::from_le_bytes(self.ram_read(addr));
         }
         u16::from_le_bytes(self.read_slow(addr))
@@ -959,6 +981,8 @@ impl EeBus for Bus {
     #[inline(always)]
     fn read32(&mut self, addr: u32) -> u32 {
         if addr < RAM_WINDOW_END {
+            #[cfg(feature = "debug")]
+            self.ram.note_read((addr & RAM_MASK) as usize, 4);
             return u32::from_le_bytes(self.ram_read(addr));
         }
         u32::from_le_bytes(self.read_slow(addr))
@@ -966,6 +990,8 @@ impl EeBus for Bus {
     #[inline(always)]
     fn read64(&mut self, addr: u32) -> u64 {
         if addr < RAM_WINDOW_END {
+            #[cfg(feature = "debug")]
+            self.ram.note_read((addr & RAM_MASK) as usize, 8);
             return u64::from_le_bytes(self.ram_read(addr));
         }
         u64::from_le_bytes(self.read_slow(addr))
@@ -973,6 +999,8 @@ impl EeBus for Bus {
     #[inline(always)]
     fn read128(&mut self, addr: u32) -> u128 {
         if addr < RAM_WINDOW_END {
+            #[cfg(feature = "debug")]
+            self.ram.note_read((addr & RAM_MASK) as usize, 16);
             return u128::from_le_bytes(self.ram_read(addr));
         }
         u128::from_le_bytes(self.read_slow(addr))
@@ -980,7 +1008,7 @@ impl EeBus for Bus {
     #[inline(always)]
     fn write8(&mut self, addr: u32, v: u8) {
         if addr < RAM_WINDOW_END {
-            self.ram.write_span((addr & RAM_MASK) as usize,1)[0] = v;
+            self.ram_write(addr, &[v]);
             return;
         }
         self.write_slow(addr, &[v]);
@@ -1117,6 +1145,7 @@ impl EeBus for Bus {
         let Some(mut h) = self.hle.take() else {
             return false;
         };
+        timed!(crate::observe::Activity::Hle);
         let r = h.ee_step(cpu, self);
         if self.hle.is_none() {
             self.hle = Some(h);
