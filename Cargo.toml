@@ -24,12 +24,24 @@ wgpu = { version = "30.0.1", optional = true, features = ["static-dxc"] }
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 dynasmrt = "5"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 observe = []
 debug = []
+profile = ["observe"]
 jit-metrics = []
 default = ["host-gpu"]
 host-gpu = ["dep:wgpu"]
+
+[[example]]
+name = "observe_profile"
+required-features = ["profile"]
+
+[[test]]
+name = "profile"
+required-features = ["profile"]
 
 [dev-dependencies]
 png = "0.17"

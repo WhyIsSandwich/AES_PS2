@@ -2,6 +2,10 @@
 
 #[cfg(feature = "observe")]
 pub mod observe;
+#[cfg(feature = "profile")]
+pub mod sampler;
+#[cfg(feature = "profile")]
+pub mod profile;
 
 macro_rules! observe {
     ($event:ident { $($fields:tt)* }) => {
@@ -52,6 +56,10 @@ pub mod vif;
 #[cfg(feature = "debug")]
 pub use machine::debug;
 pub use machine::{GpuWaitBreakdown, Profile, Ps2};
+#[cfg(feature = "profile")]
+pub use profile::Snapshot;
+#[cfg(feature = "profile")]
+pub use sampler::{SampleReport, Sampler};
 
 #[cfg(test)]
 mod tests;

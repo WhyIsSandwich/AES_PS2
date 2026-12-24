@@ -43,6 +43,7 @@ dependencies = [
  "aruanps2-iop",
  "aruanps2-vu",
  "dynasmrt",
+ "libc",
  "png",
  "wgpu",
 ]
