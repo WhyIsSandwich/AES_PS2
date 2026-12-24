@@ -1498,8 +1498,37 @@ fn decoder_covers_the_whole_upper_table() {
 
 #[cfg(target_arch="x86_64")]
 #[test]
+fn avx2_partial_results_preserve_mxcsr_with_signalling_nan_lanes() {
+    if !std::is_x86_feature_detected!("avx2") { return; }
+    use std::arch::asm;
+    let mode = 0x5f84u32; // Round up, all exceptions masked, divide-by-zero sticky.
+    for op in [Fmac::Add, Fmac::Sub, Fmac::Mul, Fmac::Madd, Fmac::Msub] {
+        for active in [0x3f80_0123, 0x7fff_ffff, 0x0080_0000, 0x8000_0000] {
+            let a = [active, 0x7f80_0001, 0xff80_0010, active];
+            let b = [0xbf80_0678, 0, 0, 0x3f00_0001];
+            let (mut host, mut after) = (0u32, 0u32);
+            // SAFETY: AVX2 was detected. Restore the caller's environment
+            // before doing any comparisons or calling assertion machinery.
+            let packed = unsafe {
+                asm!("stmxcsr [{h}]", "ldmxcsr [{m}]", h = in(reg) &mut host,
+                    m = in(reg) &mode, options(nostack, preserves_flags));
+                let result = packed_fmac_avx2(op, a, b, a, 9);
+                asm!("stmxcsr [{a}]", "ldmxcsr [{h}]", a = in(reg) &mut after,
+                    h = in(reg) &host, options(nostack, preserves_flags));
+                result
+            };
+            assert_eq!(after, mode);
+            let (vals, flags) = packed.unwrap();
+            let (exact, mac) = unsafe { exact_avx2(op, a, b, a, 9) }.unwrap();
+            assert_eq!((vals[0], vals[3], flags), (exact[0], exact[3], mac));
+        }
+    }
+}
+
+#[cfg(target_arch="x86_64")]
+#[test]
 fn packed_fmac_matches_integer_model() {
-    if !std::is_x86_feature_detected!("avx512f") { return; }
+    if MathBackend::host() == MathBackend::Scalar { return; }
     let mut vu = Vu::new(0);
     let mut seed = 49u32;
     let mut random = || {
@@ -1521,7 +1550,7 @@ fn packed_fmac_matches_integer_model() {
                 for k in 0..4 {
                     if dest & fbit(k) == 0 { a[k as usize] = 0xff800000; }
                 }
-                let (v,flags)=unsafe {packed_fmac(op,a,vu.vf[2],vu.acc,dest)}.unwrap();
+                let (v,flags) = packed_result(op,a,vu.vf[2],vu.acc,dest).unwrap();
                 assert_eq!(scalar.mac,Some(flags));
                 for k in 0..4 {
                     if dest & fbit(k) != 0 { assert_eq!(v[k as usize],scalar.vals[k as usize]); }
@@ -1538,7 +1567,7 @@ fn packed_fmac_matches_integer_model() {
 #[cfg(target_arch="x86_64")]
 #[test]
 fn packed_math_matches_integer_model_for_every_operand_class() {
-    if !std::is_x86_feature_detected!("avx512f") { return; }
+    if MathBackend::host() == MathBackend::Scalar { return; }
     let mut vu = Vu::new(1);
     let mut seed = 0x2545_F491u32;
     let mut random = || {
@@ -1674,7 +1703,7 @@ fn issue_log_retires_like_landing_each_record_in_order() {
 #[test]
 fn division_and_root_of_normals_equal_the_host_rounding_toward_zero() {
     use std::arch::x86_64::*;
-    if !std::arch::is_x86_feature_detected!("avx512f") {
+    if MathBackend::host() != MathBackend::Avx512 {
         return;
     }
     #[target_feature(enable = "avx512f")]

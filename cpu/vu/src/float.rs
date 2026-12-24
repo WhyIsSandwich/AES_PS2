@@ -136,10 +136,12 @@ pub fn add(a: u32, b: u32) -> FRes {
     pack(s, e_hi + (p - 62), mant)
 }
 
+#[inline]
 pub fn sub(a: u32, b: u32) -> FRes {
     add(a, b ^ SIGN)
 }
 
+#[inline]
 pub fn mul(a: u32, b: u32) -> FRes {
     let (sa, ea, ma) = parts(a);
     let (sb, eb, mb) = parts(b);

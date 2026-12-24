@@ -38,6 +38,7 @@ use dynasmrt::{
 mod alloc;
 mod chain;
 mod direct;
+mod fpu;
 use crate::code;
 // Only the primary way is directly reachable from generated code.
 // Cover a 256 KiB instruction footprint before folding higher bits.
@@ -2121,7 +2122,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     let mut dependent_load = false;
     let mut cached = None;
     let mut allocated_until = 0;
-    let mut fp_regs = [None;3];
+    let mut fp = fpu::Fpu::default();
     dynasm!(a; .arch x64; start:);
     // Collapse ADDIU counter,-1 / BNE counter,zero / NOP. R9 holds
     // complete iterations before the nearest device or timer event.
@@ -2165,9 +2166,6 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
             dynasm!(a;cmp r10d,next;je >linked;or r9d,prefix;shl r9,32
                 ;mov eax,r10d;or rax,r9;ret;linked:);
         }
-        // XMM3..5 hold live FPRs, XMM0..2 are the arithmetic inputs.
-        // Every external call and non-FMAC operation terminates the range.
-        if !arithmetic(i.op) { fp_regs.fill(None); }
         if !iop && (n==0 || !branch(ops[n-1].op)) {
             let count = alloc::emit(&mut a,&ops[n..],access.len()==1,&mut slot,&displacements);
             if count != 0 {
@@ -2407,85 +2405,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
             let foff = i.rd as i32 * 4;
             let fd = i.sa as i32 * 4;
             if arithmetic(i.op) {
-                let op = i.raw & 63;
-                let fast = std::is_x86_feature_detected!("avx512f")
-                    && matches!(op,0..=2 | 24..=26 | 28..=31);
-                if fast {
-                    // With normal inputs in this interval both the product
-                    // and a cancellation result remain normal or exactly
-                    // zero. Use EVEX per-operation rounding, never MXCSR.
-                    dynasm!(a;lea r11,[rcx+FPR]);
-                    for (k,r) in [i.rd,i.rt].into_iter().enumerate() {
-                        let x=k as u8;
-                        let at=r as i32*4;
-                        if let Some(j) = fp_regs.iter().position(|v| *v==Some(r)) {
-                            let host=j as u8+3;
-                            dynasm!(a;movaps Rx(x),Rx(host));
-                        } else {
-                            dynasm!(a;movd Rx(x),DWORD [r11+at]);
-                        }
-                        dynasm!(a;movd eax,Rx(x);and eax,0x7fff_ffff;jz >valid
-                            ;sub eax,80<<23;cmp eax,96<<23;jae >slow_fp;valid:);
-                    }
-                    if op>=28 {
-                        dynasm!(a;movd xmm2,DWORD [rcx+ACC];movd eax,xmm2
-                            ;and eax,0x7fff_ffff;jz >valid;sub eax,80<<23
-                            ;cmp eax,96<<23;jae >slow_fp;valid:);
-                    }
-                    // VADDSS/VSUBSS/VMULSS xmm0,xmm0,xmm1,{rz-sae}.
-                    // Two instructions for MADD/MSUB preserve the EE's
-                    // separately truncated product.
-                    let opcode = match op { 0|24=>0x58,1|25=>0x5c,_=>0x59 };
-                    a.extend([0x62u8,0xf1,0x7e,0x78,opcode,0xc1]);
-                    if op>=28 {
-                        a.extend([0x62u8,0xf1,0x6e,0x78,if op&1==0 {0x58} else {0x5c},0xc0]);
-                    }
-                    let clear = !(aruanps2_ee::fcr::O|aruanps2_ee::fcr::U) as i32;
-                    dynasm!(a;and DWORD [rcx+FCR],clear);
-                    if matches!(op,24..=26|30|31) {
-                        dynasm!(a;movd DWORD [rcx+ACC],xmm0);
-                    } else {
-                        dynasm!(a;movd DWORD [r11+fd],xmm0);
-                        // Keep a result if read again before the next
-                        // barrier. Evict the value used farthest ahead.
-                        let future = |reg:u8| {
-                            for (pos,next) in ops[n+1..].iter().enumerate() {
-                                if !arithmetic(next.op) { break; }
-                                if next.rd==reg || next.rt==reg { return pos; }
-                                if next.sa==reg { break; }
-                            }
-                            usize::MAX
-                        };
-                        for v in &mut fp_regs {
-                            if *v==Some(i.sa) { *v=None; }
-                        }
-                        if future(i.sa)!=usize::MAX {
-                            let j = (0..3).max_by_key(|&j| fp_regs[j].map_or(usize::MAX,future)).unwrap();
-                            fp_regs[j]=Some(i.sa);
-                            let host=j as u8+3;
-                            dynasm!(a;movaps Rx(host),xmm0);
-                        }
-                    }
-                    dynasm!(a;jmp >after_fp;slow_fp:);
-                } else { fp_regs.fill(None); }
-                // Preserve base pointers, remaining budget and branch target.
-                // Five pushes align the Win64 call and leave 32 bytes of home space.
-                let addr = scalar as *const () as i64;
-                dynasm!(a;push rcx;push rdx;push r8;push r9;push r10;sub rsp,32
-                    ;lea rdx,[rcx+ACC];lea r8,[rcx+FCR];lea rcx,[rcx+FPR]
-                    ;mov r9d,i.raw as i32;mov rax,QWORD addr;call rax
-                    ;add rsp,32;pop r10;pop r9;pop r8;pop rdx;pop rcx);
-                if fast {
-                    // Scalar fallback may clobber all volatile SIMD registers.
-                    for (j,reg) in fp_regs.iter().enumerate() {
-                        if let Some(r) = reg {
-                            let host=j as u8+3;
-                            let at=*r as i32*4;
-                            dynasm!(a;lea r11,[rcx+FPR];movd Rx(host),DWORD [r11+at]);
-                        }
-                    }
-                    dynasm!(a;after_fp:);
-                }
+                fp.emit(&mut a, &ops[n..], exits & (1 << (n+1)) != 0);
                 continue;
             }
             if matches!(i.op, MovS | AbsS | NegS) {
@@ -2777,6 +2697,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     if ops.iter().any(|i| likely(i.op)) {
         dynasm!(a;annul:;dec r9d;bts r9d,31;mov eax,r10d;shl r9,32;or rax,r9;ret);
     }
+    fp.finish(&mut a);
     if let Some(l) = linked.filter(|_| !tail_link) { entry = l.emit(&mut a); }
     #[cfg(feature = "observe")]
     let len = a.offset().0;

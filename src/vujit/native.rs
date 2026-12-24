@@ -283,13 +283,48 @@ impl Exits {
     }
 }
 
+// The first 16 bytes of TEMP hold one vector across a helper call.
+// Both the micro and macro frames reserve at least 24 bytes here.
+// Chained micro blocks share this save until their common exit.
+const HOST_MODE: i32 = TEMP + 16;
+const VU_MODE: i32 = TEMP + 20;
+
+pub(super) fn avx2() -> bool {
+    aruanps2_vu::MathBackend::host() == aruanps2_vu::MathBackend::Avx2
+}
+
+pub(super) fn enter_avx2(a: &mut Assembler) {
+    if avx2() {
+        // Truncate, mask all exceptions, keep tiny results for unexact().
+        dynasm!(a; stmxcsr [rsp+HOST_MODE]; mov DWORD [rsp+VU_MODE],0x7f80
+            ; ldmxcsr [rsp+VU_MODE]);
+    }
+}
+
+pub(super) fn leave_avx2(a: &mut Assembler) {
+    if avx2() { dynasm!(a; ldmxcsr [rsp+HOST_MODE]); }
+}
+
 // EVEX packed {rz-sae} leaves host rounding untouched. Round the product
 // independently before adding or subtracting it from ACC.
 fn compute_packed(a:&mut Assembler,op:Fmac) {
+    if avx2() {
+        match op {
+            Fmac::Add => dynasm!(a; vaddps xmm0,xmm0,xmm1),
+            Fmac::Sub => dynasm!(a; vsubps xmm0,xmm0,xmm1),
+            _ => dynasm!(a; vmulps xmm0,xmm0,xmm1),
+        }
+        return;
+    }
     let opcode=match op { Fmac::Add=>0x58, Fmac::Sub=>0x5c, _=>0x59 };
     a.extend([0x62u8,0xf1,0x7c,0x78,opcode,0xc1]);
 }
 fn accumulate_packed(a:&mut Assembler,op:Fmac) {
+    if avx2() {
+        if op == Fmac::Madd { dynasm!(a; vaddps xmm0,xmm2,xmm0); }
+        else { dynasm!(a; vsubps xmm0,xmm2,xmm0); }
+        return;
+    }
     let second=if op==Fmac::Madd {0x58} else {0x5c};
     a.extend([0x62u8,0xf1,0x6c,0x78,second,0xc0]);
 }
@@ -729,10 +764,11 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,simd:
             (Some(ft),dest)
         }
         Upper::Itof{n,dest,ft,fs}=>{
-            // VCVTDQ2PS with embedded truncation, followed by an exact
+            // VCVTDQ2PS with truncation, followed by an exact
             // power-of-two scale (all nonzero results remain normal).
             dynasm!(a; movdqu xmm0,[rbx+vf(fs)]);
-            a.extend([0x62u8,0xf1,0x7c,0x78,0x5b,0xc0]);
+            if avx2() { dynasm!(a; vcvtdq2ps xmm0,xmm0); }
+            else { a.extend([0x62u8,0xf1,0x7c,0x78,0x5b,0xc0]); }
             dynasm!(a; vzeroupper);
             if n!=0 {
                 let scale=(127-n as i32)<<23;
@@ -923,8 +959,11 @@ fn device(a:&mut Assembler,pair:&MicroPair,function:i64,modal:bool) {
     let ptr=pair as *const MicroPair as i64;
     dynasm!(a; mov [rbx+CLOCK],r9; mov [rsp+40],r9; movdqu [rsp+TEMP],xmm0; mov rcx,rbx
         ; mov rdx,QWORD ptr; mov r8,rsi; mov rax,QWORD function);
+    // External devices (notably graphics) run in the caller's mode.
     if modal { ordinary(a,true); }
+    leave_avx2(a);
     dynasm!(a; call rax);
+    if avx2() { dynasm!(a; ldmxcsr [rsp+VU_MODE]); }
     if modal { ordinary(a,false); }
     dynasm!(a; movdqu xmm0,[rsp+TEMP]; mov r9,[rsp+40]; lea r8,[r9+4]);
 }
@@ -965,12 +1004,14 @@ fn quotient(a:&mut Assembler,pair:&MicroPair,num:Option<(u8,u8)>,den:(u8,u8),mod
     let latency=if let Some(num)=num {
         dynasm!(a; mov eax,[rbx+field(num)]; mov ecx,eax; shr ecx,23; and ecx,255
             ; dec ecx; cmp ecx,253; ja =>slow; movd xmm1,eax; movd xmm2,edx; xor r10d,r10d);
-        a.extend([0x62u8,0xf1,0x76,0x78,0x5e,0xca]); // vdivss xmm1,xmm1,xmm2,{rz-sae}
+        if avx2() { dynasm!(a; vdivss xmm1,xmm1,xmm2); }
+        else { a.extend([0x62u8,0xf1,0x76,0x78,0x5e,0xca]); }
         DIV_LATENCY
     } else {
         // The root of the magnitude; a negative radicand raises I (bit 4).
         dynasm!(a; mov r10d,edx; shr r10d,31; shl r10d,4; and edx,0x7fff_ffff; movd xmm2,edx);
-        a.extend([0x62u8,0xf1,0x76,0x78,0x51,0xca]); // vsqrtss xmm1,xmm1,xmm2,{rz-sae}
+        if avx2() { dynasm!(a; vsqrtss xmm1,xmm1,xmm2); }
+        else { a.extend([0x62u8,0xf1,0x76,0x78,0x51,0xca]); }
         SQRT_LATENCY
     };
     let lat=latency as i32;

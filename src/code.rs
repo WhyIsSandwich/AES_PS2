@@ -8,6 +8,31 @@
 use dynasmrt::{ExecutableBuffer, mmap::MutableBuffer};
 use std::sync::Arc;
 
+/// Run generated code with round-up and several sticky flags already set.
+/// Restore the test thread's own environment even if the check fails.
+#[cfg(test)]
+pub(crate) fn check_mxcsr<T>(run: impl FnOnce() -> T) -> T {
+    use std::arch::asm;
+    struct Restore(u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe { asm!("ldmxcsr [{p}]", p = in(reg) &self.0, options(nostack, preserves_flags)); }
+        }
+    }
+    let mut host = Restore(0);
+    let mode = 0x5fa5u32;
+    unsafe {
+        asm!("stmxcsr [{host}]", "ldmxcsr [{mode}]",
+            host = in(reg) &mut host.0, mode = in(reg) &mode, options(nostack, preserves_flags));
+    }
+    let result = run();
+    let mut actual = 0u32;
+    unsafe { asm!("stmxcsr [{p}]", p = in(reg) &mut actual, options(nostack, preserves_flags)); }
+    drop(host);
+    assert_eq!(actual, mode, "generated code changed MXCSR");
+    result
+}
+
 /// Memory mapped twice.
 pub(crate) struct Views { write: *mut u8, run: *const u8, size: usize }
 

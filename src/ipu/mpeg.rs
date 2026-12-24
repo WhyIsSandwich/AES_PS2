@@ -75,18 +75,93 @@ const BASIS: [[i32; 8]; 8] = [
     [5793, -8035, 7568, -6811, 5793, -4551, 3135, -1598],
 ];
 fn idct(f: &[i32; 64]) -> [i16; 64] {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2.
+        return unsafe { idct_avx2(f) };
+    }
     if f[1..].iter().all(|&x| x == 0) {
         return [((f[0] + 4) >> 3) as i16; 64];
     }
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        #[target_feature(enable = "avx2")]
-        fn wide(f: &[i32; 64]) -> [i16; 64] { idct_rows(f) }
-        // SAFETY: the processor has AVX2.
-        return unsafe { wide(f) };
-    }
     idct_rows(f)
 }
+
+/// Eight horizontal outputs per VPMADDWD. The decoder clamps each
+/// coefficient to 12 signed bits, so even 8 * 2048 * 8035 fits in i32.
+/// Preserve full Q14 rows for the signed 32 x 32 -> 64 vertical pass.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn idct_avx2(f: &[i32; 64]) -> [i16; 64] {
+    use std::arch::x86_64::*;
+    // Interleave the two weights of each dot product in output order.
+    const PAIRS: [[i16; 16]; 4] = {
+        let mut pairs = [[0; 16]; 4];
+        let mut i = 0;
+        while i < 4 {
+            let mut x = 0;
+            while x < 8 {
+                pairs[i][2 * x] = BASIS[x][2 * i] as i16;
+                pairs[i][2 * x + 1] = BASIS[x][2 * i + 1] as i16;
+                x += 1;
+            }
+            i += 1;
+        }
+        pairs
+    };
+    // SAFETY: every input row contains 32 bytes. Integer vectors and
+    // their arrays have the same layout and accept all bit patterns.
+    let (rows, _) = f.as_chunks::<8>();
+    let load = |r: usize| unsafe { _mm256_loadu_si256(rows[r].as_ptr().cast()) };
+    let weights: [__m256i; 4] = unsafe { std::mem::transmute(PAIRS) };
+    let zero = _mm256_setzero_si256();
+    let mut ac = _mm256_blend_epi32::<1>(load(0), zero);
+    for r in 1..8 { ac = _mm256_or_si256(ac, load(r)); }
+    if _mm256_testz_si256(ac, ac) != 0 {
+        return [((f[0] + 4) >> 3) as i16; 64];
+    }
+
+    // Separate passes over even and odd frequencies keep eight running
+    // sums in registers. Empty coefficient rows are common.
+    let pass = |parity: usize| {
+        let mut sums = [[zero; 2]; 4];
+        for r in (parity..8).step_by(2) {
+            let row = load(r);
+            if _mm256_testz_si256(row, row) != 0 { continue; }
+            let packed = _mm_packs_epi32(_mm256_castsi256_si128(row), _mm256_extracti128_si256::<1>(row));
+            let v = _mm256_broadcastsi128_si256(packed);
+            let p = _mm256_madd_epi16(_mm256_shuffle_epi32::<0x00>(v), weights[0]);
+            let q = _mm256_madd_epi16(_mm256_shuffle_epi32::<0x55>(v), weights[1]);
+            let s = _mm256_madd_epi16(_mm256_shuffle_epi32::<0xaa>(v), weights[2]);
+            let t = _mm256_madd_epi16(_mm256_shuffle_epi32::<0xff>(v), weights[3]);
+            // VPMULDQ uses only even dwords. Shift odd columns into place.
+            let even = _mm256_add_epi32(_mm256_add_epi32(p, q), _mm256_add_epi32(s, t));
+            let odd = _mm256_srli_epi64::<32>(even);
+            for (y, sum) in sums.iter_mut().enumerate() {
+                let b = _mm256_set1_epi32(BASIS[y][r]);
+                sum[0] = _mm256_add_epi64(sum[0], _mm256_mul_epi32(even, b));
+                sum[1] = _mm256_add_epi64(sum[1], _mm256_mul_epi32(odd, b));
+            }
+        }
+        sums
+    };
+    let (even, odd) = (pass(0), pass(1));
+    let pack = |x, y| {
+        // Interleave bits 28..59 of each Q28 sum. The maximum magnitude
+        // 64 * 2048 * 8035^2 / 2^28 fits in i16, so packing is exact.
+        let v = _mm256_blend_epi32::<0xaa>(_mm256_srli_epi64::<28>(x), _mm256_slli_epi64::<4>(y));
+        _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
+    };
+    let mut out = [_mm_setzero_si128(); 8];
+    for y in 0..4 {
+        let [a, b] = even[y].map(|v| _mm256_add_epi64(v, _mm256_set1_epi64x(1 << 27)));
+        let [c, d] = odd[y];
+        out[y] = pack(_mm256_add_epi64(a, c), _mm256_add_epi64(b, d));
+        out[7 - y] = pack(_mm256_sub_epi64(a, c), _mm256_sub_epi64(b, d));
+    }
+    // SAFETY: eight rows of eight i16 samples, as above.
+    unsafe { std::mem::transmute::<[__m128i; 8], [i16; 64]>(out) }
+}
+
 /// The transform a whole output row at a time. Most coefficient rows are
 /// empty, and lines `y` and `7 - y` differ only in the sign of what the odd
 /// rows add.
@@ -114,6 +189,22 @@ fn idct_rows(f: &[i32; 64]) -> [i16; 64] {
         }
     }
     out
+}
+
+#[test]
+fn idct_distinguishes_dc_from_every_ac_position() {
+    let mut block = [0; 64];
+    for dc in -2048..=2047 {
+        block[0] = dc;
+        assert_eq!(idct(&block), [((dc + 4) >> 3) as i16; 64]);
+    }
+    for i in 1..64 {
+        for ac in [-2048, -1, 1, 2047] {
+            block[i] = ac;
+            assert_eq!(idct(&block), idct_rows(&block), "coefficient {i} = {ac}");
+        }
+        block[i] = 0;
+    }
 }
 
 /// Against the transform written out as its definition.

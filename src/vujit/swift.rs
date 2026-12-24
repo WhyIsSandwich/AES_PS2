@@ -98,7 +98,8 @@ pub(super) const SIZE: i32 = RESULTS + 16 * LOG_PAIRS as i32 - FRAME + 15 & !15;
 
 pub(super) fn available() -> bool {
     use std::is_x86_feature_detected as has;
-    has!("avx512f") && has!("avx512vl") && has!("avx512dq") && has!("avx512bw") && has!("fma")
+    aruanps2_vu::MathBackend::host() == aruanps2_vu::MathBackend::Avx512
+        && has!("avx512vl") && has!("avx512dq") && has!("avx512bw") && has!("fma")
 }
 
 fn lane_mask(dest: u8) -> u8 { dest.reverse_bits() >> 4 }

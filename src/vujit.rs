@@ -234,12 +234,13 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
     let saved = stack - 168;
     // Eight saved registers, return address, shadow space, fifth argument.
     let delay = stack + 64 + 8 + 32;
-    let simd = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2");
+    let simd = aruanps2_vu::MathBackend::host() != aruanps2_vu::MathBackend::Scalar;
     // Preserve machine, host and event horizon in nonvolatile registers.
     dynasm!(a; .arch x64; push rbx; push rsi; push rdi; push r12; push r13; push r14; push r15; push rbp
         // The frame is longer than a page: touch those in between.
         ; mov eax,[rsp-4096]; mov eax,[rsp-8192]; sub rsp,stack; mov r14d,[rsp+delay]; mov [rsp+32],r9; xor r12d,r12d; mov r13,[rcx+clock]
         ; mov rbx,rcx; mov rsi,rdx; mov rdi,r8);
+    native::enter_avx2(&mut a);
     // External calls enter with the bytes already verified. Chained jumps
     // reuse the caller's frame, issue clock, host, delay bits and deadline.
     // A nonzero link was byte-validated in the current generation.
@@ -311,6 +312,7 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
         for n in 0..10u8 { dynasm!(a; movups Rx(6+n),[rsp+saved+16*n as i32]); }
         if modal { dynasm!(a; ldmxcsr [rsp+swift::CALLER]); }
     }
+    native::leave_avx2(&mut a);
     dynasm!(a; mov eax,r14d; add rsp,stack; pop rbp; pop r15; pop r14; pop r13; pop r12; pop rdi; pop rsi; pop rbx; ret);
     exits.emit(&mut a,&pairs);
     fast_exits.emit(&mut a,&fast_pairs);
@@ -502,11 +504,12 @@ impl MacroRun {
         let mut a = Assembler::new(0);
         let clock = std::mem::offset_of!(Vu, cycle) as i32;
         let stack = (48 + LOG_PAIRS * 8 + 24) as i32;
-        let simd = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2");
+        let simd = aruanps2_vu::MathBackend::host() != aruanps2_vu::MathBackend::Scalar;
         // RCX = machine, RDX = end clock. R14D counts issued operations.
         dynasm!(a; .arch x64; push rbx; push rsi; push rdi; push r12; push r13; push r14; sub rsp,stack
             ; mov rbx,rcx; mov rdi,rdx; xor esi,esi; xor r12d,r12d; xor r14d,r14d
             ; mov QWORD [rsp+32],0; mov r13,[rcx+clock]; mov r9,r13);
+        native::enter_avx2(&mut a);
         // Short runs, nearly all of them, leave their flag records in the
         // unit until something looks. Most also start with every operand
         // ready and time to spare: one check replaces those of each operation.
@@ -534,6 +537,7 @@ impl MacroRun {
         dynasm!(a; mov r14d,pairs.len() as i32; ->leave:);
         native::settled(&mut a);
         if late { native::close_late(&mut a); } else { native::flush(&mut a); }
+        native::leave_avx2(&mut a);
         dynasm!(a; mov eax,r14d; add rsp,stack; pop r14; pop r13; pop r12; pop rdi; pop rsi; pop rbx; ret);
         fast_exits.emit(&mut a, &pairs);
         exits.emit(&mut a, &pairs);
@@ -814,7 +818,11 @@ mod tests {
             for &budget in budgets {
                 let (mut fast, mut slow) = (base.clone(), base.clone());
                 let want = slow.issue_run(&ops, budget);
-                let got = run.run(&mut fast, budget);
+                let got = if native::avx2() {
+                    crate::code::check_mxcsr(|| run.run(&mut fast, budget))
+                } else {
+                    run.run(&mut fast, budget)
+                };
                 assert_eq!(got, want, "trial {trial} budget {budget}: issued / cycles");
                 let (mut a, mut b) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
                 fast.save(&mut a);
@@ -988,7 +996,7 @@ mod tests {
         let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
         let mut gif = GifUnit::new();
         let mut host = Vu1Host { gif: &mut gif };
-        let (mut left, mut undone) = (0, 0);
+        let (mut left, mut undone, mut compiled) = (0, 0, 0);
         for trial in 0..4000usize {
             let mut cache = Cache::touching();
             cache.enabled = true;
@@ -1104,8 +1112,16 @@ mod tests {
             }
             left += cache.links[2 * BAILS + 1];
             undone += cache.links[2 * BAILS];
+            compiled += usize::from(cache.entries.iter().any(|e| e.block.is_some()));
         }
-        assert!(left > 2_000 && undone > 500, "{left} swift blocks, {undone} undone");
+        // All hosts run the same 4,000 comparisons above. Only the wide
+        // emitter uses speculative blocks and their rollback counters.
+        assert!(compiled > 2_000, "{compiled} programs produced native blocks");
+        if swift::available() {
+            assert!(left > 2_000 && undone > 500, "{left} swift blocks, {undone} undone");
+        } else {
+            assert_eq!((left, undone), (0, 0));
+        }
     }
 
     #[cfg(feature = "observe")]

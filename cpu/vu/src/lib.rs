@@ -22,8 +22,6 @@ pub mod decode;
 mod disasm;
 pub mod efu;
 pub mod float;
-#[cfg(test)]
-mod tests;
 
 pub use decode::{Lower, Upper, decode_lower, decode_upper};
 
@@ -244,6 +242,29 @@ impl UpOut {
     };
 }
 
+/// Host-only dispatch, independent of emulated state. A lower ceiling
+/// allows checking AVX2 on development machines with AVX-512.
+#[cfg(target_arch = "x86_64")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum MathBackend { Scalar, Avx2, Avx512 }
+
+#[cfg(target_arch = "x86_64")]
+impl MathBackend {
+    #[inline]
+    pub fn host() -> Self {
+        static CHOICE: std::sync::OnceLock<MathBackend> = std::sync::OnceLock::new();
+        *CHOICE.get_or_init(|| {
+            if !std::is_x86_feature_detected!("avx2") { return Self::Scalar; }
+            if std::is_x86_feature_detected!("avx512f")
+                && std::env::var_os("ARUANPS2_FORCE_AVX2").is_none() {
+                Self::Avx512
+            } else {
+                Self::Avx2
+            }
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Vu {
     /// 0 = VU0, 1 = VU1.
@@ -355,6 +376,171 @@ fn mac_bits(f: usize, r: &FRes) -> u16 {
         | (r.s() as u16) << (4 + b)
         | (r.u as u16) << (8 + b)
         | (r.o as u16) << (12 + b)
+}
+
+// Keep the arithmetic and both mode changes in one asm block. LLVM may
+// otherwise hoist an intrinsic out of the round-toward-zero window. The
+// constant also masks exceptions from unused lanes without depending on
+// the caller's control word. Restore all of MXCSR, including sticky bits.
+#[cfg(target_arch = "x86_64")]
+macro_rules! round_toward_zero {
+    ($($instruction:literal),+ ; $($operands:tt)*) => {{
+        let mut saved = std::mem::MaybeUninit::<u32>::uninit();
+        std::arch::asm!(
+            "vstmxcsr [{saved}]",
+            "vldmxcsr [{rz}]",
+            $($instruction,)+
+            "vldmxcsr [{saved}]",
+            saved = in(reg) saved.as_mut_ptr(), rz = in(reg) &0x7f80u32,
+            $($operands)*,
+            options(nostack, preserves_flags)
+        );
+    }};
+}
+
+/// AVX2 form of [`packed_fmac`]. SSE arithmetic has no embedded rounding,
+/// so this keeps a short MXCSR round-toward-zero window and restores the
+/// caller's control word. Extreme operands use four packed doubles.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn packed_fmac_avx2(op: Fmac, a: [u32;4], b: [u32;4], acc: [u32;4], mask: u8)
+    -> Option<([u32;4],u16)> {
+    use std::arch::x86_64::*;
+    unsafe {
+        let x: __m128i = std::mem::transmute(a);
+        let y: __m128i = std::mem::transmute(b);
+        let z: __m128i = std::mem::transmute(acc);
+        // Both sources in one YMM register. Doubling drops the sign.
+        // Biasing the range check by INT_MIN makes the comparison unsigned.
+        let pair = _mm256_set_m128i(y, x);
+        const BIAS: i32 = (80 << 24) ^ i32::MIN;
+        const LAST: i32 = ((96 << 24) - 1) ^ i32::MIN;
+        let mag = _mm256_add_epi32(pair, pair);
+        let out = _mm256_cmpgt_epi32(_mm256_sub_epi32(mag, _mm256_set1_epi32(BIAS)), _mm256_set1_epi32(LAST));
+        let bad = _mm256_andnot_si256(_mm256_cmpeq_epi32(mag, _mm256_setzero_si256()), out);
+        let mut refused = _mm256_movemask_ps(_mm256_castsi256_ps(bad)) as u8;
+        if matches!(op, Fmac::Madd | Fmac::Msub) {
+            let mag = _mm_add_epi32(z, z);
+            let out = _mm_cmpgt_epi32(_mm_sub_epi32(mag, _mm_set1_epi32(BIAS)), _mm_set1_epi32(LAST));
+            let bad = _mm_andnot_si128(_mm_cmpeq_epi32(mag, _mm_setzero_si128()), out);
+            refused |= _mm_movemask_ps(_mm_castsi128_ps(bad)) as u8;
+        }
+        if refused & ((mask.reverse_bits() >> 4) * 17) != 0 {
+            return exact_avx2(op, a, b, acc, mask);
+        }
+        // Never fuse the multiply. Both steps truncate independently.
+        let v: __m128i;
+        macro_rules! binary {
+            ($ins:literal) => {
+                round_toward_zero!($ins; x = in(xmm_reg) x, y = in(xmm_reg) y, v = lateout(xmm_reg) v)
+            };
+        }
+        macro_rules! accumulate {
+            ($ins:literal) => {
+                round_toward_zero!("vmulps {v}, {x}, {y}", $ins;
+                    x = in(xmm_reg) x, y = in(xmm_reg) y, z = in(xmm_reg) z, v = out(xmm_reg) v)
+            };
+        }
+        match op {
+            Fmac::Add => binary!("vaddps {v}, {x}, {y}"),
+            Fmac::Sub => binary!("vsubps {v}, {x}, {y}"),
+            Fmac::Mul => binary!("vmulps {v}, {x}, {y}"),
+            Fmac::Madd => accumulate!("vaddps {v}, {z}, {v}"),
+            Fmac::Msub => accumulate!("vsubps {v}, {z}, {v}"),
+            _ => return None,
+        }
+        // Inactive lanes may contain signalling NaNs. Test zero as bits so
+        // those lanes cannot raise a host exception after MXCSR is restored.
+        let zeros = _mm_cmpeq_epi32(_mm_add_epi32(v, v), _mm_setzero_si128());
+        let flags = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_set_m128i(zeros, v))) as u8;
+        let bits = flags.reverse_bits() & (mask * 17);
+        Some((std::mem::transmute::<__m128i, [u32; 4]>(v), bits as u16))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn exact_avx2(op: Fmac, a: [u32;4], b: [u32;4], acc: [u32;4], mask: u8)
+    -> Option<([u32;4],u16)> {
+    use std::arch::x86_64::*;
+    // All widened operands and results are finite normal doubles or signed
+    // zeros. The product has at most 48 significant bits, so only the sum
+    // needs an MXCSR window. MADD / MSUB must truncate the product first.
+    unsafe {
+        const BIAS: i64 = 896 << 52;
+        const MIN: i64 = 897 << 52;
+        const MAX: i64 = (1152 << 52) - (1 << 29);
+        let zero = _mm256_setzero_si256();
+        let sign = _mm256_set1_epi64x(i64::MIN);
+        let widen = |v: [u32; 4]| {
+            let v = _mm256_cvtepi32_epi64(std::mem::transmute::<[u32; 4], __m128i>(v));
+            // Sign extension puts the sign in bit 63 and the low 31 bits
+            // already contain the exponent and fraction in the right order.
+            let mag = _mm256_and_si256(v, _mm256_set1_epi64x(float::MAX as i64));
+            let normal = _mm256_cmpgt_epi64(mag, _mm256_set1_epi64x(0x7f_ffff));
+            let bits = _mm256_add_epi64(_mm256_slli_epi64::<29>(mag), _mm256_set1_epi64x(BIAS));
+            _mm256_castsi256_pd(_mm256_or_si256(_mm256_and_si256(v, sign), _mm256_and_si256(bits, normal)))
+        };
+        let clip = |d: __m256d| {
+            let bits = _mm256_castpd_si256(d);
+            // Drop the extra 29 fraction bits before checking the range.
+            let mag = _mm256_and_si256(bits, _mm256_set1_epi64x(i64::MAX & !((1 << 29) - 1)));
+            let tiny = _mm256_cmpgt_epi64(_mm256_set1_epi64x(MIN), mag);
+            let under = _mm256_andnot_si256(_mm256_cmpeq_epi64(mag, zero), tiny);
+            let max = _mm256_set1_epi64x(MAX);
+            let over = _mm256_cmpgt_epi64(mag, max);
+            let clamped = _mm256_min_pd(_mm256_castsi256_pd(mag), _mm256_castsi256_pd(max));
+            let magnitude = _mm256_andnot_si256(tiny, _mm256_castpd_si256(clamped));
+            (_mm256_and_si256(bits, sign), magnitude, over, under)
+        };
+        let (x, y) = (widen(a), widen(b));
+        let (result, po, pu) = match op {
+            Fmac::Mul => (_mm256_mul_pd(x, y), zero, zero),
+            Fmac::Add | Fmac::Sub | Fmac::Madd | Fmac::Msub => {
+                let (lhs, rhs, po, pu) = if matches!(op, Fmac::Madd | Fmac::Msub) {
+                    let (s, m, o, u) = clip(_mm256_mul_pd(x, y));
+                    // Keep the truncated product in double representation.
+                    (widen(acc), _mm256_castsi256_pd(_mm256_or_si256(s, m)), o, u)
+                } else { (x, y, zero, zero) };
+                let sum: __m256d;
+                if matches!(op, Fmac::Add | Fmac::Madd) {
+                    round_toward_zero!("vaddpd {r}, {x}, {y}";
+                        x = in(ymm_reg) lhs, y = in(ymm_reg) rhs, r = lateout(ymm_reg) sum);
+                } else {
+                    round_toward_zero!("vsubpd {r}, {x}, {y}";
+                        x = in(ymm_reg) lhs, y = in(ymm_reg) rhs, r = lateout(ymm_reg) sum);
+                }
+                (sum, po, pu)
+            }
+            _ => return None,
+        };
+        let (s, m, o, u) = clip(result);
+        let z = _mm256_cmpeq_epi64(m, zero);
+        let mag = _mm256_andnot_si256(z, _mm256_sub_epi64(m, _mm256_set1_epi64x(BIAS)));
+        let v = _mm256_or_si256(_mm256_srli_epi64::<29>(mag), _mm256_srli_epi64::<32>(s));
+        let v = _mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0));
+        let vals = std::mem::transmute::<__m128i, [u32; 4]>(_mm256_castsi256_si128(v));
+        // Reverse all four nibbles together into VU lane order.
+        let lanes = |v| _mm256_movemask_pd(_mm256_castsi256_pd(v)) as u16;
+        let flags = lanes(z) << 12 | lanes(s) << 8
+            | lanes(_mm256_or_si256(u, pu)) << 4 | lanes(_mm256_or_si256(o, po));
+        Some((vals, flags.reverse_bits() & (mask as u16 * 0x1111)))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn packed_result(op: Fmac, a: [u32;4], b: [u32;4], acc: [u32;4], mask: u8)
+    -> Option<([u32;4],u16)> {
+    // SAFETY: host() checks CPU and OS support before selecting each path.
+    match MathBackend::host() {
+        MathBackend::Avx512 => unsafe {
+            packed_fmac(op, a, b, acc, mask)
+                .or_else(|| packed_fmac_exact(op, a, b, acc, mask))
+        },
+        MathBackend::Avx2 => unsafe { packed_fmac_avx2(op, a, b, acc, mask) },
+        MathBackend::Scalar => None,
+    }
 }
 
 // Embedded rounding keeps the host FP environment untouched. Restrict
@@ -470,7 +656,8 @@ unsafe fn packed_fmac_exact(op: Fmac, a: [u32;4], b: [u32;4], acc: [u32;4], mask
 #[cfg(all(test,target_arch="x86_64"))]
 #[test]
 fn exact_packed_fmac_matches_the_scalar_arithmetic_for_every_operand_class() {
-    if !std::is_x86_feature_detected!("avx512f") { return; }
+    let backend = MathBackend::host();
+    if backend == MathBackend::Scalar { return; }
     // Values from every class: zero, denormal, tiny, ordinary, huge,
     // exponent 255, both signs, plus the edges of each range.
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
@@ -491,7 +678,12 @@ fn exact_packed_fmac_matches_the_scalar_arithmetic_for_every_operand_class() {
         let acc: [u32;4] = std::array::from_fn(|_| value());
         let mask = (value() % 15 + 1) as u8;
         for op in [Fmac::Add, Fmac::Sub, Fmac::Mul, Fmac::Madd, Fmac::Msub] {
-            let (vals, mac) = unsafe { packed_fmac_exact(op, a, b, acc, mask) }.unwrap();
+            // SAFETY: host() checked the corresponding instruction set.
+            let (vals, mac) = match backend {
+                MathBackend::Avx512 => unsafe { packed_fmac_exact(op, a, b, acc, mask) },
+                MathBackend::Avx2 => unsafe { exact_avx2(op, a, b, acc, mask) },
+                MathBackend::Scalar => unreachable!(),
+            }.unwrap();
             let mut want = 0u16;
             for lane in 0..4 {
                 let r = match op {
@@ -719,7 +911,7 @@ impl Vu {
         let mut vu = Vu {
             unit: (unit != 0) as u8,
             #[cfg(target_arch = "x86_64")]
-            packed_math: std::is_x86_feature_detected!("avx512f"),
+            packed_math: MathBackend::host() != MathBackend::Scalar,
             vf: [[0; 4]; 32],
             vi: [0; 16],
             acc: [0; 4],
@@ -1403,11 +1595,7 @@ impl Vu {
                         Src::Q => [self.q;4],
                         Src::I => [self.i;4],
                     };
-                    // SAFETY: packed_math is host-only and set by CPUID at construction.
-                    // The single-precision form covers ordinary operands; the
-                    // double-precision one every other value, exactly.
-                    let packed = unsafe { packed_fmac(op, a, rhs, self.acc, dest) }
-                        .or_else(|| unsafe { packed_fmac_exact(op, a, rhs, self.acc, dest) });
+                    let packed = packed_result(op, a, rhs, self.acc, dest);
                     if let Some((vals,mac)) = packed {
                         return UpOut { dst: if acc { Dst::Acc } else { Dst::Vf(fd) },
                             mask: dest, vals, mac: Some(mac), clip: None };
@@ -1486,8 +1674,7 @@ impl Vu {
                     let rhs=[b[2],b[0],b[1],0];
                     let acc=[self.acc[0],self.acc[1],self.acc[2],0];
                     let op=if msub { Fmac::Msub } else { Fmac::Mul };
-                    // SAFETY: packed_math is gated by the host feature check.
-                    if let Some((vals,mac))=unsafe {packed_fmac(op,lhs,rhs,acc,14)} {
+                    if let Some((vals,mac))=packed_result(op,lhs,rhs,acc,14) {
                         let dst=match *up { Upper::Opmsub{fd,..}=>Dst::Vf(fd), _=>Dst::Acc };
                         return UpOut { dst, mask:14, vals, mac:Some(mac), clip:None };
                     }
@@ -2347,3 +2534,6 @@ mod retire_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
