@@ -9,7 +9,9 @@
 //! depth tests, blending, dithering, COLCLAMP, FBA and masks. Every
 //! register is data in storage buffers; the kernel set is fixed (draw,
 //! clut, upload, copy, expand + the output passes) and built once per
-//! process (`warm_up`), never during a game.
+//! process (`warm_up`), never during a game. Compiled pipelines are kept
+//! in a per-adapter cache so later processes on the same GPU skip that
+//! rebuild.
 //!
 //! Memory. Local memory lives on the GPU at native size (`nat`, 4 MiB,
 //! swizzled like `Gs::mem`): what the game can read back and what
@@ -41,7 +43,9 @@ mod record;
 mod tests;
 
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -126,11 +130,161 @@ static CORE: OnceLock<Result<Arc<Core>, String>> = OnceLock::new();
 static CACHE_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 static WARMING: AtomicBool = AtomicBool::new(false);
 
-/// Keep the driver's compiled kernels in `dir` between runs (a
-/// `wgpu::PipelineCache` where the backend has one). Call before
-/// `warm_up`.
-pub fn set_gpu_cache_dir(dir: Option<std::path::PathBuf>) {
+/// Override the directory that keeps compiled kernels between runs (a
+/// `wgpu::PipelineCache` where the backend has one). `None` restores the
+/// default user cache. Call before `warm_up`.
+pub fn set_gpu_cache_dir(dir: Option<PathBuf>) {
     *CACHE_DIR.lock().unwrap_or_else(|p| p.into_inner()) = dir;
+}
+
+/// `$AES_PS2_GPU_CACHE`, else `$XDG_CACHE_HOME/aruanps2/gs`, else
+/// `$HOME/.cache/aruanps2/gs`.
+fn default_gpu_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("AES_PS2_GPU_CACHE") {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(dir).join("aruanps2").join("gs"));
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache").join("aruanps2").join("gs"))
+}
+
+fn gpu_cache_dir() -> Option<PathBuf> {
+    CACHE_DIR
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .or_else(default_gpu_cache_dir)
+}
+
+fn cache_token(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            out.push(c);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "unknown".into()
+    } else {
+        out
+    }
+}
+
+fn pipeline_cache_name(info: &wgpu::AdapterInfo, native_math: bool, hardware: bool) -> String {
+    format!(
+        "gs-{:?}-{:04x}-{:04x}-{}-{}-{}.bin",
+        info.backend,
+        info.vendor,
+        info.device,
+        cache_token(&info.driver),
+        if native_math { "native" } else { "integer" },
+        if hardware { "hardware" } else { "compute" },
+    )
+}
+
+/// wgpu's Vulkan cache header stores vendor/device in `adapter_key`.
+/// Device mismatch is a validation error even with `fallback`, so a
+/// foreign file is treated as ignored rather than passed through.
+fn cache_matches_adapter(data: &[u8], info: &wgpu::AdapterInfo) -> bool {
+    if data.len() < 32 || &data[..8] != b"WGPUPLCH" {
+        return false;
+    }
+    if data[16] != info.backend as u8 {
+        return false;
+    }
+    if info.backend != wgpu::Backend::Vulkan {
+        return true;
+    }
+    let vendor = u32::from_be_bytes(data[20..24].try_into().unwrap());
+    let device = u32::from_be_bytes(data[24..28].try_into().unwrap());
+    vendor == info.vendor && device == info.device
+}
+
+struct CacheLock(File);
+
+impl CacheLock {
+    fn acquire(path: &Path) -> Option<Self> {
+        let lock_path = path.with_extension("lock");
+        if let Some(dir) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .ok()?;
+        file.lock().ok()?;
+        Some(Self(file))
+    }
+}
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn load_pipeline_cache(path: &Path, info: &wgpu::AdapterInfo) -> Option<Vec<u8>> {
+    let _lock = CacheLock::acquire(path);
+    match std::fs::read(path) {
+        Ok(data) if data.is_empty() => {
+            gpu_progress(format_args!("gpu: pipeline cache ignored ({})", path.display()));
+            None
+        }
+        Ok(data) if cache_matches_adapter(&data, info) => {
+            gpu_progress(format_args!(
+                "gpu: pipeline cache loaded {} bytes ({})",
+                data.len(),
+                path.display()
+            ));
+            Some(data)
+        }
+        Ok(_) => {
+            gpu_progress(format_args!("gpu: pipeline cache ignored ({})", path.display()));
+            None
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            gpu_progress(format_args!("gpu: pipeline cache empty ({})", path.display()));
+            None
+        }
+        Err(_) => {
+            gpu_progress(format_args!("gpu: pipeline cache ignored ({})", path.display()));
+            None
+        }
+    }
+}
+
+fn store_pipeline_cache(path: &Path, data: &[u8]) {
+    let _lock = CacheLock::acquire(path);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("gs-cache.bin"),
+        std::process::id()
+    ));
+    let wrote = std::fs::write(&tmp, data).is_ok()
+        && (std::fs::rename(&tmp, path).is_ok() || {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path).is_ok()
+        });
+    if !wrote {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    gpu_progress(format_args!(
+        "gpu: pipeline cache stored {} bytes ({})",
+        data.len(),
+        path.display()
+    ));
 }
 
 /// Opens the GPU and builds every kernel now (a background thread at
@@ -221,11 +375,13 @@ impl Core {
         if want.max_storage_buffer_binding_size < (64 << 20) {
             return Err("the GPU binds less than 64 MiB per storage buffer".into());
         }
-        let cache_dir = CACHE_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let cache_dir = gpu_cache_dir();
         let mut feats = wgpu::Features::SHADER_INT64;
         let native_math = info.backend == wgpu::Backend::Vulkan
             && adapter.features().contains(wgpu::Features::SHADER_F64)
             && std::env::var_os("ARUANPS2_INTEGER_GS").is_none();
+        let hardware = adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE)
+            && std::env::var_os("AES_PS2_COMPUTE_ONLY").is_none();
         if native_math { feats |= wgpu::Features::SHADER_F64; }
         if cache_dir.is_some() && adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
             feats |= wgpu::Features::PIPELINE_CACHE;
@@ -250,11 +406,12 @@ impl Core {
         let t0 = std::time::Instant::now();
         let cache_path = cache_dir
             .as_ref()
-            .map(|d| d.join(format!("gs-{:?}-{}.bin", info.backend, info.device)));
+            .map(|d| d.join(pipeline_cache_name(&info, native_math, hardware)));
         let cache = if feats.contains(wgpu::Features::PIPELINE_CACHE) {
-            let data = cache_path.as_ref().and_then(|p| std::fs::read(p).ok());
+            let data = cache_path.as_ref().and_then(|p| load_pipeline_cache(p, &info));
             // SAFETY: the data was written by `get_data` of a cache for the
-            // same adapter; with `fallback` a stale file is ignored.
+            // same adapter; mismatched files are dropped above, and
+            // `fallback` ignores a stale driver blob.
             Some(unsafe {
                 device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
                     label: Some("ps2 gs"),
@@ -265,8 +422,6 @@ impl Core {
         } else {
             None
         };
-        let hardware = adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE)
-            && std::env::var_os("AES_PS2_COMPUTE_ONLY").is_none();
         let fragment = if hardware { wgpu::ShaderStages::FRAGMENT } else { wgpu::ShaderStages::empty() };
         let vertex = if hardware { wgpu::ShaderStages::VERTEX } else { wgpu::ShaderStages::empty() };
         let storage = |b: u32, ro: bool| wgpu::BindGroupLayoutEntry {
@@ -419,10 +574,7 @@ impl Core {
         if let (Some(c), Some(p)) = (&cache, &cache_path)
             && let Some(data) = c.get_data()
         {
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::write(p, data);
+            store_pipeline_cache(p, &data);
         }
         if let Some(e) = error.lock().unwrap_or_else(|p| p.into_inner()).clone() {
             return Err(format!("GPU kernels: {e}"));
