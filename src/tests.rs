@@ -2682,6 +2682,11 @@ fn savestate_round_trip_continues_frame_for_frame() {
     let mut b = Ps2::new();
     b.load_state(&st).unwrap();
     assert!(b.save_state() == st);
+    let gz = Ps2::gzip_state(&st).unwrap();
+    assert_eq!(&gz[..2], &[0x1f, 0x8b]);
+    let mut c = Ps2::new();
+    c.load_state(&gz).unwrap();
+    assert!(c.save_state() == st);
     assert!(a.framebuffer() == b.framebuffer(), "the picture on screen");
     let mut colours = vec![];
     for _ in 0..3 {

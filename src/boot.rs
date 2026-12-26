@@ -183,6 +183,18 @@ impl Ps2 {
         }
     }
 
+    /// The card in `slot`, if the live IOP side has a serial card port.
+    pub fn card(&mut self, slot: usize) -> Option<&crate::memcard::Card> {
+        let r = self.iop.as_real()?;
+        r.hw.sio2.cards.get(slot)?.as_ref().map(|s| &s.card)
+    }
+
+    /// Mutable card in `slot`, for saving a dirty image after a run.
+    pub fn card_mut(&mut self, slot: usize) -> Option<&mut crate::memcard::Card> {
+        let r = self.iop.as_real()?;
+        r.hw.sio2.cards.get_mut(slot)?.as_mut().map(|s| &mut s.card)
+    }
+
     /// Loads `bytes` and installs the EE kernel and the IOP side
     /// ([`crate::iopk::IopMode::from_env_or`], default: the games' own
     /// modules) with the main thread at its entry point.

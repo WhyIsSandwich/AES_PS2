@@ -126,6 +126,16 @@ const STATE_VERSION: u32 = 6;
 /// Savestates before manual SPU2 DMA timing. Version 5 also stored dirty lines.
 const STATE_VERSION_LINES: u32 = 5;
 
+fn gunzip_state(data: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(data);
+    let mut raw = Vec::new();
+    decoder
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("savestate gzip: {e}"))?;
+    Ok(raw)
+}
+
 /// Host time at GS synchronization boundaries, in nanoseconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuWaitBreakdown {
@@ -761,6 +771,15 @@ impl Ps2 {
     /// True while the GPU renderer draws.
     pub fn gpu_active(&self) -> bool {
         self.attached
+    }
+
+    /// Adapter name while the GPU renderer draws, otherwise `software`.
+    pub fn renderer_name(&self) -> &str {
+        if self.attached {
+            self.renderer.as_ref().map(|r| r.name()).unwrap_or("GPU")
+        } else {
+            "software"
+        }
     }
 
     /// Why the GPU renderer is not drawing (no adapter, forced software,
@@ -1983,10 +2002,30 @@ impl Ps2 {
         w.buf
     }
 
-    /// Restores a state from [`Ps2::save_state`]. A wrong magic, an old
-    /// version, a truncated or corrupt state is refused with an error and
-    /// the machine is left unchanged.
+    /// Gzip wrapper around a raw [`Ps2::save_state`] snapshot.
+    pub fn gzip_state(raw: &[u8]) -> Result<Vec<u8>, String> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(raw)
+            .map_err(|e| format!("savestate gzip: {e}"))?;
+        encoder
+            .finish()
+            .map_err(|e| format!("savestate gzip: {e}"))
+    }
+
+    /// Restores a state from [`Ps2::save_state`], or from a gzip of those
+    /// bytes. A wrong magic, an old version, a truncated or corrupt state
+    /// is refused with an error and the machine is left unchanged.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        if data.starts_with(&[0x1f, 0x8b]) {
+            let raw = gunzip_state(data)?;
+            return self.load_raw_state(&raw);
+        }
+        self.load_raw_state(data)
+    }
+
+    fn load_raw_state(&mut self, data: &[u8]) -> Result<(), String> {
         if data.len() < 12 || &data[..8] != STATE_MAGIC {
             return Err("not an AruanPS2 savestate".into());
         }

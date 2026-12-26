@@ -14,6 +14,8 @@ aruanps2-iop = { path = "cpu/iop" }
 aruanps2-vu = { path = "cpu/vu" }
 # Savestate serializer shared with the owner's other cores.
 aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+# Gzip wrapper for savestate files. The machine snapshot itself stays raw.
+flate2 = "1"
 # Host-GPU renderer (`gs::gpu`). Same wgpu as AES, so the front end links
 # one copy.
 wgpu = { version = "30.0.1", optional = true }
