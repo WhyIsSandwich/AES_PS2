@@ -298,7 +298,29 @@ pub(super) fn cut(pairs: &[MicroPair]) -> (usize, bool) {
         n
     };
     let n = stretch(0);
-    if n >= LEAST { return (n, true); }
+    if n >= LEAST {
+        // This path batches VI updates and can undo the entire batch.
+        // Leave an exposed LQI pointer (branch operand or block exit)
+        // to the native emitter with its issue-clock forwarding checks.
+        let mut last_load = None;
+        for (i, p) in pairs[..n].iter().enumerate() {
+            let lo = p.pipes().1;
+            if let Lower::Br { cond, is, it, .. } = lo
+                && cond != Cond::Always
+                && (i == 0 || last_load == Some(is) || last_load == Some(it))
+            {
+                return (n, false);
+            }
+            last_load = match lo {
+                Lower::Lqi { is, .. } if is != 0 => Some(is),
+                _ => None,
+            };
+            if last_load.is_some() && (i + 1 == n || i > 0 && native::delayed(&pairs[i - 1])) {
+                return (n, false);
+            }
+        }
+        return (n, true);
+    }
     for from in n.max(1)..pairs.len() {
         if !native::delayed(&pairs[from - 1]) && stretch(from) >= LEAST { return (from, false); }
     }

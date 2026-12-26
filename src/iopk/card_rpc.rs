@@ -87,6 +87,11 @@ impl IopKernel {
         if matches!(cmd, 0x14 | 0x33) {
             return Ok(0);
         }
+        // The two controller ports each expose one memory-card slot,
+        // including when no card is inserted.
+        if cmd == 0x15 {
+            return Ok(if word(b, 1) < 2 { 1 } else { 0 });
+        }
         let fd = word(b, 0) as usize;
         let port = match cmd {
             3..=6 | 10 => {

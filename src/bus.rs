@@ -871,7 +871,7 @@ impl Bus {
     }
 
     #[inline(always)]
-    fn ram_write(&mut self, addr: u32, v: &[u8]) {
+    pub(crate) fn ram_write(&mut self, addr: u32, v: &[u8]) {
         let o = (addr & RAM_MASK) as usize;
         #[cfg(feature = "debug")]
         self.ram.note_write(o, v, crate::debug::Source::Ee);
@@ -962,6 +962,29 @@ impl Bus {
         self.cdvd.save(w);
     }
 
+    /// Repair a legacy snapshot taken after an unstaged GIF restart
+    /// duplicated vertex data. The game has already abandoned its VIF1
+    /// transfer. Its residual texture pixels cannot be run as VIFcodes.
+    /// Only applied at load, never while arbitrating live split packets.
+    pub(crate) fn recover_gif_tail(&mut self) {
+        use crate::dmac::{CH_BASE, CH_GIF, CH_VIF1, CHCR_STR, CHCR_TTE};
+        use crate::machine::gif::PATH2_QUEUE_QW;
+        let ch = &self.dmac.ch[CH_VIF1];
+        if self.dmac.ch[CH_GIF].running() || !self.gif.orphaned_vertex()
+            || !ch.running() || ch.qwc != 0 || ch.chcr & CHCR_TTE == 0
+        {
+            return;
+        }
+        let direct = self.gif.p2.len() == PATH2_QUEUE_QW && self.vif1.code >> 24 == 0x50;
+        let pixel = self.gif.p2.is_empty() && self.vif1.stat & vif::STAT_VIS != 0
+            && self.vif1.code >> 24 == 0x80;
+        if direct || pixel {
+            self.dmac.write(CH_BASE[CH_VIF1], ch.chcr & !CHCR_STR);
+            self.gif.reset();
+            self.vif1.reset();
+        }
+    }
+
     /// Restores everything [`Bus::save`] wrote into `self` (a fresh bus:
     /// the caller swaps it in only when the whole state loaded).
     pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
@@ -984,6 +1007,7 @@ impl Bus {
         self.micro_gen = [r.u64()?, r.u64()?];
         self.mch.load(r)?;
         self.cdvd.load(r)?;
+        self.recover_gif_tail();
         Ok(())
     }
 }

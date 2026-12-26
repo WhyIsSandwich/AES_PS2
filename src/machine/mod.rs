@@ -71,13 +71,15 @@ pub const EE_HZ: u64 = 294_912_000;
 /// EE cycles per IOP cycle (IOP 36.864 MHz).
 pub const IOP_DIV: u64 = 8;
 /// Service interval for active devices and shared memory.
-/// Assumption (interrupt / DMA latency): 1024 EE cycles = 512 BUSCLK
-/// (3.5 us). Measured on the 21-disc survey (900 fields each): every
-/// game reached the same screens at the same fields as with 128, while
-/// busy 3D scenes ran 25-30% faster (each service point brings every
-/// unit up to date, and cuts the EE's native runs). A shorter interval
-/// stays in force wherever a device needs it (the VIF1 FIFO deadline).
-pub const QUANTUM: u64 = 1024;
+/// Assumption (interrupt / DMA latency): 4096 EE cycles = 2048 BUSCLK
+/// (14 us). Each service point brings every unit up to date, and cuts the
+/// EE's native runs. VU1 programs queued one behind another do not wait for
+/// a service point (see `chain_vu1`): without that a game loses fields at
+/// this length. A shorter interval stays in force wherever a device needs
+/// it (the VIF1 FIFO deadline).
+pub const QUANTUM: u64 = 4096;
+/// The least VU1 work, in cycles, worth a job beside the EE.
+const OVERLAP_LEAST: u64 = 1024;
 /// DMA slots per turn while the IPU converts colours.
 const IPU_STEP_SLOTS: u64 = 32;
 /// The interval for a machine running the real BIOS. With 1024 its boot
@@ -1483,6 +1485,12 @@ impl Ps2 {
         timed!(crate::observe::Activity::Interpreter);
         observe!(EeStep { pc: self.ee.pc, cycle: self.ee.cycles });
         self.bus.ee_now = self.ee.cycles;
+        // A non-interlocked COP2 transfer can occur within a running
+        // program. Let earlier pairs consume the old register values first.
+        // An interlocked transfer still waits for the end below.
+        if self.bus.vu0.running() && self.bus.vu0.cycle < self.ee.cycles {
+            self.run_vu(0, self.ee.cycles);
+        }
         if self.ee.try_step(&mut self.bus) == 0 {
             observe!(Cop2Wait { pc:self.ee.pc });
             #[cfg(feature="debug")]
@@ -1544,7 +1552,7 @@ impl Ps2 {
                     // loop refuses every VU1-observable read meanwhile).
                     let eligible = self.vu_overlap && self.bus.vu1.running() && !self.bus.vu0.running()
                         && self.bus.vu1_end.is_none()
-                        && slice_end.saturating_sub(self.bus.vu1.cycle) >= QUANTUM
+                        && slice_end.saturating_sub(self.bus.vu1.cycle) >= OVERLAP_LEAST
                         && self.vu_jit.enabled();
                     if eligible && self.vu_worker.is_none() {
                         self.vu_worker = crate::vujit::Worker::open();
@@ -1662,26 +1670,14 @@ impl Ps2 {
             self.prof.vu1 += ((b - a).as_nanos() as u64).saturating_sub(self.prof.iop - iop_start);
         }
         let incoming = overlap.then(|| std::mem::take(&mut self.bus.sif.fifo0));
-        self.pump_elapsed(dt);
+        let rest = self.pump_elapsed(dt);
+        // A program the VIF just started goes to VU1's thread at once, so it
+        // runs while the EE and the IOP catch up to the next service point.
+        self.hand_to_thread(now);
+        self.chain_vu1(now, rest);
         if self.bus.dmac.ch[dmac::CH_VIF1].running() {
             let until = self.video.next.min(now + self.quantum());
             self.bus.feed_ahead(until.saturating_sub(now) / crate::timer::EE_PER_BUSCLK);
-        }
-        // A program the VIF just started goes to VU1's thread at once, so it
-        // runs while the EE and the IOP catch up to the next service point.
-        #[cfg(target_arch = "x86_64")]
-        if self.bus.vu1_ahead.is_some() {
-            let b = &mut self.bus;
-            let ahead = b.vu1_ahead.as_mut().unwrap();
-            if b.vu1.running() { ahead.confirm(&mut b.vu1, b.micro_gen[1], &mut b.vif1); }
-            ahead.forward(now, &b.vu1, &mut b.vif1);
-            if ahead.may_leave(now, &b.vu1, &b.vif1) {
-                ahead.checkout(&mut b.vu1, b.micro_gen[1], &mut b.vif1);
-            }
-            // The program after this one, once all of its input is in.
-            if ahead.out && b.vu1.running() && b.vif1.waiting_on_vector() && let Some(next) = b.vif1.next_start() {
-                ahead.expect(next, b.micro_gen[1], &b.vu1);
-            }
         }
         if let Some(words) = incoming {
             debug_assert!(self.bus.sif.fifo0.is_empty());
@@ -1722,7 +1718,7 @@ impl Ps2 {
         if let Some(t) = start { self.prof.iop += t.elapsed().as_nanos() as u64; }
     }
 
-    fn pump_elapsed(&mut self, dt: u64) {
+    fn pump_elapsed(&mut self, dt: u64) -> u64 {
         timed!(crate::observe::Activity::Pump);
         let b = &mut self.bus;
         b.dmac.frac += dt * dmac::QW_PER_BUSCLK;
@@ -1736,10 +1732,11 @@ impl Ps2 {
             self.pump_slots(IPU_STEP_SLOTS);
             left -= IPU_STEP_SLOTS;
         }
-        self.pump_slots(left);
+        self.pump_slots(left)
     }
 
-    fn pump_slots(&mut self, slots: u64) {
+    /// Returns the slots nothing asked for.
+    fn pump_slots(&mut self, slots: u64) -> u64 {
         let b = &mut self.bus;
         b.ipu_tick(slots / dmac::QW_PER_BUSCLK);
         // VIF FIFO writes, active DMA, XGKICK and queued GS work wake
@@ -1753,9 +1750,9 @@ impl Ps2 {
             || b.gif.queued() || b.gif.vif_mask != b.vif1.mskpath3
             || (self.attached && b.gs.events.as_ref().is_some_and(|ev| ev.len() != self.scanned))
         {
-            self.pump(slots);
+            self.pump(slots)
         }
-        else { observe!(EmptyPump { slots }); }
+        else { observe!(EmptyPump { slots }); slots }
     }
 
     /// Interrupt lines sampled after a sync.
@@ -1807,12 +1804,11 @@ impl Ps2 {
         if unit == 1 && self.bus.vu1_ahead.is_some() {
             let b = &mut self.bus;
             let ahead = b.vu1_ahead.as_mut().unwrap();
-            if ahead.may_leave(now, &b.vu1, &b.vif1) && b.vu1.cycle < now {
-                ahead.checkout(&mut b.vu1, b.micro_gen[1], &mut b.vif1);
+            if ahead.may_leave(&b.vu1) && b.vu1.cycle < now {
+                ahead.checkout(now, &mut b.vu1, b.micro_gen[1], &mut b.vif1);
             }
             let out = ahead.out;
             let stop = ahead.settle(now, &mut b.vu1, &mut b.gif, &mut b.vif1);
-            // After a race a program runs here like without the thread.
             if out || stop.is_some() || !b.vu1.running() {
                 self.finish_vu(1, now, stop);
                 return;
@@ -1847,7 +1843,7 @@ impl Ps2 {
                 stop
             };
             self.finish_vu(unit,now,Some(stop));
-        } else if !vu.running() && vu.cycle < now {
+        } else if !vu.running() && vu.cycle < now && !(unit == 1 && b.vif1.waiting_on_vector()) {
             vu.idle(now - vu.cycle);
         }
     }
@@ -1874,14 +1870,51 @@ impl Ps2 {
                 _ => {}
             }
         }
+        // What VIF1 waits to do at the end of a program happens at the end's
+        // own clock, not at the service point after it: see `chain_vu1`.
+        if unit == 1 && b.vif1.waiting_on_vector() { return; }
         let vu = if unit == 0 { &mut b.vu0 } else { &mut b.vu1 };
         if !vu.running() && vu.cycle < now {
             vu.idle(now - vu.cycle);
         }
     }
 
+    /// VU1's thread after the pump at `now`: what the VIF wrote or started.
+    fn hand_to_thread(&mut self, now: u64) {
+        #[cfg(target_arch = "x86_64")]
+        if self.bus.vu1_ahead.is_some() {
+            let b = &mut self.bus;
+            let ahead = b.vu1_ahead.as_mut().unwrap();
+            if b.vu1.running() { ahead.confirm(&mut b.vu1, b.micro_gen[1], &mut b.vif1); }
+            ahead.forward(now, &b.vu1, &mut b.vif1);
+            if ahead.may_leave(&b.vu1) {
+                ahead.checkout(now, &mut b.vu1, b.micro_gen[1], &mut b.vif1);
+            }
+            // The program after this one, once all of its input is in.
+            if ahead.out && b.vu1.running() && b.vif1.waiting_on_vector() && let Some(next) = b.vif1.next_start() {
+                ahead.expect(next, b.micro_gen[1], &b.vu1);
+            }
+        }
+    }
+
+    /// Programs VIF1 started within the interval up to `now`, one at the end
+    /// of another: each runs and ends within it, and its successor follows.
+    fn chain_vu1(&mut self, now: u64, mut slots: u64) {
+        while self.bus.vu1.running() && self.bus.vu1.cycle < now {
+            self.run_vu(1, now);
+            if self.bus.vu1.running() { return; }
+            // The bus moved nothing for VIF1 before this end.
+            let left = now.saturating_sub(self.bus.vu1.cycle) * dmac::QW_PER_BUSCLK / crate::timer::EE_PER_BUSCLK;
+            let given = slots.min(left);
+            slots -= given - self.pump_slots(given);
+            self.hand_to_thread(now);
+        }
+        let vu = &mut self.bus.vu1;
+        if !vu.running() && vu.cycle < now { vu.idle(now - vu.cycle); }
+    }
+
     /// DMAC, VIF0 / VIF1 and GIF until nothing moves.
-    fn pump(&mut self, mut slots: u64) {
+    fn pump(&mut self, mut slots: u64) -> u64 {
         // A final burst may retire the EE channel before the IOP sees it.
         let live = self.live_sif1();
         loop {
@@ -1915,6 +1948,7 @@ impl Ps2 {
                 break;
             }
         }
+        slots
     }
 
     fn iop_ctx<'a>(

@@ -84,6 +84,21 @@ const DRAW_SRC: &str = concat!(
     include_str!("f64.wgsl"),
     include_str!("draw.wgsl")
 );
+/// The scaled picture's own kernels: `draw.wgsl` with `scaled.wgsl` in place
+/// of the parts it marks as exact.
+fn scaled_src() -> String {
+    let mut out = String::from(include_str!("swizzle.wgsl"));
+    let mut keep = true;
+    for line in include_str!("draw.wgsl").lines() {
+        match line {
+            "//<exact" => keep = false,
+            "//>exact" => keep = true,
+            _ if keep => { out.push_str(line); out.push('\n'); }
+            _ => {}
+        }
+    }
+    out + include_str!("scaled.wgsl")
+}
 const PRESENT_SRC: &str = concat!(include_str!("swizzle.wgsl"), include_str!("present.wgsl"));
 
 /// Byte stride of one op's parameters (uniform dynamic offset).
@@ -118,6 +133,10 @@ pub struct Core {
     k_upload: wgpu::ComputePipeline,
     k_copy: wgpu::ComputePipeline,
     k_expand: wgpu::ComputePipeline,
+    k_reduce: wgpu::ComputePipeline,
+    k_fork: wgpu::ComputePipeline,
+    /// Rectangles, draw, broad and effect for the sample planes.
+    scaled: [wgpu::ComputePipeline; 4],
     k_pcrtc: wgpu::ComputePipeline,
     k_deint: wgpu::ComputePipeline,
     k_resample: wgpu::ComputePipeline,
@@ -484,6 +503,10 @@ impl Core {
             label: Some("gs draw"),
             source: wgpu::ShaderSource::Wgsl((if native_math { NATIVE_DRAW_SRC } else { DRAW_SRC }).into()),
         });
+        let scaled_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gs scaled"),
+            source: wgpu::ShaderSource::Wgsl(scaled_src().into()),
+        });
         let present_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gs present"),
             source: wgpu::ShaderSource::Wgsl(PRESENT_SRC.into()),
@@ -545,13 +568,15 @@ impl Core {
             if hardware { "hardware triangles" } else { "compute only" },
         ));
         let (draw, present) = ((&draw_layout, &draw_module), (&present_layout, &present_module));
-        let (triangles, [k_rect, k_draw, k_broad, k_effect, k_clut, k_upload, k_copy, k_expand,
+        let fine = (&draw_layout, &scaled_module);
+        let (triangles, [s0, s1, s2, s3, k_rect, k_draw, k_broad, k_effect, k_clut, k_upload, k_copy, k_expand, k_reduce, k_fork,
             k_pcrtc, k_deint, k_resample, k_post]) = std::thread::scope(|s| {
             let triangles = s.spawn(triangles);
             let make = &make;
             let kernels = [
+                (fine, "rectangles"), (fine, "draw"), (fine, "broad"), (fine, "effect"),
                 (draw, "rectangles"), (draw, "draw"), (draw, "broad"), (draw, "effect"),
-                (draw, "clut"), (draw, "upload"), (draw, "copy"), (draw, "expand"),
+                (draw, "clut"), (draw, "upload"), (draw, "copy"), (draw, "expand"), (draw, "reduce"), (draw, "fork"),
                 (present, "pcrtc"), (present, "deint"), (present, "resample"), (present, "post"),
             ].map(|((layout, module), e)| s.spawn(move || make(layout, module, e)));
             let join = "a GPU kernel thread panicked";
@@ -601,6 +626,9 @@ impl Core {
             k_upload,
             k_copy,
             k_expand,
+            k_reduce,
+            k_fork,
+            scaled: [s0, s1, s2, s3],
             k_pcrtc,
             k_deint,
             k_resample,
@@ -826,6 +854,8 @@ pub struct GsGpu {
 
     core: Arc<Core>,
     k: u32,
+    /// Native memory is behind the sample planes.
+    stale: bool,
     nat: wgpu::Buffer,
     him: wgpu::Buffer,
     feedback: Option<Slot>,
@@ -895,7 +925,7 @@ impl GsGpu {
                 mapped_at_creation: false,
             })
         };
-        let nat = mk(MEM_SIZE as u64, STORAGE, "gs local memory");
+        let nat = mk(MEM_SIZE as u64 * (record::NAMES as u64 + 1), STORAGE, "gs local memory");
         let him = mk(him_size(1), STORAGE, "gs sample planes");
         let rb = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
         let rb_native = mk(MEM_SIZE as u64, rb, "gs read back");
@@ -907,6 +937,7 @@ impl GsGpu {
             readback_poll_ns: AtomicU64::new(0),
             scanout_poll_ns: 0,
             k: 1,
+            stale: false,
             nat,
             him,
             feedback: None,
@@ -986,6 +1017,7 @@ impl GsGpu {
         if k == self.k {
             return;
         }
+        self.reduce();
         self.k = k;
         self.him = self.core.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gs sample planes"),
@@ -996,6 +1028,15 @@ impl GsGpu {
         self.bind = None;
         self.pbind = None;
         self.expand();
+    }
+
+    /// Brings native memory up to date after draws at k x.
+    fn reduce(&mut self) {
+        if !std::mem::take(&mut self.stale) { return; }
+        self.rec.drawn = Default::default();
+        let mut p = [0u32; 16];
+        p[15] = self.k * self.k;
+        self.run_ops(&[(Kernel::Reduce, p, (1 << 20) / 64)]);
     }
 
     /// Native memory into every sample plane.
@@ -1013,6 +1054,7 @@ impl GsGpu {
     /// takes over a host transfer in progress in `gs`.
     pub fn upload_all(&mut self, gs: &Gs) {
         let q = self.core.queue.clone();
+        self.stale = false;
         q.write_buffer(&self.nat, 0, &gs.mem);
         let cl: Vec<u32> = gs.clut.iter().map(|&v| v as u32).collect();
         q.write_buffer(buf(&self.cluts), 0, bytes(&cl));
@@ -1095,7 +1137,11 @@ impl GsGpu {
         self.core.queue.submit([enc.finish()]);
     }
 
-    fn pipeline(&self, k: Kernel) -> &wgpu::ComputePipeline {
+    fn pipeline(&self, k: Kernel, scale: u32) -> &wgpu::ComputePipeline {
+        if self.rec.scaled_only && scale > 1 {
+            let [rect, draw, broad, effect] = &self.core.scaled;
+            match k { Kernel::Rect => return rect, Kernel::Draw => return draw, Kernel::Broad => return broad, Kernel::Effect => return effect, _ => {} }
+        }
         match k {
             Kernel::Triangles => unreachable!("render pass"),
             Kernel::Rect => &self.core.k_rect,
@@ -1106,6 +1152,8 @@ impl GsGpu {
             Kernel::Upload => &self.core.k_upload,
             Kernel::Copy => &self.core.k_copy,
             Kernel::Expand => &self.core.k_expand,
+            Kernel::Reduce => &self.core.k_reduce,
+            Kernel::Fork => &self.core.k_fork,
         }
     }
 
@@ -1135,7 +1183,8 @@ impl GsGpu {
                         view, resolve_target: None, depth_slice: None,
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Discard },
                     })],
-                    depth_stencil_attachment: None, timestamp_writes: None,
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
                     occlusion_query_set: None, multiview_mask: None,
                 });
                 draw.set_pipeline(pipeline);
@@ -1147,10 +1196,11 @@ impl GsGpu {
                 continue;
             }
             let pass = compute.get_or_insert_with(|| enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("gs"), timestamp_writes: None,
+                label: Some("gs"),
+                timestamp_writes: None,
             }).forget_lifetime());
             if last != Some(kern) {
-                pass.set_pipeline(self.pipeline(kern));
+                pass.set_pipeline(self.pipeline(kern, scale));
                 last = Some(kern);
             }
             pass.set_bind_group(0, bind, &[(i as u64 * OP_STRIDE) as u32]);
@@ -1173,6 +1223,7 @@ impl GsGpu {
         let op_count = self.rec.ops.len();
         self.stats = (self.rec.stat_batches, self.rec.stat_prims, op_count as u32);
         if op_count == 0 { return; }
+        self.stale |= k > 1 && self.rec.scaled_only;
         let dev = self.core.device.clone();
         let mut changed = false;
         let feedback = self.rec.ops.iter().filter(|op| op.kernel == Kernel::Effect)
@@ -1237,7 +1288,7 @@ impl GsGpu {
         self.op_words.resize(op_count * OP_STRIDE as usize, 0);
         for (slot,op) in self.op_words.chunks_exact_mut(OP_STRIDE as usize).zip(&self.rec.ops) {
             slot[..64].copy_from_slice(bytes(&op.p));
-            if matches!(op.kernel, Kernel::Upload | Kernel::Copy) {
+            if op.kernel == Kernel::Upload && op.p[11] == 0 || op.kernel == Kernel::Copy || op.kernel == Kernel::Clut && self.rec.scaled_only {
                 slot[60..64].copy_from_slice(&kk.to_ne_bytes());
             }
         }
@@ -1282,6 +1333,7 @@ impl GsGpu {
     /// Native local memory as the game sees it (waits for the GPU): the
     /// sync point for local -> host transfers and savestates.
     pub fn read_back(&mut self) -> Vec<u8> {
+        self.reduce();
         self.read_buffer(&self.nat, &self.rb_native, MEM_SIZE as u64)
     }
 

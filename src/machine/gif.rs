@@ -238,6 +238,18 @@ impl GifUnit {
         self.vif_mask = mask;
     }
 
+    /// Old states can have an XYZ payload latched as a sixteen-register
+    /// PACKED tag. Require nonzero reserved bits and a length beyond a
+    /// single DMA block. An ordinary split packet keeps ownership.
+    pub(crate) fn orphaned_vertex(&self) -> bool {
+        self.owner == 3 && self.p3.is_empty() && self.p1.is_empty()
+            && self.ctrl == 0 && self.mode == 0 && !self.ip3
+            && self.flg[2] == FLG_PACKED && self.nreg[2] == 16 && self.left[2] != 0
+            && self.tag[0] & 0x7fff > 0xfff
+            && self.tag[0] <= 0xffff && self.tag[1] <= 0xffff && self.tag[1] & 0x3fff != 0
+            && self.tag[2] <= 0xff_ffff && self.tag[3] == 0
+    }
+
     /// Runs VU1 ahead of the machine: its packets are held back until
     /// [`GifUnit::release`] reaches the clock of their XGKICK.
     pub(crate) fn ahead<T>(&mut self, run: impl FnOnce(&mut GifUnit) -> T) -> T {

@@ -953,6 +953,29 @@ fn sif_rpc_round_trip_with_a_module_server() {
     );
     r.run(5_000);
     assert_eq!(r.blocks()[0].2[0], 100);
+
+    // Two calls share one receive buffer in the same FIFO burst. Each
+    // must read its own argument and release only its own packet.
+    r.out.clear();
+    for i in 0..2 {
+        let pkt = 0x2021_0000 + 64 * i;
+        r.send(buf, &[17 + i, 0, 0, 0]);
+        r.send(
+            CMD_BUF,
+            &[
+                0x40, 0, crate::iop_hle::SIF_CMD_RPC_CALL, 0,
+                0x20005 + (i << 16), pkt, 4 + i, 0xCD00,
+                3, 16, 0x20_0000 + 16 * i, 16, 0, sd,
+            ],
+        );
+    }
+    r.run(5_000);
+    let bl = r.blocks();
+    assert_eq!(bl.len(), 4);
+    assert_eq!(bl[0].2[0], 18);
+    assert_eq!(bl[1], (0x21_0010, false, vec![0x20004, 0x2021_0000, 0, 0xCD00]));
+    assert_eq!(bl[2].2[0], 19);
+    assert_eq!(bl[3], (0x21_0050, false, vec![0x30004, 0x2021_0040, 0, 0xCD00]));
 }
 
 /// Regression: a server thread that polls sceSifGetNextRequest and sleeps
@@ -1984,6 +2007,22 @@ fn mcserv_reports_a_formatted_ps2_card_over_sif() {
     assert_eq!(info[0], 2);
     assert!(u32::from_le_bytes(info[4..8].try_into().unwrap()) > 8000);
     assert_eq!(info[144], 1);
+}
+
+#[test]
+fn mcserv_reports_one_slot_per_port_regardless_of_card_presence() {
+    let mut r = Rig::new();
+    r.k.iop.hw.sio2.insert_card(0, crate::memcard::Card::formatted(Default::default()));
+    ee_init(&mut r);
+    r.run(100);
+    let sd = bind(&mut r, crate::iop_hle::SID_MC);
+    for port in 0..2 {
+        let mut args = [0; 12];
+        args[1] = port;
+        call(&mut r, sd, 0x15, &args, 4);
+        r.run(RPC_LATENCY + 300);
+        assert_eq!(ee_bytes(&r, 0x30_0000, 4), 1u32.to_le_bytes());
+    }
 }
 
 #[test]

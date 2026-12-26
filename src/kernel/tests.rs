@@ -5,6 +5,60 @@
 use super::*;
 use crate::Ps2;
 
+#[test]
+fn debugger_install_is_confined_to_the_known_us_call_site() {
+    let mut p = Ps2::new();
+    let mut k = Kernel::new();
+    let sp = 0x01ff_ff40;
+    p.ee.set_gpr32(29, sp);
+    p.ee.set_gpr32(31, 0x0046_3038);
+    p.ee.set_gpr32(4, 13);
+    p.ee.set_gpr32(5, 0x8046_2f60);
+    Kernel::wr32(&mut p.bus, sp, 0x0029_7da8);
+    k.boot_args = vec![r"cdrom0:\OTHER.ELF;1".into()];
+    k.syscall(14, &mut p.ee.r, &mut p.bus);
+    assert_eq!(p.ee.gpr32(29), sp);
+    assert_eq!(p.ee.gpr32(2), 0);
+    k.boot_args[0] = r"cdrom0:\SLUS_200.24;1".into();
+    p.ee.set_gpr32(31, 0x0046_3040);
+    k.syscall(14, &mut p.ee.r, &mut p.bus);
+    assert_eq!(p.ee.gpr32(29), sp);
+    p.ee.set_gpr32(31, 0x0046_3038);
+    k.syscall(14, &mut p.ee.r, &mut p.bus);
+    assert_eq!(p.ee.gpr32(29), sp + 16);
+    assert_eq!(p.ee.gpr32(2), 1);
+    assert_eq!(p.ee.pc, 0x0029_7da8);
+}
+
+#[test]
+fn debugger_install_matches_relocated_pal_calls_only_with_a_valid_frame() {
+    let mut p = Ps2::new();
+    let mut k = Kernel::new();
+    let sp = 0x01ff_ff40;
+    p.ee.set_gpr32(4, 13);
+    p.ee.set_gpr32(5, 0x8047_1f60);
+    for id in ["SLES_507.71", "sles_507.72", "SLES_508.15", "SLES_507.73", "SLUS_200.24"] {
+        k.boot_args = vec![format!(r"cdrom0:\{id};1")];
+        for (ra, caller, valid) in [
+            (0x471f88, 0x2a8000, false),
+            (0x472038, 0x2a8001, false),
+            (0x472038, 0x80001000, false),
+            (0x472038, 0x2a8000, id != "SLES_507.73" && id != "SLUS_200.24"),
+        ] {
+            p.ee.set_gpr32(29, sp);
+            p.ee.set_gpr32(31, ra);
+            Kernel::wr32(&mut p.bus, sp, caller);
+            k.syscall(14, &mut p.ee.r, &mut p.bus);
+            assert_eq!(p.ee.gpr32(29), if valid { sp + 16 } else { sp }, "{id}");
+            if valid {
+                assert_eq!(p.ee.gpr32(2), 1);
+                assert_eq!(p.ee.gpr32(31), caller);
+                assert_eq!(p.ee.pc, caller);
+            }
+        }
+    }
+}
+
 // ---- EE assembler -----------------------------------------------------------
 
 pub(crate) const V0: u32 = 2;
@@ -331,6 +385,15 @@ fn kernel_calls_use_the_ee_clock_once_and_respect_user_handlers() {
     // Every call takes time, also one that only asks: Virtua Fighter 4
     // polls ReferSemaStatus in a loop until the next interrupt.
     assert_eq!(call(&mut ee, &mut bus, 0x47, 99999, 129), -1);
+    // Uncached destination crossing a page, queried twice without consuming.
+    ee.set_gpr32(5, 0x2001_0ff8);
+    for num in [0x47, -0x48] {
+        assert_eq!(call(&mut ee, &mut bus, num, 1, 129), 1);
+        assert_eq!(std::array::from_fn(|i| bus.read32(0x10ff8 + 4 * i as u32)), [1, 1, 0, 0, 0, 0]);
+    }
+    bus.write32(K_SYSTAB + 4 * 0x47, BASE + 0x100);
+    call(&mut ee, &mut bus, 0x47, 1, 1);
+    assert_eq!(ee.pc, BASE + 0x100);
     assert_eq!(call(&mut ee, &mut bus, 0x01, 1, 129), 0);
     bus.write32(K_SYSTAB + 4 * 0x44, BASE + 0x100);
     call(&mut ee, &mut bus, 0x44, 1, 1);

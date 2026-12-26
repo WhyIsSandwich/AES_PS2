@@ -468,6 +468,11 @@ impl Vif {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_for_vector(&mut self, wait: bool) {
+        self.state = if wait { State::Wait(Wait::VuIdle) } else { State::Idle };
+    }
+
     #[inline]
     pub(crate) fn waiting_on_vector(&self) -> bool {
         matches!(self.state, State::Wait(Wait::VuIdle | Wait::Flush | Wait::FlushA | Wait::PathsThenStart))

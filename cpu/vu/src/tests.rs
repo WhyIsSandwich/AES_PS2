@@ -989,6 +989,32 @@ fn branch_delay_slot_and_e_bit() {
 }
 
 #[test]
+fn branch_after_back_to_back_loads_sees_the_pointer_before_the_run() {
+    let mut vu = vu1();
+    vu.vi[1] = 9;
+    vu.vi[2] = 9;
+    let prog = with_end(&[
+        (NOPU, lx(0x34, XYZW, 4, 1)),
+        (NOPU, lx(0x34, XYZW, 5, 1)),
+        (NOPU, ibne(1, 2, 2)),
+        (NOPU, NOPL),
+        (NOPU, iaddiu(3, 1, 0)),
+    ]);
+    load(&mut vu, &prog);
+    vu.start(0);
+    vu.run(2, &mut NullHost);
+    let mut saved = aruan_snap::Writer::new();
+    vu.save(&mut saved);
+    let mut restored = vu1();
+    restored.load(&mut aruan_snap::Reader::new(&saved.buf)).unwrap();
+    for state in [&mut vu, &mut restored] {
+        assert_eq!(state.run(20, &mut NullHost), VuStop::Ended);
+        assert_eq!(state.vi[1], 11);
+        assert_eq!(state.vi[3], 11);
+    }
+}
+
+#[test]
 fn loop_with_ibne() {
     let mut vu = vu1();
     let prog = with_end(&[

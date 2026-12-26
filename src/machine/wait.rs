@@ -634,7 +634,7 @@ mod tests {
             // The delay's counter lives on the stack.
             ("stack", [&chcr[..], &[addiu(6, 0, 1234), addiu(5, 0, -1), i(43, 29, 6, 4),
                 NOP, i(35, 29, 2, 4), addiu(2, 2, -1), i(43, 29, 2, 4), i(35, 29, 3, 4), NOP,
-                i(5, 3, 5, -6), NOP, i(35, 4, 3, 0), i(12, 3, 3, 0x100), i(4, 0, 0, -12), addiu(9, 9, 1)]].concat(), 30),
+                i(5, 3, 5, -6), NOP, i(35, 4, 3, 0), i(12, 3, 3, 0x100), i(4, 0, 0, -12), addiu(9, 9, 1)]].concat(), 20),
             // V-BLANK in the interrupt controller, acknowledged.
             ("vblank", vec![addiu(3, 0, 4), i(15, 0, 2, 0x1001), i(35, 2, 2, -4096), i(12, 2, 2, 4), NOP, NOP, NOP,
                 i(4, 2, 0, -7), NOP, i(15, 0, 1, 0x1001), i(43, 1, 3, -4096), i(4, 0, 0, -11), addiu(9, 9, 1)], 90),

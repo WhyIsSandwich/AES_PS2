@@ -212,7 +212,10 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
 /// Reusable command buffers. Drawing comes in bursts: with two of them the
 /// machine waited for a GS worker that idles most of the field.
-const BUFFERS: usize = 8;
+const BUFFERS: usize = 16;
+/// Pictures on their way at a time. A second one lets the machine start the
+/// next field while the last is still drawn and copied back.
+const PICTURES: usize = 2;
 
 // Several reusable command buffers permit preparing the next DMA batches
 // during scanout. A display submission collects the preceding field
@@ -237,7 +240,8 @@ struct Parallel {
     rx: Receiver<Reply>,
     local: Option<Box<GpuRenderer>>,
     free: Vec<Vec<GsEvent>>,
-    presenting: bool,
+    /// Pictures on their way.
+    presenting: usize,
     picture: Option<RenderedPicture>,
     error: Option<String>,
     waited: u64,
@@ -304,7 +308,7 @@ pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
         measure_waits: gpu.g.measure_waits,
         waits: GpuWaitBreakdown::default(),
         waited: 0, picture: None, local: Some(Box::new(gpu)),
-        free: (0..BUFFERS).map(|_| Vec::new()).collect(), presenting: false, error: None,
+        free: (0..BUFFERS).map(|_| Vec::new()).collect(), presenting: 0, error: None,
     })
 }
 
@@ -330,7 +334,7 @@ impl Parallel {
                 self.waits.scanout_worker_poll_ns += poll_ns;
                 if batch.display.is_some() {
                     self.picture = pic;
-                    self.presenting = false;
+                    self.presenting -= 1;
                 }
                 self.free.push(batch.events);
                 if error.is_some() { self.error = error; }
@@ -355,12 +359,12 @@ impl Parallel {
         let events = std::mem::replace(events,self.free.pop().unwrap());
         self.tx.send(Command::Submit(self.local.take(),Batch { events, display }))
             .expect("GS worker stopped");
-        // Offer work before the rendezvous. Keep the same one-field
-        // latency, including during load.
+        // Offer work before the rendezvous. A field that
+        // is ready in time is shown as early as before.
         if show {
             timed!(crate::observe::Activity::Scanout);
-            while self.presenting { self.collect(Some(|w| &mut w.presentation_worker_mixed_ns)); }
-            self.presenting = true;
+            while self.presenting >= PICTURES { self.collect(Some(|w| &mut w.presentation_worker_mixed_ns)); }
+            self.presenting += 1;
         }
         true
     }

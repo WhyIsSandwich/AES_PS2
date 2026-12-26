@@ -63,6 +63,43 @@ pub(super) fn mode(m:&Access, index:usize) -> i32 {
         | (m.unaligned as i32) << 31
 }
 
+/// The host bytes of a span over two pages, if they are neighbours in RAM
+/// too. Each gets its entry, so the next access sees that without a call.
+fn straddle(banks:&Banks, va:u32, span:u32, store:bool)->*mut u8 {
+    let need=if store {3} else {1};
+    if span>4096 { return std::ptr::null_mut(); }
+    let mut host=[std::ptr::null_mut::<u8>();2];
+    let mut page=[0usize;2];
+    for (k,at) in [va,va.wrapping_add(span-1)].into_iter().enumerate() {
+        if banks.segments & (1 << (at >> 29)) == 0 { return std::ptr::null_mut(); }
+        // SAFETY: the table covers every guest page.
+        let pte=unsafe { *banks.pages.add((at >> 12) as usize) };
+        if pte & need != need || pte & 4 != 0 || pte >= RAM_WINDOW_END { return std::ptr::null_mut(); }
+        page[k]=((pte & RAM_MASK) >> 12) as usize;
+        // SAFETY: one stamp per RAM page.
+        if store && unsafe { (*banks.stamps.add(page[k])).load(std::sync::atomic::Ordering::Relaxed) } != 0 {
+            return std::ptr::null_mut();
+        }
+        host[k]=banks.ram.wrapping_add(page[k] << 12);
+    }
+    if page[1]!=page[0]+1 { return std::ptr::null_mut(); }
+    // SAFETY: lent for this call; the native code only reads the table.
+    let set=unsafe { &mut *banks.direct };
+    for (k,at) in [va,va.wrapping_add(span-1)].into_iter().enumerate() {
+        if store { set.store(at,host[k],Some(page[k])); } else { set.load(at,host[k]); }
+    }
+    host[0].wrapping_add((va & 4095) as usize)
+}
+
+/// A span that reaches the next page: R8 is the first page's table entry,
+/// EAX the address. Goes back if the next page's entry is the same, which
+/// means one piece of memory.
+fn cross(a:&mut Asm,[cross,back,ready]:[dynasmrt::DynamicLabel;3],m:&Access) {
+    let table = if m.store {(direct::PAGES*8) as i32} else {0};
+    dynasm!(a; .arch x64; =>cross; lea r10d,[rax+m.span as i32-1]; shr r10d,12; cmp [r15+r10*8+table],r8; je =>back
+        ; mov r9d,mode(m,0); call r12; jnz =>ready; ret);
+}
+
 /// An operand whose page has no entry in the table: its host address, or null
 /// for an access the chain cannot make.
 pub(super) extern "win64" fn special(banks:&Banks, va:u32, mode:u32)->*mut u8 {
@@ -84,7 +121,8 @@ pub(super) extern "win64" fn special(banks:&Banks, va:u32, mode:u32)->*mut u8 {
     if banks.segments & (1 << (va >> 29)) == 0 { reject!(PageMapping); }
     // SAFETY: the table covers every guest page.
     let pte=unsafe { *banks.pages.add((va >> 12) as usize) };
-    if pte & need != need || off+span>4096 { reject!(PageMapping); }
+    if pte & need != need { reject!(PageMapping); }
+    if off+span>4096 { return straddle(banks,va,span,store); }
     let (host,page)=if pte & 4 != 0 {
         (banks.scratch.wrapping_add((pte & 0x3000) as usize),None)
     } else if pte < RAM_WINDOW_END {
@@ -171,7 +209,7 @@ unsafe extern "win64" fn fpu_due(banks: &Banks, first: &[u8; 32], left: u32, nee
     if cpu.block_fpu_available(u32::MAX, elapsed) { return FPU_IDLE; }
     let (_, wait) = cpu.block_fpu_wait(first, elapsed);
     if wait == 0 { return 0; }
-    if banks.crossing || need >> 31 != 0 || wait > left.saturating_sub(need) { return u32::MAX; }
+    if banks.crossing || wait > left.saturating_sub(need & !(1 << 31)) { return u32::MAX; }
     cpu.retire_fpu_wait();
     banks.stalls.set(banks.stalls.get() + wait);
     wait | FPU_IDLE
@@ -276,6 +314,8 @@ pub(super) struct Link<'a> {
     pub at:[u32;2],
     /// Instructions, without a trailing macro run.
     pub count:i32,
+    /// `macros` is the branch's delay slot.
+    pub slot_macro:bool,
     pub access:&'a [Access],
     pub split:Option<(usize,u32)>,
     pub successor:Option<(u32,u32)>,
@@ -301,6 +341,7 @@ pub(super) struct Link<'a> {
 pub(super) struct Guards<'a> {
     miss:dynasmrt::DynamicLabel,
     slow:Vec<(dynasmrt::DynamicLabel,dynasmrt::DynamicLabel,&'a Access,usize)>,
+    cross:Vec<([dynasmrt::DynamicLabel;3],&'a Access)>,
     table:Option<(dynasmrt::DynamicLabel,&'a [u8;32])>,
 }
 
@@ -357,6 +398,7 @@ pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
     // The driver reserves scratch after the return address. The body
     // additionally receives its own Win64 home space below this frame.
     let mut extended=Vec::new();
+    let mut crossing_spans=Vec::new();
     for (i,m) in access.iter().enumerate() {
         let slow=a.new_dynamic_label();
         let ready=a.new_dynamic_label();
@@ -373,7 +415,10 @@ pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
         dynasm!(a;test r8,r8;jz =>slow);
         if m.span>m.size as u16 {
             // The first and the last byte on one page.
-            dynasm!(a;lea r10d,[rax+m.span as i32-1];xor r10d,eax;shr r10d,12;jnz =>miss);
+            dynasm!(a;lea r10d,[rax+m.span as i32-1];xor r10d,eax;shr r10d,12);
+            let (cross,back)=(a.new_dynamic_label(),a.new_dynamic_label());
+            crossing_spans.push(([cross,back,ready],m));
+            dynasm!(a;jnz =>cross;=>back);
         }
         dynasm!(a;add r8,rax;=>ready);
         if access.len()>1 {
@@ -424,7 +469,7 @@ pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
         dynasm!(a;btr eax,31;jnc >busy;or ebp,256;busy:;sub edi,eax;ready:);
         (table,first)
     });
-    Some(Guards { miss,slow:extended,table })
+    Some(Guards { miss,slow:extended,cross:crossing_spans,table })
 }
 
 /// Calls the body and leaves its next PC in ESI.
@@ -468,7 +513,7 @@ fn call(&self,a:&mut Asm) {
 /// Pays for the body and goes on at ESI, RAX being what the call returned.
 pub(super) fn leave(&self,a:&mut Asm,guards:Guards) {
     let Self { pc,count,access,successor,partial,likely,inert,repeat,macros,read_only,divider,.. }=*self;
-    let Guards { miss,slow:extended,table }=guards;
+    let Guards { miss,slow:extended,cross:crossing_spans,table }=guards;
     if inert {
         // A taken backedge here fully overwrites its loop-carried inputs.
         // Keep the first trip's results and spend only complete iterations
@@ -509,7 +554,9 @@ pub(super) fn leave(&self,a:&mut Asm,guards:Guards) {
         dynasm!(a;mov [rsp+328],rcx;mov rcx,[rsp+8+BANKS]
             ;mov rdx,QWORD ptr;mov r8d,edi;mov rax,QWORD helper
             ;sub rsp,40;call rax;add rsp,40;mov rcx,[rsp+328]
-            ;lea esi,[rsi+rax*4];shr rax,32;sub edi,eax;cmp edi,2;jl >budget_exit);
+            );
+        if !self.slot_macro {dynasm!(a;lea esi,[rsi+rax*4]);}
+        dynasm!(a;shr rax,32;sub edi,eax;cmp edi,2;jl >budget_exit);
     }
     if !read_only {
         dynasm!(a;mov QWORD [rsp+POLL_PC],0);
@@ -551,6 +598,7 @@ pub(super) fn leave(&self,a:&mut Asm,guards:Guards) {
         ;mov rax,[r14+rax*8+8];test rax,rax;jz >link_exit;jmp rax);
     }
 
+    for (at,m) in crossing_spans { cross(a,at,m); }
     for (slow,ready,m,index) in extended {
         let mode=mode(m,index);
         dynasm!(a;=>slow;mov r9d,mode;call r12;jnz =>ready;ret);

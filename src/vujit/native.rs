@@ -939,6 +939,18 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,backe
             dynasm!(a; movzx eax,WORD [rbx+base]; add eax,disp; and eax,data_mask);
             if deps.touch { touch(a,false); }
             dynasm!(a; shl eax,4; add rax,[rsp+32]; movdqu xmm1,[rax]);
+            if is != 0 && step == 1 {
+                // Consecutive increments of one VI forward to address
+                // generation but keep the earlier branch operand.
+                let reg = offset_of!(Vu,lqi_reg) as i32;
+                let clock = offset_of!(Vu,lqi_clock) as i32;
+                let old = offset_of!(Vu,lqi_base) as i32;
+                dynasm!(a; cmp r9,[rbx+clock]; jne >capture_vi
+                    ; cmp BYTE [rbx+reg],is as i8; je >extend_vi
+                    ; capture_vi:; mov ax,[rbx+base]; mov [rbx+old],ax
+                    ; mov BYTE [rbx+reg],is as i8
+                    ; extend_vi:; lea rax,[r9+1]; mov [rbx+clock],rax);
+            }
             if is!=0 && step!=0 {dynasm!(a; add WORD [rbx+base],step);}
             store(deps,a,Some(ft),dest,1);
         }
@@ -1357,7 +1369,7 @@ pub(super) fn delayed(pair:&MicroPair)->bool {
 // R14D carries the next branch target (bit 12 valid), end delay (bit
 // 13), and stop code in the high half. Consume old delays before making
 // new ones, including branches in a delay slot and a budget split.
-pub(super) fn control(a:&mut Assembler,pair:&MicroPair,next:i32,pc_mask:i32,delay:bool,last:bool,exits:&mut Exits,fast:bool) {
+pub(super) fn control(a:&mut Assembler,pair:&MicroPair,next:i32,pc_mask:i32,delay:bool,last:bool,exits:&mut Exits,fast:bool,may_follow_lqi:bool) {
     use aruanps2_vu::decode::Cond;
     let (_,lo,uw,_)=pair.pipes();
     let defer = !last && !delay && uw&(D_BIT|T_BIT)==0;
@@ -1373,11 +1385,22 @@ pub(super) fn control(a:&mut Assembler,pair:&MicroPair,next:i32,pc_mask:i32,dela
     match lo {
         Lower::Br{cond,it,is,imm}=>{
             let target=4096|((next+imm as i32)&pc_mask);
-            dynasm!(a; mov edx,target; mov ax,[rbx+vi(is)]);
+            dynasm!(a; mov ax,[rbx+vi(is)]; mov cx,[rbx+vi(it)]);
+            if may_follow_lqi && !matches!(cond, Cond::Always) {
+                let reg = offset_of!(Vu,lqi_reg) as i32;
+                let clock = offset_of!(Vu,lqi_clock) as i32;
+                let old = offset_of!(Vu,lqi_base) as i32;
+                // emit() already advanced the issue clock.
+                dynasm!(a; lea rdx,[r9-1]; cmp rdx,[rbx+clock]; jne >ready_vi);
+                if is != 0 { dynasm!(a; cmp BYTE [rbx+reg],is as i8; cmove ax,[rbx+old]); }
+                if it != 0 { dynasm!(a; cmp BYTE [rbx+reg],it as i8; cmove cx,[rbx+old]); }
+                dynasm!(a; ready_vi:);
+            }
+            dynasm!(a; mov edx,target);
             match cond {
                 Cond::Always=>dynasm!(a; mov r14d,edx),
-                Cond::Eq=>dynasm!(a; cmp ax,[rbx+vi(it)]; cmove r14d,edx),
-                Cond::Ne=>dynasm!(a; cmp ax,[rbx+vi(it)]; cmovne r14d,edx),
+                Cond::Eq=>dynasm!(a; cmp ax,cx; cmove r14d,edx),
+                Cond::Ne=>dynasm!(a; cmp ax,cx; cmovne r14d,edx),
                 Cond::Ltz=>dynasm!(a; test ax,ax; cmovl r14d,edx),
                 Cond::Gtz=>dynasm!(a; test ax,ax; cmovg r14d,edx),
                 Cond::Lez=>dynasm!(a; test ax,ax; cmovle r14d,edx),

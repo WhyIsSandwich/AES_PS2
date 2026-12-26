@@ -19,11 +19,13 @@
 //! again with every write at its stamp, no longer ahead of the machine. The
 //! machine waits for that verdict before it takes anything past the write, so
 //! it only ever saw packets the repeated run queues again (they are skipped).
-//! A program that does so again and again (see [`Habit`]) starts on the
-//! machine's thread for a while, longer each time, and leaves it only when
-//! VIF1 waits for the program's end: nothing it could race is left then
+//! A program that does so again and again (see [`Habit`]) is held behind the
+//! machine's clock from its start for a while, longer each time, unless VIF1
+//! waits for the program's end: nothing it could race is left then
 //! (RenderWare games start a program and send the last vertices of its input
-//! right behind).
+//! right behind). Whether a race is noticed depends on the speed of the
+//! threads. A held program's packets and end come at the same clocks, so the
+//! machine does not.
 //!
 //! Reads of VU1 memory or registers from the EE, VU0 or DMA take the unit back
 //! at once and see the end of the program.
@@ -45,10 +47,15 @@ use std::sync::{Arc, Mutex};
 /// its last blocks run pair by pair, so without writes to answer it is as long
 /// as [`LEAD`].
 const STEP: u64 = 1024;
+/// While more input may come for a program, the machine takes its packets and
+/// its end this many cycles late, so the worker has decided on a write by the
+/// time anything after it is wanted. The delay is on the machine's clock:
+/// which packet comes when does not depend on the threads.
+const DELAY: u64 = 2048;
 /// The worker waits once it is this far ahead of the machine's clock: a
 /// program polling for data must not get far ahead of its arrival.
 const LEAD: u64 = 8192;
-/// Cycles a program stays on the machine's thread after races (about a
+/// Cycles a program is held behind the machine's clock after races (about a
 /// field), doubled whenever it soon races again, up to 64 times that.
 const REST: u64 = 5_000_000;
 /// It does once its races outweigh its runs. Running again behind the
@@ -78,6 +85,7 @@ struct Habit {
 
 struct Job {
     vu: Vu,
+    id: u64,
     /// The unit as the program started: for a second run, or for undoing a
     /// start the machine never made.
     start: Vu,
@@ -87,6 +95,9 @@ struct Job {
     touch: Option<Box<aruanps2_vu::Touch>>,
     generation: u64,
     invalidate: bool,
+    /// The program stays behind the machine's clock, where no write can come
+    /// late.
+    held: bool,
     stop: VuStop,
     /// The program ended before the writes in [`Shared::batches`] came and
     /// raced one of them: run it again.
@@ -225,8 +236,9 @@ struct Shared {
     progress: Apart<AtomicU64>,
     /// The machine's clock at its last service point.
     now: Apart<AtomicU64>,
-    /// VIF1 waits for the program's end: it writes nothing before.
-    sealed: Apart<AtomicBool>,
+    /// The number of the program whose end VIF1 waits for: it writes nothing
+    /// before. The one after it, started early, still gets its writes.
+    sealed: Apart<AtomicU64>,
     quit: AtomicBool,
     parked: AtomicBool,
     queued: Apart<AtomicUsize>,
@@ -261,6 +273,8 @@ pub struct Ahead {
     seen: u64,
     /// Writes were forwarded and [`Ahead::answer`] has not run since.
     asked: bool,
+    /// The stamps of those writes; the worker decides on them in order.
+    stamps: std::collections::VecDeque<u64>,
     /// The machine's clock at its last service point.
     now: u64,
     /// Races seen.
@@ -270,8 +284,11 @@ pub struct Ahead {
     habits: Box<[Habit]>,
     entry: u32,
     /// What the worker was told last ([`Shared::sealed`]).
-    sealed: bool,
-    /// Programs handed to the thread.
+    sealed: u64,
+    /// The number of the program the machine is at. The worker counts on
+    /// from it when it goes on to the next one.
+    id: u64,
+    /// Programs that ran ahead on the thread.
     pub(crate) programs: u64,
     invalidate: bool,
     /// Taken back early (a read of VU1 state): the start of the ending pair
@@ -288,6 +305,9 @@ pub struct Ahead {
     between: bool,
     /// Programs the worker started before the machine.
     pub(crate) early: u64,
+    /// Every program is held: a reference without races.
+    #[cfg(test)]
+    pub(crate) hold: bool,
 }
 
 impl Ahead {
@@ -296,7 +316,7 @@ impl Ahead {
             state: Apart(AtomicU32::new(EMPTY)),
             progress: Apart(AtomicU64::new(0)),
             now: Apart(AtomicU64::new(0)),
-            sealed: Apart(AtomicBool::new(false)),
+            sealed: Apart(AtomicU64::new(0)),
             quit: AtomicBool::new(false),
             parked: AtomicBool::new(false),
             queued: Apart(AtomicUsize::new(0)),
@@ -317,9 +337,11 @@ impl Ahead {
             .name("AruanPS2 VU1".into())
             .spawn(move || run(&worker))
             .ok()?;
-        let spare = Box::new(Job { vu: Vu::new(1), start: Vu::new(1), next: None, touch: None, generation: 0, invalidate: true, stop: VuStop::Idle, replay: false, applied: Writes::default() });
-        Some(Self { shared, thread: Some(thread), spare: Some(spare), done: None, out: false, seen: 0, asked: false, now: 0, races: 0, missed: 0, habits: vec![Habit::default(); 2048].into(), entry: 0, sealed: false, programs: 0, invalidate: true, tail: None,
-            shift: 0, next: None, ended: None, between: false, early: 0 })
+        let spare = Box::new(Job { vu: Vu::new(1), id: 0, start: Vu::new(1), next: None, touch: None, generation: 0, invalidate: true, held: false, stop: VuStop::Idle, replay: false, applied: Writes::default() });
+        Some(Self { shared, thread: Some(thread), spare: Some(spare), done: None, out: false, seen: 0, asked: false, stamps: Default::default(), now: 0, races: 0, missed: 0, habits: vec![Habit::default(); 2048].into(), entry: 0, sealed: 0, id: 0, programs: 0, invalidate: true, tail: None,
+            shift: 0, next: None, ended: None, between: false, early: 0,
+            #[cfg(test)]
+            hold: false })
     }
 
     pub fn invalidate_links(&mut self) {
@@ -337,37 +359,48 @@ impl Ahead {
         self.shared.progress.store(now, Relaxed);
         self.now = now;
         self.asked = false;
+        self.stamps.clear();
         self.habits.fill(Habit::default());
         self.spare.as_mut().expect("drained VU1 job").touch = None;
     }
 
-    /// The program started at `entry` stays on the machine's thread at `now`,
-    /// after races.
+    /// The program started at `entry` does not run ahead at `now`, after races.
+    /// Its packets and its end come at the same clock either way: whether a race
+    /// is noticed depends on how fast the threads run, what the game sees must
+    /// not.
     pub(crate) fn resting(&self, now: u64, entry: u32) -> bool {
         self.habits.get(entry as usize).is_some_and(|h| now < h.resume)
     }
 
-    /// The program on `vu` may leave at `now`: at once, or while it rests as
-    /// soon as VIF1 waits for its end, when nothing can come for it any more.
-    pub(crate) fn may_leave(&self, now: u64, vu: &Vu, vif1: &crate::vif::Vif) -> bool {
-        !self.out && vu.running() && (!self.resting(now, vu.entry) || vif1.waiting_on_vector())
+    /// The program on `vu` may leave.
+    pub(crate) fn may_leave(&self, vu: &Vu) -> bool {
+        !self.out && vu.running()
+    }
+
+    /// A held program runs ahead as well once VIF1 waits for its end, when
+    /// nothing can come for it any more.
+    fn held(&self, now: u64, entry: u32, vif1: &crate::vif::Vif) -> bool {
+        #[cfg(test)]
+        if self.hold { return true; }
+        self.resting(now, entry) && !vif1.waiting_on_vector()
     }
 
     fn seal(&mut self, vif1: &crate::vif::Vif) {
-        let sealed = vif1.waiting_on_vector();
+        let sealed = if vif1.waiting_on_vector() { self.id } else { 0 };
         if sealed != self.sealed {
             self.sealed = sealed;
-            self.shared.sealed.store(sealed, Relaxed);
+            self.shared.sealed.store(sealed, Release);
         }
     }
 
     /// Hands a running `vu` to the worker. `vu` becomes the stand-in: it
     /// reads as running, with the same clock, PC, TOP / ITOP and break
     /// enables; `vif1` records what it unpacks into its data memory.
-    pub(crate) fn checkout(&mut self, vu: &mut Vu, generation: u64, vif1: &mut crate::vif::Vif) {
+    pub(crate) fn checkout(&mut self, now: u64, vu: &mut Vu, generation: u64, vif1: &mut crate::vif::Vif) {
         debug_assert!(!self.out && vu.running() && self.shift == 0);
-        self.programs += 1;
         let mut job = self.spare.take().expect("VU1 spare");
+        job.held = self.held(now, vu.entry, vif1);
+        self.programs += !job.held as u64;
         std::mem::swap(&mut job.vu, vu);
         let real = &job.vu;
         vu.cycle = real.cycle;
@@ -378,6 +411,9 @@ impl Ahead {
         vu.start(real.tpc);
         vu.entry = real.entry;
         self.entry = real.entry;
+        // Not a number the worker may have counted on to.
+        self.id += 2;
+        job.id = self.id;
         job.generation = generation;
         job.invalidate = std::mem::take(&mut self.invalidate);
         vif1.written = [0; 64];
@@ -391,6 +427,7 @@ impl Ahead {
         s.progress.store(real_cycle, Relaxed);
         self.seen = real_cycle;
         self.asked = false;
+        self.stamps.clear();
         self.seal(vif1);
         post(&self.shared, job, &self.thread);
         self.out = true;
@@ -400,7 +437,11 @@ impl Ahead {
     /// the stand-in goes to the worker, stamped `now`.
     pub(crate) fn forward(&mut self, now: u64, vu: &Vu, vif1: &mut crate::vif::Vif) {
         if !self.out { return; }
+        self.send(now, vu, vif1);
         self.seal(vif1);
+    }
+
+    fn send(&mut self, now: u64, vu: &Vu, vif1: &mut crate::vif::Vif) {
         if !std::mem::take(&mut vif1.unpacked) || vif1.written.iter().all(|&b| b == 0) { return; }
         debug_assert!(!self.between);
         let now = now - self.shift;
@@ -421,18 +462,39 @@ impl Ahead {
             s.pending.fetch_add(1, Release);
             job.replay = true;
             post(s, job, &self.thread);
+            self.stamps.push_back(now);
             self.asked = true;
             return;
         }
-        s.batches.lock().unwrap().collect(now, vu, vif1);
-        s.pending.fetch_add(1, Release);
+        {
+            // Counted before the worker can take it.
+            let mut batches = s.batches.lock().unwrap();
+            batches.collect(now, vu, vif1);
+            s.pending.fetch_add(1, Release);
+        }
+        self.stamps.push_back(now);
         self.asked = true;
+    }
+
+    /// Waits until the writes stamped before `at` are decided on.
+    fn answer_until(&mut self, at: u64) {
+        if !self.asked || self.stamps.front().is_none_or(|&s| s >= at) { return; }
+        self.seen = 0;
+        loop {
+            let left = self.shared.pending.load(Acquire);
+            while self.stamps.len() > left { self.stamps.pop_front(); }
+            if self.stamps.front().is_none_or(|&s| s >= at) { return; }
+            self.poll();
+            if self.done.is_some() || self.ended.is_some() { return self.answer(); }
+            std::hint::spin_loop();
+        }
     }
 
     /// Waits until every forwarded write is in the program's memory, held for
     /// its stamp, or has sent the program back to its start.
     fn answer(&mut self) {
         if !std::mem::take(&mut self.asked) { return; }
+        self.stamps.clear();
         // The progress seen so far may be of a run that is void now.
         self.seen = 0;
         loop {
@@ -466,11 +528,13 @@ impl Ahead {
     pub(crate) fn settle(&mut self, now: u64, vu: &mut Vu, gif: &mut GifUnit, vif1: &mut crate::vif::Vif) -> Option<VuStop> {
         self.now = now;
         // The worker's clock.
-        let at = now - self.shift;
+        let mut at = now - self.shift;
         if self.out {
             self.shared.now.store(at, Relaxed);
             if self.between { return None; }
-            self.answer();
+            // A write at `at` itself changes nothing before it.
+            if !vif1.waiting_on_vector() { at = at.saturating_sub(DELAY); }
+            self.answer_until(at);
             // A program that ended before `at` published no progress past
             // its end: at or past `at` there is nothing to look for, unless
             // that is the progress of the next one.
@@ -479,18 +543,23 @@ impl Ahead {
                 if self.seen < at { std::hint::spin_loop(); }
                 self.poll();
             }
+            // The next program starts from a unit that has every write.
+            if self.done.is_some() { self.answer(); }
             self.hand_on();
         }
         self.deliver(self.ended.map_or(at, |e| at.min(e.cycle)), gif);
         if let Some(e) = self.ended {
             if e.start >= at { return None; }
+            self.answer();
             self.between = true;
             self.learn(e.tpc);
             vu.halt_at(e.tpc);
             vu.cycle = e.cycle + self.shift;
             return Some(e.stop);
         }
-        if let Some(job) = &self.done && job.vu.pair_start < at {
+        if self.done.as_ref().is_some_and(|job| job.vu.pair_start < at) {
+            // What came after the end has raced nothing.
+            self.answer();
             return Some(self.join(vu, vif1));
         }
         if !self.out && let Some((start, stop)) = self.tail && start < now {
@@ -615,6 +684,7 @@ impl Ahead {
             return;
         }
         self.between = false;
+        self.id += 1;
         self.entry = vu.entry;
         (self.next, self.ended) = (None, None);
         self.shift = vu.cycle - e.cycle;
@@ -832,7 +902,7 @@ struct Run {
     next: usize,
     /// Swapped with the shared buffer.
     new: Writes,
-    /// This is a run after a race: it stays behind the machine's clock, where no
+    /// This is a run after a race, or a held one: it stays behind the machine's clock, where no
     /// write can come late, and packets starting below `mute` are out.
     again: bool,
     mute: u64,
@@ -884,6 +954,7 @@ impl Run {
         (vu.top, vu.itop) = (next.top, next.itop);
         vu.start(next.at.unwrap_or(vu.tpc));
         job.generation = next.generation;
+        job.id += 1;
         // Every write of the VIF to the last program: held here, or landed by
         // the machine after its end.
         vu.checkpoint_onto(&mut job.start, touch, self.writes.runs().chain(job.applied.runs()));
@@ -903,6 +974,7 @@ impl Run {
         debug_assert!(job.vu.touch.is_none());
         job.vu.checkpoint_into(&mut job.start);
         self.reset();
+        self.again = job.held;
     }
 
     /// Back to the start. The machine has taken the packets that started
@@ -971,17 +1043,21 @@ fn run(s: &Shared) {
         let stop = loop {
             // The program before ended otherwise than the machine goes on.
             if s.cancel.load(Relaxed) { break VuStop::Budget; }
+            // Told after the last write: once it is set, `take` sees them all.
+            let sealed = s.sealed.load(Acquire) == job.id;
             at = run.take(s, &mut job, at, std::mem::take(&mut replay));
             let now = s.now.load(Relaxed);
-            let limit = if run.again { now } else { now.saturating_add(LEAD) };
+            // With nothing more to come there is nothing to wait for.
+            let behind = run.again && !sealed;
+            let limit = if behind { now } else { now.saturating_add(LEAD) };
             if at >= limit {
                 if s.quit.load(Acquire) { return; }
                 std::hint::spin_loop();
                 continue;
             }
-            let step = if s.sealed.load(Relaxed) { LEAD } else { STEP };
+            let step = if sealed { LEAD } else { STEP };
             let mut end = run.writes.get(run.next).map_or(at + step, |(stamp, _)| stamp.min(at + step));
-            if run.again { end = end.min(now); }
+            if behind { end = end.min(now); }
             let stop = if job.vu.cycle < end {
                 let budget = end - job.vu.cycle;
                 jit.run_generation(&mut job.vu, &mut crate::bus::Vu1Host { gif: &mut gif }, budget, job.generation)
@@ -1050,7 +1126,7 @@ mod tests {
         }
         vu.micro[6 * 8 + 7] = 0x40;
         vu.start(0);
-        a.checkout(&mut vu, 0, &mut vif);
+        a.checkout(0, &mut vu, 0, &mut vif);
         vu.data[20..24].copy_from_slice(&[1, 2, 3, 4]);
         vif.written[0] |= 1 << 5;
         vif.unpacked = true;
@@ -1105,7 +1181,8 @@ mod tests {
                 let mut now = 0;
                 let mut stops = Vec::new();
                 let mut starts = 0;
-                if threaded { a.checkout(&mut vu, 0, &mut vif); }
+                if threaded { a.checkout(now, &mut vu, 0, &mut vif); }
+                vif.wait_for_vector(true);
                 for turn in 0..60u32 {
                     now += 97;
                     let stop = if threaded && a.out {
@@ -1137,9 +1214,12 @@ mod tests {
                         if threaded && a.out { vif.unpacked = true; vif.written[q / 16] |= 1 << (starts % 3 + 1); }
                         starts += 1;
                         if threaded {
+                            vif.wait_for_vector(false);
                             a.confirm(&mut vu, 0, &mut vif);
                             a.forward(now, &vu, &mut vif);
-                            if !a.out { a.checkout(&mut vu, 0, &mut vif); }
+                            if !a.out { a.checkout(now, &mut vu, 0, &mut vif); }
+                            // As where the machine tells the next start.
+                            vif.wait_for_vector(true);
                         }
                     }
                 }

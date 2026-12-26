@@ -344,6 +344,7 @@ fn body(a: &mut Assembler, pairs: &mut [MicroPair], shape: &Shape, plan: Option<
     deps.touch = touch;
     let count=pairs.len();
     let mut prev_control=false;
+    let mut may_follow_lqi=true;
     for (n,pair) in pairs.iter_mut().enumerate() {
         #[cfg(feature="observe")]
         marks.push((a.offset().0, (pc+n) as u32));
@@ -397,7 +398,8 @@ fn body(a: &mut Assembler, pairs: &mut [MicroPair], shape: &Shape, plan: Option<
             }
             dynasm!(a;mov [rbx+dst],dx);
         }
-        native::control(a,pair,next & pc_mask,pc_mask,n==0 || prev_control,n+1==count,exits,plan.is_some());
+        native::control(a,pair,next & pc_mask,pc_mask,n==0 || prev_control,n+1==count,exits,plan.is_some(),may_follow_lqi);
+        may_follow_lqi=matches!(pair.pipes().1, aruanps2_vu::decode::Lower::Lqi{..});
         prev_control=native::delayed(pair);
     }
     deps
@@ -1735,6 +1737,30 @@ mod tests {
                 assert!(a.buf==b.buf,"input {special:x}, budget {budget}, first mismatch {:?}",
                     a.buf.iter().zip(&b.buf).position(|(x,y)|x!=y));
             }
+        }
+    }
+
+    #[test]
+    fn consecutive_lqi_branch_survives_native_block_boundaries() {
+        let mut cache = Cache::new();
+        cache.enabled = true;
+        let mut gif = GifUnit::new();
+        let mut host = Vu1Host { gif: &mut gif };
+        for budget in [1, 2, 12] {
+            let mut v = Vu::new(1);
+            v.vi[1] = 9;
+            v.vi[2] = 9;
+            // LQI twice, IBNE vi1,vi2, then copy the updated VI on fallthrough.
+            for (n, lower) in [0x81e40b7cu32, 0x81e50b7c, 0x52011002, 0x8000033c,
+                0x10030800, 0x8000033c, 0x8000033c].into_iter().enumerate() {
+                let upper = 0x2ffu32 | if n == 5 { aruanps2_vu::E_BIT } else { 0 };
+                v.micro[8*n..8*n+4].copy_from_slice(&lower.to_le_bytes());
+                v.micro[8*n+4..8*n+8].copy_from_slice(&upper.to_le_bytes());
+            }
+            v.start(0);
+            cache.run(&mut v, &mut host, budget);
+            if v.running() { cache.run(&mut v, &mut host, 20); }
+            assert_eq!((v.vi[1], v.vi[3]), (11, 11));
         }
     }
 

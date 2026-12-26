@@ -307,6 +307,11 @@ pub struct Vu {
     /// VF registers as float bit patterns, fields x y z w.
     pub vf: [[u32; 4]; 32],
     pub vi: [u16; 16],
+    /// The branch pipe can still see the pointer from before a run of
+    /// consecutive LQI increments. Address generation sees the new VI.
+    pub lqi_clock: u64,
+    pub lqi_reg: u8,
+    pub lqi_base: u16,
     pub acc: [u32; 4],
     pub q: u32,
     pub p: u32,
@@ -947,6 +952,9 @@ impl Vu {
             packed_math: MathBackend::host() != MathBackend::Scalar,
             vf: [[0; 4]; 32],
             vi: [0; 16],
+            lqi_clock: 0,
+            lqi_reg: 0,
+            lqi_base: 0,
             acc: [0; 4],
             q: 0,
             p: 0,
@@ -994,6 +1002,7 @@ impl Vu {
         self.vf = [[0; 4]; 32];
         self.vf[0][3] = float::ONE;
         self.vi = [0; 16];
+        self.lqi_reg = 0;
         self.acc = [0; 4];
         self.q = 0;
         self.p = 0;
@@ -1031,6 +1040,7 @@ impl Vu {
     /// Starts micro mode at `tpc` (in instruction pairs).
     pub fn start(&mut self, tpc: u32) {
         self.absorb();
+        self.lqi_reg = 0;
         self.tpc = tpc & self.pair_mask();
         self.entry = self.tpc;
         self.running = true;
@@ -1990,7 +2000,14 @@ impl Vu {
                 self.set_vi(it, v);
             }
             Lower::Br { cond, it, is, imm } => {
-                let (a, b) = (vi(self, is), vi(self, it));
+                let read = |r| {
+                    if r != 0 && self.lqi_clock == issue && self.lqi_reg == r {
+                        self.lqi_base
+                    } else {
+                        vi(self, r)
+                    }
+                };
+                let (a, b) = (read(is), read(it));
                 let s = a as i16;
                 let taken = match cond {
                     Cond::Always => true,
@@ -2024,6 +2041,11 @@ impl Vu {
                 self.lower_vf(ft, dest, [v[1], v[2], v[3], v[0]], issue, up);
             }
             Lower::Lqi { dest, ft, is } => {
+                if self.lqi_clock != issue || self.lqi_reg != is {
+                    self.lqi_base = vi(self, is);
+                }
+                self.lqi_clock = issue + 1;
+                self.lqi_reg = is;
                 self.mark(vi(self, is) as u32, issue, false);
                 let v = self.load_qw(vi(self, is) as u32, host);
                 self.lower_vf(ft, dest, v, issue, up);
@@ -2324,12 +2346,14 @@ impl Vu {
 
     // ---- savestate ------------------------------------------------------
 
-    const STATE_VERSION: u8 = 1;
+    const STATE_VERSION: u8 = 2;
 
     /// Saves registers, memories and the whole pipeline state.
     pub fn save(&self, w: &mut Writer) {
         if self.behind != 0 { return self.landed().save(w); }
-        w.u8(Self::STATE_VERSION);
+        // Only an in-flight pointer update needs the extended layout.
+        let pending = self.running && self.lqi_reg != 0 && self.lqi_clock == self.cycle;
+        w.u8(if pending { Self::STATE_VERSION } else { 1 });
         w.u8(self.unit);
         for r in &self.vf {
             for &x in r {
@@ -2356,6 +2380,10 @@ impl Vu {
         w.bool(self.ending);
         w.bool(self.branch.is_some());
         w.u32(self.branch.unwrap_or(0));
+        if pending {
+            w.u8(self.lqi_reg);
+            w.u16(self.lqi_base);
+        }
         // A lane ready by now can no longer stall anything. Compiled code
         // skips publishing such clocks, so saves write them as 0.
         for r in &self.vf_ready {
@@ -2389,7 +2417,8 @@ impl Vu {
 
     /// Loads what [`Vu::save`] wrote (into a unit of the same kind).
     pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
-        if r.u8()? != Self::STATE_VERSION {
+        let version = r.u8()?;
+        if !(1..=Self::STATE_VERSION).contains(&version) {
             return Err("VU savestate version mismatch".into());
         }
         if r.u8()? != self.unit {
@@ -2426,6 +2455,15 @@ impl Vu {
         let has_branch = r.bool()?;
         let b = r.u32()?;
         self.branch = has_branch.then_some(b);
+        self.lqi_reg = 0;
+        if version >= 2 {
+            self.lqi_clock = self.cycle;
+            self.lqi_reg = r.u8()?;
+            self.lqi_base = r.u16()?;
+            if !(1..16).contains(&self.lqi_reg) {
+                return Err("invalid VU load pointer".into());
+            }
+        }
         for reg in self.vf_ready.iter_mut() {
             for x in reg.iter_mut() {
                 *x = r.u64()?;

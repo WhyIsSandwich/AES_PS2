@@ -632,6 +632,44 @@ fn normal_mode_moves_qwc_quadwords_and_sets_cis() {
 }
 
 #[test]
+fn changing_tte_on_a_live_gif_does_not_queue_the_tail() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    for i in 0..3 {
+        put_qw(&mut b.ram, 0x1000 + i * 16, data(i));
+    }
+    let base = CH_BASE[CH_GIF];
+    b.dmac.write(base + MADR, 0x1000);
+    b.dmac.write(base + QWC, 3);
+    start(&mut b, CH_GIF, 0);
+    assert_eq!(b.dma_run(&mut s, 1), 1);
+    start(&mut b, CH_GIF, CHCR_TTE);
+    run_dma(&mut b, &mut s);
+    assert_eq!(b.gif.p3.as_slice(), &[data(0), data(1), data(2)]);
+    assert!(!b.dmac.ch[CH_GIF].running());
+}
+
+#[test]
+fn legacy_gif_state_recovery_requires_both_a_bad_tag_and_a_blocked_upload() {
+    let mut b = dma_bus();
+    b.gif.p3.push_back([0x2271, 0x194, 0, 0]);
+    b.gif.service(&mut b.gs);
+    b.recover_gif_tail();
+    assert_eq!(b.gif.owner, 3);
+    start(&mut b, CH_VIF1, CHCR_DIR | CHCR_TTE | MOD_CHAIN << 2);
+    b.vif1.code = 0x50000040;
+    b.gif.p2.push_slice(&[[0; 4]; PATH2_QUEUE_QW]);
+    b.gif.tag[1] = 0;
+    b.recover_gif_tail();
+    assert_eq!(b.gif.owner, 3, "valid split packet");
+    b.gif.tag[1] = 0x194;
+    b.recover_gif_tail();
+    assert_eq!(b.gif.owner, 0);
+    assert!(b.gif.p2.is_empty());
+    assert!(!b.dmac.ch[CH_VIF1].running());
+}
+
+#[test]
 fn writing_live_chcr_back_does_not_repeat_a_gif_chain() {
     let mut b = dma_bus();
     let mut s = spr();
@@ -2584,10 +2622,41 @@ fn sleeping_sif0_preserves_state_during_vector_iop_overlap() {
     assert!(run(true) == run(false));
 }
 
-/// VU1 runs beside the EE on the worker thread while the EE polls VPU-STAT
-/// (`cfc2 $2, 29`, the way games wait for a microprogram): the poll still
-/// ends when VU1 completes and the stop is retired, and the emulated state
-/// depends on emulated inputs only (two machines run the same bytes).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn noninterlocked_transfers_follow_older_vu0_stores() {
+    for compiled in [false, true] {
+        let mut p = Ps2::new();
+        p.set_recompilers(compiled);
+        let vu = &mut p.bus.vu0;
+        vu.vi[1] = 8;
+        vu.vf[1] = [42; 4];
+        // SQI.xyzw vf1,(vi1++) twice, both before the EE transfers.
+        let sqi = 0x81E1_0B7Du32;
+        for (i, pair) in vu.micro.chunks_exact_mut(8).take(16).enumerate() {
+            let lower = if i < 2 { sqi } else { NOPL };
+            let upper = if i == 14 { NOPU | E_BIT } else { NOPU };
+            pair[..4].copy_from_slice(&lower.to_le_bytes());
+            pair[4..].copy_from_slice(&upper.to_le_bytes());
+        }
+        vu.start(0);
+        p.bus.write32(PROG + 16, 0x48A2_0800); // QMTC2 r2,vf1
+        p.bus.write32(PROG + 20, 0x48C3_0800); // CTC2 r3,vi1
+        p.ee.cop0[aruanps2_ee::reg::STATUS] = crate::kernel::STATUS_GAME;
+        p.ee.jump(0x8000_0000 | PROG);
+        p.ee.gpr[2] = 99;
+        p.ee.gpr[3] = 16;
+        p.run_cycles(10);
+        let vu = &p.bus.vu0;
+        assert!(vu.running(), "the transfers must not wait for E");
+        assert_eq!(vu.vi[1], 16);
+        assert_eq!(vu.vf[1][0], 99);
+        for q in [8, 9] {
+            assert_eq!(vu.data[q * 16..q * 16 + 4], 42u32.to_le_bytes());
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn interlocked_read_resumes_at_vu0_end_inside_the_service_interval() {
@@ -2611,6 +2680,10 @@ fn interlocked_read_resumes_at_vu0_end_inside_the_service_interval() {
     }
 }
 
+/// VU1 runs beside the EE on the worker thread while the EE polls VPU-STAT
+/// (`cfc2 $2, 29`, the way games wait for a microprogram): the poll still
+/// ends when VU1 completes and the stop is retired, and the emulated state
+/// depends on emulated inputs only (two machines run the same bytes).
 #[test]
 fn vu1_runs_beside_the_ee_while_the_ee_polls() {
     fn run(threaded: bool) -> (Vec<u8>, bool, u32, u32, u64) {
@@ -3786,10 +3859,37 @@ fn vu1_thread_matches_the_emulation_thread_on_a_double_buffered_stream() {
     assert!(off == run(true).0);
 }
 
+/// Short programs queued one behind another: each starts where the one before
+/// it ended, not at the next service point, with VU1's thread and without.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn queued_vu1_programs_follow_each_other_within_a_service_interval() {
+    fn run(thread: bool) -> Vec<u8> {
+        let mut p = Ps2::new();
+        p.set_recompilers(true);
+        p.set_vu1_thread(thread);
+        // Counts the programs in vi04, after a loop of some 200 cycles.
+        load_vu1(&mut p, &[
+            (NOPU, 0x08 << 25 | 3 << 16 | 50),
+            (NOPU, 0x09 << 25 | 3 << 16 | 3 << 11 | 1),
+            (NOPU, 0x29 << 25 | 3 << 11 | 0x7FE),
+            (NOPU, NOPL),
+            (NOPU, 0x08 << 25 | 4 << 16 | 4 << 11 | 1),
+            (NOPU | E_BIT, NOPL),
+            (NOPU, NOPL),
+        ]);
+        send_vif1(&mut p, vec![vcode(CMD_MSCAL, 0, 0); 40]);
+        p.run_cycles(40 * QUANTUM / 4);
+        assert_eq!(p.bus.vu1.vi[4], 40, "thread {thread}");
+        p.save_state()
+    }
+    assert!(run(false) == run(true));
+}
+
 /// VU1 programs that read VU memory while the VIF is still unpacking into it
 /// race the VIF on the thread. The thread then runs the program again with
-/// the data in its place, so the machine ends byte for byte as without the
-/// thread, whether the program still runs when the data arrives or was
+/// the data in its place, so the machine ends byte for byte as with a program
+/// that never runs ahead, whether the program still runs when the data arrives or was
 /// through long before, and with its packets sent once: a poll for the last
 /// of several unpacks, and a program that kicks what it finds at three
 /// points on its way. VU1 rests afterwards, and no other program is lost.
@@ -3843,10 +3943,11 @@ fn vu1_thread_repeats_a_program_that_raced_the_vif() {
         (NOPU | E_BIT, xgkick(1)),
         (NOPU, NOPL),
     ];
-    let run = |thread: bool, prog: &[(u32, u32)], gap: usize, turns: u64| {
+    let run = |hold: bool, prog: &[(u32, u32)], gap: usize, turns: u64| {
         let mut p = Ps2::new();
         p.set_recompilers(true);
-        p.set_vu1_thread(thread);
+        p.set_vu1_thread(true);
+        p.bus.vu1_ahead.as_mut().unwrap().hold = hold;
         load_vu1(&mut p, prog);
         // A packet at 0x40 that sets FOGCOL to the quadword at 0x41 and
         // adds a vertex (0x42) to a triangle list: a second copy would show.
@@ -3885,8 +3986,9 @@ fn vu1_thread_repeats_a_program_that_raced_the_vif() {
         for (name, prog) in [("poll", poll.clone()), ("samples 3", sample(3)), ("samples 200", sample(200)), ("samples 1100", sample(1100)),
             ("stores 150", store(150)), ("stores 900", store(900))] {
             for turns in [1u64, 7] {
-                let (plain, _) = run(false, &prog, gap, turns);
-                let (threaded, races) = run(true, &prog, gap, turns);
+                let (plain, none) = run(true, &prog, gap, turns);
+                assert_eq!(none, 0);
+                let (threaded, races) = run(false, &prog, gap, turns);
                 assert!(plain == threaded, "{name} gap {gap} turns {turns}: {:x?} / {:x?}, {races} races",
                     plain.iter().map(|w| w.0).collect::<Vec<_>>(), threaded.iter().map(|w| w.0).collect::<Vec<_>>());
                 raced += races;
@@ -3916,10 +4018,12 @@ fn vu1_returns_to_its_thread_some_time_after_a_race() {
         p.bus.vu1.data[0x400..0x410].fill(0);
         let mut words = vec![vcode(CMD_MSCAL, 0, 0)];
         words.extend(std::iter::repeat_n(0, 64));
-        words.push(vcode(0x6C, 1, 0x40));
-        words.extend([7, 0, 0, 0]);
         send_vif1(p, words);
-        p.run_cycles(cycles);
+        p.run_cycles(8192);
+        // The thread gets as far ahead as it may.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        send_vif1(p, vec![vcode(0x6C, 1, 0x40), 7, 0, 0, 0, 0, 0, 0]);
+        p.run_cycles(cycles - 8192);
         assert!(!p.bus.vu1.running());
         assert_eq!(p.bus.vu1.vi[2], 7);
         let a = p.bus.vu1_ahead.as_ref().unwrap();

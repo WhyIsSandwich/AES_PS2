@@ -416,10 +416,13 @@ impl Dmac {
         // held until the live transfer ends, then started with those values.
         if running {
             let ch = &mut self.ch[c];
-            // Writing back the live CHCR (including the current chain tag)
-            // leaves STR set. Replaying the remaining QWC would duplicate
-            // part of a packet. A staged transfer can reuse the same CHCR.
-            if !ch.held && addr & 0xF0 == CHCR && v == ch.chcr {
+            // A live STR write is not a second GIF kick. In particular a
+            // change to TTE while the FIFO drains must not replay the tail
+            // of a normal transfer as if it started with another GIFtag.
+            // A separately staged address/count can still queue a transfer.
+            if !ch.held && addr & 0xF0 == CHCR
+                && (v == ch.chcr || c == CH_GIF && v & CHCR_STR != 0)
+            {
                 return false;
             }
             if !ch.held {

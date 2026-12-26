@@ -30,7 +30,9 @@ fn opw(i: u32) -> u32 {
     return op.p[i >> 2u][i & 3u];
 }
 
+//<exact
 var<private> g_hi: bool;
+//>exact
 var<private> g_k: u32;
 var<private> g_kk: u32;
 var<private> g_snapshot: bool;
@@ -132,6 +134,7 @@ fn u2i(x: u32) -> i64 {
     return i64(u64(x));
 }
 
+//<exact
 fn divf(a: i64, b: i64) -> i64 {
     var q = a / b;
     if (a % b) < 0li {
@@ -139,6 +142,7 @@ fn divf(a: i64, b: i64) -> i64 {
     }
     return q;
 }
+//>exact
 
 fn divf32(a: i32, b: i32) -> i32 {
     var q = a / b;
@@ -149,6 +153,7 @@ fn divf32(a: i32, b: i32) -> i32 {
 }
 
 // Z after interpolation: negative to 0, above 32 bits saturated.
+//<exact
 fn clampz(z: i64) -> u32 {
     if z < 0li {
         return 0u;
@@ -158,20 +163,25 @@ fn clampz(z: i64) -> u32 {
     }
     return u32(z);
 }
+//>exact
 
 fn ceil16(v: i32) -> i32 {
     return (v + 15) >> 4u;
 }
 
+//<exact
 fn lerp(a: i32, b: i32, num: i64, den: i64) -> i32 {
     return a + i32(divf(i64(b - a) * num, den));
 }
+//>exact
 
+//<exact
 fn lerp_f(a: u32, b: u32, num: i64, den: i64) -> u64 {
     let fa = f32to64(a);
     let d = fsub(f32to64(b), fa);
     return fadd(fa, fdiv(fmul(d, i64to64(num)), i64to64(den)));
 }
+//>exact
 
 // ------------------------------------------------------- texture unit
 
@@ -207,7 +217,7 @@ fn to16(c: u32) -> u32 {
 }
 
 fn clut_lookup(idx: u32) -> u32 {
-    let base = pw(2u) * 512u;
+    let base = (pw(2u) & 0xFFFFFFu) * 512u;
     let cpsm = cw(8u);
     let csa = cw(9u);
     if cpsm != 0x02u && cpsm != 0x0Au {
@@ -223,7 +233,15 @@ fn fetch(bp: u32, bw: u32, x: u32, y: u32, j: u32) -> u32 {
         let w = addr32(bp, bw, x, y, 0u) - opw(7u);
         return backdrop[w * g_kk + j];
     }
-    let raw = read_pixel(psm, bp, bw, x, y, j);
+    var raw: u32;
+    let place = pw(2u);
+    if (place >> 31u) != 0u {
+        // Uploaded, not drawn: native memory or one of its copies.
+        let l = locate(psm, bp, bw, x, y);
+        raw = (atomicLoad(&nat[l.w + ((place >> 24u) & 31u) * 0x100000u]) >> l.sh) & l.mask;
+    } else {
+        raw = read_pixel(psm, bp, bw, x, y, j);
+    }
     switch psm {
         case 0x01u, 0x31u: {
             return expand24(raw);
@@ -432,11 +450,17 @@ fn tfx(tc: u32, f: vec4<i32>) -> vec4<i32> {
     }
 }
 
+//<exact
 fn log2_recip_q(q32: u32) -> i32 {
+    if g_hi {
+        let h = bitcast<u32>(1.0 / bitcast<f32>(q32 & 0x7FFFFFFFu));
+        return (i32((h >> 23u) & 0xFFu) - 127) * 16 + i32((h >> 19u) & 15u);
+    }
     let r = f64to32(fdiv(F64_ONE, f32to64(q32 & 0x7FFFFFFFu)));
     let e = i32((r >> 23u) & 0xFFu) - 127;
     return e * 16 + i32((r >> 19u) & 15u);
 }
+//>exact
 
 fn lod_of(q32: u32) -> i32 {
     if (pw(37u) & 8u) != 0u { return bitcast<i32>(pw(37u)) >> 16u; }
@@ -467,6 +491,7 @@ struct Attr {
 }
 
 // Texture coordinates (12.4 texels) and LOD (texcoord in raster.rs).
+//<exact
 fn texcoord(a: Attr) -> vec3<i32> {
     if a.projected { return vec3<i32>(a.u, a.v, lod_of(f64to32(a.q))); }
     if (cw(0u) & 16u) != 0u {
@@ -481,6 +506,7 @@ fn texcoord(a: Attr) -> vec3<i32> {
     let v = ffloor_i(fmul(fdiv(a.t, a.q), h));
     return vec3<i32>(u, v, lod_of(f64to32(a.q)));
 }
+//>exact
 
 fn z_max(psm: u32) -> u32 {
     switch psm {
@@ -684,9 +710,11 @@ fn shade(x: i32, y: i32, hx: u32, hy: u32, j: u32, a: Attr, uvl: vec3<i32>) {
 
 // ----------------------------------------------------------- primitives
 
+//<exact
 fn vattr(n: u32) -> Attr {
     return Attr(vz(n), vcol(n), vf(n), f32to64(vs(n)), f32to64(vt(n)), f32to64(vq(n)), vu(n), vv(n), false);
 }
+//>exact
 
 struct Hit {
     ok: bool,
@@ -702,6 +730,7 @@ fn point(k: i32, X: i32, Y: i32) -> Hit {
     return h;
 }
 
+//<exact
 fn lin_attr(num: i64, den: i64) -> Attr {
     var a: Attr;
     if (cw(0u) & 1u) != 0u {
@@ -723,9 +752,11 @@ fn lin_attr(num: i64, den: i64) -> Attr {
     a.v = lerp(vv(0u), vv(1u), num, den);
     return a;
 }
+//>exact
 
 // Lines at k x: the major axis steps over hi-res samples; the minor axis
 // rounds to the native row / column, which is then k samples thick.
+//<exact
 fn line_test(k: i32, X: i32, Y: i32) -> Hit {
     var h: Hit;
     let x0 = vx(0u) * k;
@@ -778,6 +809,7 @@ fn line_test(k: i32, X: i32, Y: i32) -> Hit {
     }
     return h;
 }
+//>exact
 
 // Coverage at k x is the union of the sample's own hi-res position and the
 // native pixel it belongs to (the 1x grid): the native pass writes every
@@ -798,6 +830,7 @@ fn line(k: i32, X: i32, Y: i32, native: vec2<u32>, fill: bool) -> Hit {
 // word with the texture's extent. A whole position is the exact result of
 // every binary64 step: c0, c1 and Q have 24 bits each, and the interpolated
 // coordinate, a multiple of Q's lowest bit / 2^14, stays below 2^53 of them.
+//<exact
 fn sprite_exact(a: u32, b: u32, n0: i64, d0: i64, size: u32) -> i32 {
     let q = vq(0u);
     let eq = q >> 23u;
@@ -825,7 +858,9 @@ fn sprite_exact(a: u32, b: u32, n0: i64, d0: i64, size: u32) -> i32 {
     let sb = i64(select(mb, -mb, (b >> 31u) != 0u));
     return ratio(sa * d + (sb - sa) * n, bitcast<u64>(d) * u64(mq), sh, true);
 }
+//>exact
 
+//<exact
 fn sprite_attr(k: i32, X: i32, Y: i32) -> Attr {
     let x0 = vx(0u) * k;
     let y0 = vy(0u) * k;
@@ -885,6 +920,7 @@ fn sprite_attr(k: i32, X: i32, Y: i32) -> Attr {
     }
     return a;
 }
+//>exact
 
 fn sprite(k: i32, X: i32, Y: i32, native: vec2<u32>, fill: bool) -> Hit {
     var h: Hit;
@@ -971,6 +1007,7 @@ fn quot(n: i64, d: i32) -> u32 {
     return q;
 }
 
+//<exact
 fn sum3(w: W3, a: i64, b: i64, c: i64) -> i64 {
     let n = w.w0 * a + w.w1 * b + w.w2 * c;
     if n >= 0li && w.area <= 2147483647li && (n >> 32u) < w.area {
@@ -978,6 +1015,7 @@ fn sum3(w: W3, a: i64, b: i64, c: i64) -> i64 {
     }
     return divf(n, w.area);
 }
+//>exact
 
 // floor(n / d * 2^sh) for a ratio within +-2^18; UNDECIDED where rounding
 // in the reference's binary64 steps might tell (or the operands are too
@@ -987,6 +1025,7 @@ fn sum3(w: W3, a: i64, b: i64, c: i64) -> i64 {
 // no rounding error when the ratio is a whole number.
 const UNDECIDED: i32 = -0x7FFFFFFF;
 
+//<exact
 fn ratio(n: i64, d0: u64, sh: i32, whole: bool) -> i32 {
     if sh < -30 || sh > 60 { return UNDECIDED; }
     let neg = n < 0li;
@@ -1017,11 +1056,13 @@ fn ratio(n: i64, d0: u64, sh: i32, whole: bool) -> i32 {
     if f32(min(r, den - r)) < f32(den) * 0.00000001490116119384765625 { return UNDECIDED; }
     return select(q, -q - 1, neg);
 }
+//>exact
 
 // Perspective texture position of a covered sample. The area cancels in
 // (S / area) / (Q / area), so the position is a ratio of two sums of
 // weight times mantissa: whole numbers, exact in 64 bits when the
 // exponents of an attribute lie close together. z = 0: not decided here.
+//<exact
 fn project_exact(w: W3) -> vec3<i32> {
     if w.area > 1073741824li || w.w0 < 0li || w.w1 < 0li || w.w2 < 0li { return vec3<i32>(0); }
     let a = vec3<u32>(vs(0u), vt(0u), vq(0u));
@@ -1071,7 +1112,9 @@ fn project_exact(w: W3) -> vec3<i32> {
     let v = ratio(t, q, shift.y, bits.y == 0 || (flat && used.y < 4503599627370496.0));
     return vec3<i32>(u, v, select(0, 1, u != UNDECIDED && v != UNDECIDED));
 }
+//>exact
 
+//<exact
 fn fl3(w: W3, s0: u32, s1: u32, s2: u32) -> u64 {
     // With nonnegative weights of at most 29 bits, a common
     // binary32 attribute times their sum is exact in binary64.
@@ -1084,7 +1127,9 @@ fn fl3(w: W3, s0: u32, s1: u32, s2: u32) -> u64 {
     let m2 = fmul(i64to64(w.w2), f32to64(s2));
     return fdiv(fadd(fadd(m0, m1), m2), i64to64(w.area));
 }
+//>exact
 
+//<exact
 fn tri_z(w: W3) -> u32 {
     let covered = w.w0 >= 0li && w.w1 >= 0li && w.w2 >= 0li;
     if vz(0u) == vz(1u) && vz(1u) == vz(2u) {
@@ -1100,7 +1145,12 @@ fn tri_z(w: W3) -> u32 {
         return clampz((zh << 16u) + divf((rh << 16u) + lo, w.area));
     }
 }
+//>exact
 
+// The upscaled picture is for the eye only: binary32 does. The small
+// constants keep whole results from falling below themselves.
+
+//<exact
 fn tri_attr(w: W3) -> Attr {
     var a: Attr;
     let covered = w.w0 >= 0li && w.w1 >= 0li && w.w2 >= 0li;
@@ -1149,6 +1199,7 @@ fn tri_attr(w: W3) -> Attr {
     }
     return a;
 }
+//>exact
 
 fn tri_in(w: i64, e: u32) -> bool {
     return w > 0li || (w == 0li && ((pw(37u) >> e) & 1u) != 0u);
@@ -1380,6 +1431,7 @@ fn paint(X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) {
 // hi-res samples the geometry covers) and through its native vertices (the
 // native pixels the 1x pass covers, `native_fill`). The two passes touch
 // disjoint pixels, so neither order nor overlap matters.
+//<exact
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(flat) id: u32,
@@ -1465,13 +1517,16 @@ fn triangle_fragment(f: VertexOut) -> @location(0) f32 {
     return 0.0;
 }
 
+//>exact
 // ------------------------------------------------------------- kernels
 
+//<exact
 fn setup(hi: bool, k: u32) {
     g_hi = hi;
     g_k = k;
     g_kk = k * k;
 }
+//>exact
 
 // One workgroup per scaled 8x8 subtile. Each lane owns one output
 // pixel and walks the native tile list in submission order.
@@ -1502,6 +1557,52 @@ fn rectangles(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw:
     draw_group(wg.x + wg.y * nw.x, li, true, true, 0u);
 }
 
+//<exact
+// Draws a tile's list: one lane, one pixel.
+fn walk(ls: u32, ln: u32, li: u32, x: u32, y: u32, pixel: vec2<u32>, first: vec2<u32>, last: vec2<u32>,
+    packed: bool, rect: bool, step: bool) {
+    let only = select(0xFFFFFFFFu, 0xFFFFFu, packed);
+    let p8 = pixel & vec2<u32>(7u);
+    // The lanes of a group run in step. Large primitives (`step`) occupy
+    // most of them at once and share the reads of their record. With small
+    // ones that would cost the group one full paint for each primitive
+    // that touches any of its pixels: there, search 32 primitives with a
+    // cheap test and let every pixel then paint its own hits. Pixels are
+    // independent, and each sees its primitives in submission order.
+    if step {
+        for (var i = 0u; i < ln; i++) {
+            raster(bins[ls + i] & only, x, y, pixel, rect, true);
+        }
+    } else {
+        for (var i = 0u; i < ln; i += 32u) {
+            let n = min(ln - i, 32u);
+            var hits = 0u;
+            for (var b = 0u; b < n; b++) {
+                let e = bins[ls + i + b];
+                if packed {
+                    if p8.x < ((e >> 20u) & 7u) || p8.x > ((e >> 26u) & 7u)
+                        || p8.y < ((e >> 23u) & 7u) || p8.y > (e >> 29u) { continue; }
+                    if covers(e & only, x, y, pixel, rect, true) { hits |= 1u << b; }
+                    continue;
+                }
+                let base = e * PW;
+                let lo = prims[base + 38u];
+                let hi = prims[base + 39u];
+                // Off the whole group.
+                if first.x > (hi & 65535u) || first.y > (hi >> 16u)
+                    || last.x < (lo & 65535u) || last.y < (lo >> 16u) { continue; }
+                if covers(bins[ls + i + b] & only, x, y, pixel, rect, true) { hits |= 1u << b; }
+            }
+            while hits != 0u {
+                let b = firstTrailingBit(hits);
+                hits &= hits - 1u;
+                raster(bins[ls + i + b] & only, x, y, pixel, rect, true);
+            }
+        }
+    }
+}
+//>exact
+
 fn draw_group(wg: u32, li: u32, rect: bool, step: bool, planes: u32) {
     // Both resolutions in one dispatch: the native groups come first.
     let pass_ = opw(2u);
@@ -1514,6 +1615,9 @@ fn draw_group(wg: u32, li: u32, rect: bool, step: bool, planes: u32) {
         return;
     }
     setup(scaled, k);
+    // Dense particles shade at one pixel per lane even when only the
+    // high-resolution buffer exists. Keep its full sample stride.
+    if planes != 0u && g_hi { g_kk = planes; }
     var ls = opw(0u);
     let width = opw(4u);
     var txy = opw(5u);
@@ -1549,49 +1653,24 @@ fn draw_group(wg: u32, li: u32, rect: bool, step: bool, planes: u32) {
     let corner = vec2<u32>(ox + (sub % k) * 8u, oy + (sub / k) * 8u);
     let first = corner / k;
     let last = (corner + 7u) / k;
+    // Lists of single tiles carry each primitive's bounds in the tile.
+    let packed = width == 0u;
+    let only = select(0xFFFFFFFFu, 0xFFFFFu, packed);
     var word = 0u;
     var before = 0u;
     if planes != 0u && ln != 0u {
-        P = bins[ls] * PW;
+        P = (bins[ls] & only) * PW;
         C = pw(1u) * CW;
         word = addr32(cw(36u) * 32u, cw(37u), x, y, 0u);
-        before = atomicLoad(&nat[word]);
+        before = ld(word, 0u);
     }
-    // The lanes of a group run in step. Large primitives (`step`) occupy
-    // most of them at once and share the reads of their record. With small
-    // ones that would cost the group one full paint for each primitive
-    // that touches any of its pixels: there, search 32 primitives with a
-    // cheap test and let every pixel then paint its own hits. Pixels are
-    // independent, and each sees its primitives in submission order.
-    if step {
-        for (var i = 0u; i < ln; i++) {
-            raster(bins[ls + i], x, y, pixel, rect, true);
-        }
-    } else {
-        for (var i = 0u; i < ln; i += 32u) {
-            let n = min(ln - i, 32u);
-            var hits = 0u;
-            for (var b = 0u; b < n; b++) {
-                let base = bins[ls + i + b] * PW;
-                let lo = prims[base + 38u];
-                let hi = prims[base + 39u];
-                // Off the whole group.
-                if first.x > (hi & 65535u) || first.y > (hi >> 16u)
-                    || last.x < (lo & 65535u) || last.y < (lo >> 16u) { continue; }
-                if covers(bins[ls + i + b], x, y, pixel, rect, true) { hits |= 1u << b; }
-            }
-            while hits != 0u {
-                let b = firstTrailingBit(hits);
-                hits &= hits - 1u;
-                raster(bins[ls + i + b], x, y, pixel, rect, true);
-            }
-        }
-    }
+    walk(ls, ln, li, x, y, pixel, first, last, packed, rect, step);
     if planes != 0u && ln != 0u {
-        let after = atomicLoad(&nat[word]);
+        let after = ld(word, 0u);
         if before == after { return; }
         let delta = unpack(after) - unpack(before);
-        for (var i = 0u; i < planes; i++) {
+        // In the scaled pipeline walk already updated plane zero.
+        for (var i = select(0u, 1u, g_hi); i < planes; i++) {
             let dst = word * planes + i;
             let old = unpack(atomicLoad(&him[dst]));
             let lit = clamp(old + delta, vec4<i32>(0), vec4<i32>(255));
@@ -1600,11 +1679,13 @@ fn draw_group(wg: u32, li: u32, rect: bool, step: bool, planes: u32) {
     }
 }
 
+//<exact
 // CLUT loads (load_clut in tex.rs) into snapshot slots, in order: each
 // copies its source slot, then overwrites the loaded entries.
 @compute @workgroup_size(256)
 fn clut(@builtin(local_invocation_index) li: u32) {
     setup(false, 1u);
+    g_kk = max(opw(15u), 1u);
     let base = opw(0u);
     let n = opw(1u);
     for (var l = 0u; l < n; l++) {
@@ -1614,7 +1695,9 @@ fn clut(@builtin(local_invocation_index) li: u32) {
         cluts[dst + li] = cluts[src + li];
         cluts[dst + li + 256u] = cluts[src + li + 256u];
         storageBarrier();
-        let psm = bins[d + 2u];
+        let psm = bins[d + 2u] & 255u;
+        let copy_ = ((bins[d + 2u] >> 8u) & 255u) * 0x100000u;
+        g_hi = opw(15u) != 0u && (bins[d + 2u] >> 16u) == 0u;
         let cpsm0 = bins[d + 3u];
         let csm = bins[d + 4u] != 0u;
         let csa = bins[d + 5u];
@@ -1629,7 +1712,8 @@ fn clut(@builtin(local_invocation_index) li: u32) {
             }
             var v: u32;
             if csm {
-                v = read_pixel(cpsm, cbp, tc & 0xFFu, ((tc >> 8u) & 0xFFu) * 16u + li, tc >> 16u, 0u);
+                let l = locate(cpsm, cbp, tc & 0xFFu, ((tc >> 8u) & 0xFFu) * 16u + li, tc >> 16u);
+                v = (ld(l.w + copy_, 0u) >> l.sh) & l.mask;
             } else {
                 var x: u32;
                 var y: u32;
@@ -1641,7 +1725,8 @@ fn clut(@builtin(local_invocation_index) li: u32) {
                     x = li & 7u;
                     y = li >> 3u;
                 }
-                v = read_pixel(cpsm, cbp, 1u, x, y, 0u);
+                let l = locate(cpsm, cbp, 1u, x, y);
+                v = (ld(l.w + copy_, 0u) >> l.sh) & l.mask;
             }
             if cpsm == 0u {
                 let e = ((csa & 15u) * 16u + li) & 255u;
@@ -1702,7 +1787,8 @@ fn upload(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups)
         let x = (sx + p % w) & 2047u;
         let y = (sy + p / w) & 2047u;
         setup(false, 1u);
-        write_pixel(psm, bp, bw, x, y, v, 0u);
+        let l = locate(psm, bp, bw, x, y);
+        st(l.w + opw(11u) * 0x100000u, 0u, l.mask << l.sh, (v & l.mask) << l.sh);
         if kk > 0u {
             g_hi = true;
             g_kk = kk;
@@ -1769,6 +1855,27 @@ fn copy(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) n
     copy_one(g % w, g / w, kk);
 }
 
+// Pages into another copy of native memory.
+@compute @workgroup_size(64)
+fn fork(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = gid(id, nw);
+    let n = i >> 11u;
+    if n < opw(1u) {
+        let e = bins[opw(0u) + n];
+        let w = ((e & 511u) << 11u) + (i & 2047u);
+        atomicStore(&nat[w + (e >> 14u) * 0x100000u], atomicLoad(&nat[w + ((e >> 9u) & 31u) * 0x100000u]));
+    }
+}
+
+// Native memory from the plane on its sample grid, before it is read.
+@compute @workgroup_size(64)
+fn reduce(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let w = gid(id, nw);
+    if w < 1048576u {
+        atomicStore(&nat[w], atomicLoad(&him[w * opw(15u)]));
+    }
+}
+
 // Native memory into every sample plane (scale change, state load).
 @compute @workgroup_size(64)
 fn expand(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
@@ -1805,3 +1912,5 @@ fn f64test(@builtin(global_invocation_id) id: vec3<u32>) {
     cluts[o + 10u] = f64to32(a);
     cluts[o + 11u] = bitcast<u32>(ffloor_i(a));
 }
+
+//>exact

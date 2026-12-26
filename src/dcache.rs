@@ -154,6 +154,18 @@ impl Coherence {
         }
     }
 
+    /// Unaligned SIF0 edges arrive via the built-in kernel's mailbox.
+    /// They belong to the same DMA as the quadwords on either side.
+    /// Account for them in a clean snapshot without hiding EE stores.
+    pub(crate) fn sif0_edge(&mut self, o: u32, v: u8, ram: &EeRam) {
+        if self.used.is_empty() { return; }
+        let line = o & !63;
+        let s = &mut self.slots[index(line)];
+        if s.line == line && !s.held && line_of(ram, line) == s.clean {
+            s.clean[(o & 63) as usize] = v;
+        }
+    }
+
     /// A SIF0 quadword for RAM offset `o` (16-byte aligned). `true`: the
     /// EE holds the line dirty, the data went to the line's memory view
     /// and RAM must not change.
@@ -276,6 +288,25 @@ mod tests {
             b.dma_run(&mut spr, 4);
         }
         assert_eq!(b.dmac.ch[CH_SIF0].qwc, 0, "the SIF0 quadword moved");
+    }
+
+    #[test]
+    fn sif0_mailbox_edge_does_not_hide_the_next_quadword_or_an_ee_store() {
+        use crate::kernel::{K_PATCH, apply_patches};
+        for dirty in [false, true] {
+            let mut b = Bus::new();
+            b.dcache.cache_op(0x1C, LINE, &mut b.ram);
+            if dirty {
+                b.write32(LINE, 0x1234);
+            }
+            b.write32(K_PATCH, 1);
+            b.write32(K_PATCH + 16, LINE + 32);
+            b.write32(K_PATCH + 20, 3);
+            b.write32(K_PATCH + 32, 0x00ab_cdef);
+            apply_patches(&mut b);
+            assert_eq!(b.read32(LINE + 32), 0x00ab_cdef);
+            assert_eq!(b.dcache.sif0(LINE + 48, &[7; 16], &b.ram), dirty);
+        }
     }
 
     fn word(b: &mut Bus) -> u32 {

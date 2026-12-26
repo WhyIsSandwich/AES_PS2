@@ -1207,17 +1207,17 @@ impl Kernel {
         }
     }
 
-    /// RotateThreadReadyQueue (and its interrupt variant), the call
-    /// waiting threads yield with: measured, movie players make tens of
-    /// thousands per field. Served here with the same steps as
+    /// RotateThreadReadyQueue and ReferSemaStatus (including interrupt
+    /// variants) run tens of thousands of times per field in busy loops.
+    /// Serve them here with the same steps as
     /// [`Kernel::exception`] followed by [`Kernel::syscall`], without the
     /// general path's large frames. False = not such a call (or a game
     /// installed its own handler for it): take the general path.
     #[inline(never)]
-    fn quick_yield(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
+    fn quick_poll(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
         let n = (cpu.gpr32(3) as i32).unsigned_abs();
         if (cpu.cop0[reg::CAUSE] & cause::EXCCODE) >> 2 != cause::SYS
-            || !(n == 0x2B || n == 0x2C)
+            || !matches!(n, 0x2B | 0x2C | 0x47 | 0x48)
             || self.trace
             || bus.read32(K_SYSTAB + 4 * n) != 0
         {
@@ -1226,6 +1226,12 @@ impl Kernel {
         self.syscalls += 1;
         cpu.cop0[reg::STATUS] &= !status::EXL;
         cpu.jump(cpu.cop0[reg::EPC].wrapping_add(4));
+        if matches!(n, 0x47 | 0x48) {
+            let result = self.refer_sema(bus, cpu.gpr32(4), cpu.gpr32(5));
+            Self::ret(cpu, result);
+            bus.hle_service = SERVICE_CYCLES;
+            return true;
+        }
         let prio = cpu.gpr32(4);
         let caller = self.current;
         Self::ret(cpu, if prio < 128 { prio as i32 } else { -1 });
@@ -1325,6 +1331,46 @@ impl Kernel {
         }
     }
 
+    /// Blood Omen 2 calls the SN debugger installer from main. The
+    /// built-in kernel has no matching debugger extension. At the observed
+    /// trap-handler registration, complete that installer at its caller.
+    /// No guest instructions or kernel memory are replaced.
+    fn finish_debugger_install(&self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
+        let handler = cpu.gpr32(5);
+        let ra = cpu.gpr32(31);
+        if cpu.gpr32(4) != 13 || handler & 3 != 0
+            || !(0x8010_0000..0x8000_0000 + MEM_SIZE).contains(&handler)
+            || ra != handler - 0x8000_0000 + 0xd8 || ra >= MEM_SIZE
+        {
+            return false;
+        }
+        let Some(boot) = self.boot_args.first() else { return false };
+        let product = boot.rsplit(['\\', '/', ':']).next().unwrap_or("").trim_end_matches(";1");
+        let sp = cpu.gpr32(29);
+        if sp > MEM_SIZE - 16 || sp & 15 != 0 {
+            return false;
+        }
+        // Keep the measured US addresses exact. Localized executables can
+        // move the installer and main independently. Require the same trap
+        // registration offset and a valid earlier return site on the stack.
+        let caller = Self::rd32(bus, sp);
+        if product.eq_ignore_ascii_case("SLUS_200.24") {
+            if handler != 0x8046_2f60 || caller != 0x0029_7da8 {
+                return false;
+            }
+        } else if !["SLES_507.71", "SLES_507.72", "SLES_508.15"].iter()
+            .any(|id| product.eq_ignore_ascii_case(id))
+            || caller & 3 != 0 || !(0x0010_0000..handler - 0x8000_0000).contains(&caller)
+        {
+            return false;
+        }
+        cpu.set_gpr32(29, sp + 16);
+        cpu.set_gpr32(31, caller);
+        cpu.jump(caller);
+        Self::ret(cpu, 1);
+        true
+    }
+
     /// Runs syscall `num` (negative = interrupt-context variant) with the
     /// CPU already set up to return after the SYSCALL.
     pub fn syscall(&mut self, num: i32, cpu: &mut EeRegs, bus: &mut Bus) {
@@ -1397,6 +1443,7 @@ impl Kernel {
                 bus.sif.sbus_to_iop = true;
                 0
             }
+            0x0E if num == 14 && !in_irq && self.finish_debugger_install(cpu, bus) => return,
             0x0D..=0x0F => {
                 // SetVTLBRefillHandler / SetVCommonHandler /
                 // SetVInterruptHandler (number, handler): `void` in ps2sdk
@@ -1791,34 +1838,7 @@ impl Kernel {
                 }
                 _ => -1,
             },
-            0x47 | 0x48 => {
-                let id = a[0];
-                let waiting = self
-                    .threads
-                    .iter()
-                    .map(|(_, t)| t)
-                    .filter(|t| t.status & THS_WAIT != 0 && t.wait == TSW_SEMA && t.wait_id == id)
-                    .count() as u32;
-                match self.sema(id).cloned() {
-                    Some(s) => {
-                        if a[1] != 0 {
-                            let f = [
-                                s.count as u32,
-                                s.max as u32,
-                                s.init as u32,
-                                waiting,
-                                s.attr,
-                                s.option,
-                            ];
-                            for (i, v) in f.iter().enumerate() {
-                                Self::wr32(bus, a[1] + 4 * i as u32, *v);
-                            }
-                        }
-                        id as i32
-                    }
-                    None => -1,
-                }
-            }
+            0x47 | 0x48 => self.refer_sema(bus, a[0], a[1]),
             0x4A => {
                 self.osd = Self::rd32(bus, a[0]);
                 0
@@ -1944,6 +1964,26 @@ impl Kernel {
         }
         self.current = None;
         self.schedule(cpu);
+    }
+
+    fn refer_sema(&self, bus: &mut Bus, id: u32, dest: u32) -> i32 {
+        let Some(Some(s)) = self.semas.get(id as usize) else { return -1 };
+        if dest == 0 { return id as i32; }
+        let waiting = self.threads.iter().filter(|(_, t)| {
+            t.status & THS_WAIT != 0 && t.wait == TSW_SEMA && t.wait_id == id
+        }).count() as u32;
+        let words = [s.count as u32, s.max as u32, s.init as u32, waiting, s.attr, s.option];
+        // One contiguous RAM write with the usual dirty-page tracking.
+        // Preserve word-by-word translation at the end of RAM and for MMIO.
+        if let Some(pa) = phys(dest & !3) && pa <= MEM_SIZE - 24 {
+            let bytes = words.map(u32::to_le_bytes);
+            bus.ram_write(pa, bytes.as_flattened());
+        } else {
+            for (i, word) in words.into_iter().enumerate() {
+                Self::wr32(bus, dest.wrapping_add(4 * i as u32), word);
+            }
+        }
+        id as i32
     }
 
     fn sema(&mut self, id: u32) -> Option<&mut Sema> {
@@ -2163,7 +2203,9 @@ pub fn apply_patches(bus: &mut Bus) {
         let len = bus.read32(e + 4).min(16);
         for k in 0..len {
             let v = bus.read8(e + 16 + k);
-            bus.write8((addr + k) & crate::bus::RAM_MASK, v);
+            let o = addr.wrapping_add(k) & crate::bus::RAM_MASK;
+            bus.dcache.sif0_edge(o, v, &bus.ram);
+            bus.write8(o, v);
         }
     }
     bus.write32(K_PATCH, 0);
@@ -2253,7 +2295,7 @@ impl EeHle for Kernel {
             }
             return false;
         }
-        if pc == K_VEC_COMMON && self.quick_yield(cpu, bus) {
+        if pc == K_VEC_COMMON && self.quick_poll(cpu, bus) {
             return true;
         }
         self.kernel_entry(pc, cpu, bus)

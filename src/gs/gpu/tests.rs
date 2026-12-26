@@ -86,6 +86,11 @@ impl Pair {
         Some(Pair { gs, gpu })
     }
 
+    /// Above 1x native memory is drawn itself, not taken from the picture.
+    fn exact(&mut self) {
+        self.gpu.rec.scaled_only = false;
+    }
+
     fn flush(&mut self) {
         let ev = self.gs.events.replace(Vec::new()).unwrap_or_default();
         self.gpu.submit(&ev);
@@ -94,9 +99,11 @@ impl Pair {
         }
     }
 
-    /// Native memory and CLUT equal the software renderer's.
+    /// Native memory and CLUT equal the software renderer's: at 1x, and above
+    /// for an exact pair ([`Pair::exact`]).
     fn check(&mut self, what: &str) {
         self.flush();
+        if self.gpu.scale() > 1 && self.gpu.rec.scaled_only { return; }
         let mem = self.gpu.read_back();
         let clut = self.gpu.read_clut();
         if mem != self.gs.mem {
@@ -668,6 +675,7 @@ fn random_stream(seed: u64, k: u32, steps: usize, cfg: impl Fn(&mut Gen)) {
         return;
     };
     p.gpu.set_scale(k);
+    p.exact();
     let mut g = Gen::new(seed);
     cfg(&mut g);
     g.globals(&mut p.gs);
@@ -773,6 +781,7 @@ fn huge_triangles_and_coordinates_match_software() {
             return;
         };
         p.gpu.set_scale(k);
+        p.exact();
         let g = &mut p.gs;
         g.write_reg(FRAME_1, 64 | 1 << 16);
         g.write_reg(ZBUF_1, 96);
@@ -878,6 +887,7 @@ fn sample_plane_0_is_the_native_picture() {
                 return;
             };
             p.gpu.set_scale(k);
+            p.exact();
             let mut g = Gen::new(seed);
             g.exact_hi = true;
             g.kinds = vec![0, 3, 4, 5, 6];
@@ -1065,66 +1075,72 @@ fn sloped_quad_keeps_its_equal_depth_overlay() {
 
 #[test]
 fn projected_magnification_preserves_native_and_cutout_samples() {
-    let Some(mut p) = Pair::new(1, false) else { return };
-    p.gpu.set_scale(2);
-    for edge in [false, true] {
-        let g = &mut p.gs;
-        g.write_reg(BITBLTBUF, 0x800u64 << 32 | 1 << 48);
-        g.write_reg(TRXPOS, 0);
-        g.write_reg(TRXREG, 2 | 2 << 32);
-        g.write_reg(TRXDIR, 0);
-        for _ in 0..2 {
-            g.write_reg(HWREG, if edge { 0x00ffffff80000000 } else { 0x80ffffff80000000 });
+    for exact in [true, false] {
+        let Some(mut p) = Pair::new(1, false) else { return };
+        p.gpu.set_scale(2);
+        if exact { p.exact(); }
+        for edge in [false, true] {
+            let g = &mut p.gs;
+            g.write_reg(BITBLTBUF, 0x800u64 << 32 | 1 << 48);
+            g.write_reg(TRXPOS, 0);
+            g.write_reg(TRXREG, 2 | 2 << 32);
+            g.write_reg(TRXDIR, 0);
+            for _ in 0..2 {
+                g.write_reg(HWREG, if edge { 0x00ffffff80000000 } else { 0x80ffffff80000000 });
+            }
+            g.write_reg(FRAME_1, 1 << 16);
+            g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+            g.write_reg(TEX0_1, 0x800 | 1 << 14 | 1 << 26 | 1 << 30 | 1 << 34 | 1 << 35);
+            g.write_reg(TEX1_1, 1 << 5); // MMAG linear, MMIN nearest, Q-based LOD
+            g.write_reg(TEST_1, 1 | (6 << 1));
+            g.write_reg(PRIM, PRIM_TRIANGLE as u64 | 1 << 4);
+            for (x,y) in [(0u64,0u64),(32,0),(0,32)] {
+                let q: f32 = if y == 0 { 0.125 } else { 0.12 };
+                g.write_reg(RGBAQ, 0x80808080 | (q.to_bits() as u64) << 32);
+                g.write_reg(ST, (x as f32 * q / 32.).to_bits() as u64
+                    | ((y as f32 * q / 32.).to_bits() as u64) << 32);
+                g.write_reg(XYZ2, x * 16 | (y * 16) << 16 | x << 32);
+            }
+            p.check("projected magnification keeps native texels");
+            let channel = plane_block(&p.gpu.read_planes(), 2, 1, 14, 4)[0] & 255;
+            if edge { assert_eq!(channel, 0); }
+            else { assert!(channel > 0 && channel < 255, "no interpolation: {channel}"); }
         }
-        g.write_reg(FRAME_1, 1 << 16);
-        g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
-        g.write_reg(TEX0_1, 0x800 | 1 << 14 | 1 << 26 | 1 << 30 | 1 << 34 | 1 << 35);
-        g.write_reg(TEX1_1, 1 << 5); // MMAG linear, MMIN nearest, Q-based LOD
-        g.write_reg(TEST_1, 1 | (6 << 1));
-        g.write_reg(PRIM, PRIM_TRIANGLE as u64 | 1 << 4);
-        for (x,y) in [(0u64,0u64),(32,0),(0,32)] {
-            let q: f32 = if y == 0 { 0.125 } else { 0.12 };
-            g.write_reg(RGBAQ, 0x80808080 | (q.to_bits() as u64) << 32);
-            g.write_reg(ST, (x as f32 * q / 32.).to_bits() as u64
-                | ((y as f32 * q / 32.).to_bits() as u64) << 32);
-            g.write_reg(XYZ2, x * 16 | (y * 16) << 16 | x << 32);
-        }
-        p.check("projected magnification keeps native texels");
-        let channel = plane_block(&p.gpu.read_planes(), 2, 1, 14, 4)[0] & 255;
-        if edge { assert_eq!(channel, 0); }
-        else { assert!(channel > 0 && channel < 255, "no interpolation: {channel}"); }
     }
 }
 
 #[test]
 fn smoothing_only_changes_upscaled_3d_samples() {
-    let Some(mut p) = Pair::new(1, false) else { return };
-    p.gpu.set_scale(2);
-    let g = &mut p.gs;
-    g.write_reg(BITBLTBUF, 0x800u64 << 32 | 1 << 48);
-    g.write_reg(TRXPOS, 0);
-    g.write_reg(TRXREG, 2 | 2 << 32);
-    g.write_reg(TRXDIR, 0);
-    for _ in 0..2 { g.write_reg(HWREG, 0x80ffffff80000000); }
-    g.write_reg(FRAME_1, 1 << 16);
-    g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
-    g.write_reg(TEX0_1, 0x800 | 1 << 14 | 1 << 26 | 1 << 30 | 1 << 35);
-    g.write_reg(TEX1_1, 1);
-    for (smooth, sloped) in [(false, true), (true, true), (true, false)] {
-        p.gpu.set_smooth_textures(smooth);
+    for exact in [true, false] {
+        let Some(mut p) = Pair::new(1, false) else { return };
+        p.gpu.set_scale(2);
+        if exact { p.exact(); }
         let g = &mut p.gs;
-        g.write_reg(PRIM, PRIM_TRIANGLE as u64 | 1 << 4 | 1 << 8);
-        for (x,y) in [(0u64,0u64),(32,0),(0,32)] {
-            g.write_reg(UV, x | y << 16);
-            g.write_reg(XYZ2, x * 16 | (y * 16) << 16 | (x * sloped as u64) << 32);
-        }
-        p.check("optional texture smoothing preserves native memory");
-        let planes = p.gpu.read_planes();
-        let channel = plane_block(&planes, 2, 1, 14, 4)[0] & 255;
-        if smooth && sloped {
-            assert!(channel > 0 && channel < 255, "no interpolation: {channel}");
-        } else {
-            assert_eq!(channel, 0);
+        g.write_reg(BITBLTBUF, 0x800u64 << 32 | 1 << 48);
+        g.write_reg(TRXPOS, 0);
+        g.write_reg(TRXREG, 2 | 2 << 32);
+        g.write_reg(TRXDIR, 0);
+        for _ in 0..2 { g.write_reg(HWREG, 0x80ffffff80000000); }
+        g.write_reg(FRAME_1, 1 << 16);
+        g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+        g.write_reg(TEX0_1, 0x800 | 1 << 14 | 1 << 26 | 1 << 30 | 1 << 35);
+        g.write_reg(TEX1_1, 1);
+        for (smooth, sloped) in [(false, true), (true, true), (true, false)] {
+            p.gpu.set_smooth_textures(smooth);
+            let g = &mut p.gs;
+            g.write_reg(PRIM, PRIM_TRIANGLE as u64 | 1 << 4 | 1 << 8);
+            for (x,y) in [(0u64,0u64),(32,0),(0,32)] {
+                g.write_reg(UV, x | y << 16);
+                g.write_reg(XYZ2, x * 16 | (y * 16) << 16 | (x * sloped as u64) << 32);
+            }
+            p.check("optional texture smoothing preserves native memory");
+            let planes = p.gpu.read_planes();
+            let channel = plane_block(&planes, 2, 1, 14, 4)[0] & 255;
+            if smooth && sloped {
+                assert!(channel > 0 && channel < 255, "no interpolation: {channel}");
+            } else {
+                assert_eq!(channel, 0);
+            }
         }
     }
 }
@@ -1826,15 +1842,16 @@ fn centroids(nat: &[u8], planes: &[u32], k: u32, bp: u32) -> ((f64, f64), (f64, 
 #[test]
 fn bilinear_passes_at_k_x_stay_aligned_with_native() {
     for k in [2u32, 3, 4] {
-        for case in ["1:1 ping-pong", "2:1 and 1:2"] {
+        for (case, exact) in [("1:1 ping-pong", true), ("2:1 and 1:2", true), ("1:1 ping-pong", false), ("2:1 and 1:2", false)] {
             let Some(mut p) = Pair::new(1, false) else {
                 return;
             };
             p.gpu.set_scale(k);
+            if exact { p.exact(); }
             tri_scene(&mut p.gs);
             // The scene's own offset (k x coverage, sample positions).
             p.check("scene");
-            let ((bx, by), (bhx, bhy)) = centroids(&p.gpu.read_back(), &p.gpu.read_planes(), k, 0);
+            let ((bx, by), (bhx, bhy)) = centroids(&p.gs.mem, &p.gpu.read_planes(), k, 0);
             let g = &mut p.gs;
             g.write_reg(TEX1_1, 1 | 1 << 5);
             let pass = |g: &mut Gs, src: u64, fbp: u64, x1: u64, uv0: u64, uv1: u64| {
@@ -1859,8 +1876,7 @@ fn bilinear_passes_at_k_x_stay_aligned_with_native() {
             }
             p.check(case);
             let planes = p.gpu.read_planes();
-            let nat = p.gpu.read_back();
-            let ((nx, ny), (hx, hy)) = centroids(&nat, &planes, k, 0);
+            let ((nx, ny), (hx, hy)) = centroids(&p.gs.mem, &planes, k, 0);
             let (dx, dy) = ((hx - nx) - (bhx - bx), (hy - ny) - (bhy - by));
             eprintln!("k {k} {case}: scene offset ({:+.3}, {:+.3}) after passes ({:+.3}, {:+.3}) drift ({dx:+.3}, {dy:+.3})", bhx - bx, bhy - by, hx - nx, hy - ny);
             assert!(
@@ -1932,6 +1948,47 @@ fn feedback_mesh_preserves_subpixels_and_refreshes_the_snapshot() {
     assert_eq!(g.stats.0,2);
 }
 
+/// A texture page filled again before each sprite that shows it: every sprite
+/// has its own picture, native memory keeps the last, and the uploads do not
+/// end the batch each time.
+#[test]
+fn a_texture_replaced_between_sprites_keeps_them_in_few_batches() {
+    for k in [1u32, 4] {
+        let Some(mut p) = Pair::new(3, false) else { return };
+        p.gpu.set_scale(k);
+        let g = &mut p.gs;
+        g.write_reg(FRAME_1, 1 << 16);
+        g.write_reg(ZBUF_1, 32 | 1 << 32);
+        g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+        g.write_reg(TEST_1, 1 << 16 | 1 << 17);
+        g.write_reg(TEX0_1, 0x800 | 1 << 14 | 3 << 26 | 3 << 30 | 1 << 34 | 1 << 35);
+        let color = |i: u64| 0x8000_0000 | (i * 6) << 16 | (255 - i) << 8 | i + 1;
+        for i in 0..40u64 {
+            g.write_reg(BITBLTBUF, 0x800 << 32 | 1 << 48);
+            g.write_reg(TRXPOS, 0);
+            g.write_reg(TRXREG, 8 | 8 << 32);
+            g.write_reg(TRXDIR, 0);
+            for _ in 0..32 { g.write_reg(HWREG, color(i) << 32 | color(i)); }
+            g.write_reg(PRIM, PRIM_SPRITE as u64 | 1 << 4 | 1 << 8);
+            let (x, y) = (i % 8 * 128, i / 8 * 128);
+            g.write_reg(UV, 0);
+            g.write_reg(XYZ2, x | y << 16);
+            g.write_reg(UV, 128 | 128 << 16);
+            g.write_reg(XYZ2, x + 128 | (y + 128) << 16);
+        }
+        p.flush();
+        let batches = p.gpu.stats.0;
+        assert!((1..=6).contains(&batches), "k {k}: {batches} batches");
+        p.check(&format!("k {k}"));
+        if k == 1 { continue; }
+        let planes = p.gpu.read_planes();
+        for i in 0..40u32 {
+            let block = plane_block(&planes, k, 1, i % 8 * 8 + 5, i / 8 * 8 + 5);
+            assert!(block.iter().all(|&c| c as u64 == color(i as u64)), "k {k} sprite {i}: {block:x?}");
+        }
+    }
+}
+
 /// Textures in the upper byte of the 24-bit frame and Z buffer the game
 /// draws into (Final Fantasy X): uploads, textured, blended and depth
 /// tested triangles and reads of the frame itself, in random order, are the
@@ -1943,6 +2000,7 @@ fn upper_byte_textures_below_24_bit_buffers_match_software() {
         for (n, psm) in [PSMT8H, PSMT4HL, PSMT4HH].into_iter().enumerate() {
             let Some(mut p) = Pair::new(77 + n as u64, true) else { return };
             p.gpu.set_scale(k);
+            p.exact();
             let mut r = Rng(1000 * k as u64 + psm as u64);
             let g = &mut p.gs;
             g.write_reg(FRAME_1, 1 << 16 | (PSMCT24 as u64) << 24);
@@ -2028,6 +2086,7 @@ fn texture_positions_on_texel_borders_match_software() {
     for (seed, k) in [(1u64, 1u32), (2, 1), (3, 1), (4, 1), (5, 2), (6, 4), (7, 4)] {
         let Some(mut p) = Pair::new(seed, true) else { return };
         p.gpu.set_scale(k);
+        p.exact();
         let mut r = Rng(seed * 7919);
         let g = &mut p.gs;
         g.write_reg(FRAME_1, 4 << 16);
@@ -2076,6 +2135,7 @@ fn colours_and_depths_just_below_a_step_match_software() {
     for (seed, k) in [(1u64, 1u32), (2, 1), (3, 4)] {
         let Some(mut p) = Pair::new(seed, false) else { return };
         p.gpu.set_scale(k);
+        p.exact();
         let mut r = Rng(seed * 104_729);
         for step in 0..100 {
             let g = &mut p.gs;

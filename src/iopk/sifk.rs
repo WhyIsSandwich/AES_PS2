@@ -69,6 +69,17 @@ impl IopKernel {
     pub(crate) fn sif_receive(&mut self, ctx: &mut IopCtx) {
         loop {
             if self.k.rx.is_none() {
+                // The built-in receiver drains a burst in one slice. Leave a
+                // second write to the same module's argument buffer in the
+                // FIFO until the active function has consumed its input.
+                // Keep the tag intact so a snapshot can resume the transfer.
+                if let Some(&next) = ctx.sif.fifo1.get(2)
+                    && self.k.servers.iter().any(|s| {
+                        s.cur.is_some() && s.buf != 0 && (s.buf ^ next) & 0x1F_FFFF == 0
+                    })
+                {
+                    return;
+                }
                 let Some(q) = ctx.sif.pop1_qword() else {
                     return;
                 };
@@ -162,7 +173,9 @@ impl IopKernel {
                     // Preserve the module's binding, buffer and initialization,
                     // including clients already bound in older snapshots.
                     let s = &self.k.servers[si];
-                    if s.sid == crate::iop_hle::SID_MC && !matches!(h[8], 0xfe | 0x70)
+                    // Leave the per-port slot count (0x15) with the bound
+                    // module too. It is independent of the card filesystem.
+                    if s.sid == crate::iop_hle::SID_MC && !matches!(h[8], 0xfe | 0x70 | 0x15)
                         && self.iop.hw.sio2.cards.iter().any(Option::is_some)
                     {
                         let send = self.rbytes(s.buf, (h[9] as usize).min(KBUF_SIZE as usize));
@@ -788,20 +801,23 @@ impl IopKernel {
             if rsize > 0 && recv != 0 && v0 != 0 {
                 blocks.push((recv, self.rbytes(v0, rsize as usize)));
             }
-            let p = self.packet(
-                SIF_CMD_RPC_END,
-                &[
-                    h[0],
-                    h[1],
-                    h[2],
-                    h[3],
-                    SIF_CMD_RPC_CALL,
-                    s.sd,
-                    s.buf,
-                    s.cbuf,
-                ],
-            );
-            self.emit_now(blocks, Some(p), false);
+            // No end callback requested. The client can already be using
+            // another packet, so complete this request in its own EE slot.
+            // Transfer the result first, then release the packet and clear
+            // its RPC id together in the quadword after the command header.
+            if h[8] == 0 && h[0] & 1 != 0 && h[1] & 15 == 0
+                && let Some(addr) = crate::kernel::phys(h[1])
+                && addr != 0 && addr <= crate::kernel::MEM_SIZE - 32
+            {
+                blocks.push((addr + 16, Self::words(&[h[0] & !1, h[1], 0, h[3]])));
+                self.emit_now(blocks, None, false);
+            } else {
+                let p = self.packet(
+                    SIF_CMD_RPC_END,
+                    &[h[0], h[1], h[2], h[3], SIF_CMD_RPC_CALL, s.sd, s.buf, s.cbuf],
+                );
+                self.emit_now(blocks, Some(p), false);
+            }
         }
         if f.kind == FRAME_RPC_LOOP {
             let qd = s.qd;
