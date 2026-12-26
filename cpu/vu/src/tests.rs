@@ -1708,11 +1708,31 @@ fn division_and_root_of_normals_equal_the_host_rounding_toward_zero() {
     }
     #[target_feature(enable = "avx512f")]
     fn host(a: u32, b: u32, root: bool) -> u32 {
-        const RZ: i32 = _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC;
-        let x = _mm_castsi128_ps(_mm_cvtsi32_si128(a as i32));
-        let y = _mm_castsi128_ps(_mm_cvtsi32_si128(b as i32));
-        let r = if root { _mm_sqrt_round_ss::<RZ>(x, y) } else { _mm_div_round_ss::<RZ>(x, y) };
-        _mm_cvtsi128_si32(_mm_castps_si128(r)) as u32
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            #[target_feature(enable = "avx512f")]
+            fn wide(a: u32, b: u32, root: bool) -> u32 {
+                const RZ: i32 = _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC;
+                let x = _mm_castsi128_ps(_mm_cvtsi32_si128(a as i32));
+                let y = _mm_castsi128_ps(_mm_cvtsi32_si128(b as i32));
+                let r = if root { _mm_sqrt_round_ss::<RZ>(x, y) } else { _mm_div_round_ss::<RZ>(x, y) };
+                _mm_cvtsi128_si32(_mm_castps_si128(r)) as u32
+            }
+            unsafe { wide(a, b, root) }
+        } else {
+            unsafe {
+                let x = _mm_cvtsi32_si128(a as i32);
+                let y = _mm_cvtsi32_si128(b as i32);
+                let r: __m128i;
+                if root {
+                    round_toward_zero!("vsqrtss {r}, {y}, {y}";
+                        y = in(xmm_reg) y, r = lateout(xmm_reg) r);
+                } else {
+                    round_toward_zero!("vdivss {r}, {x}, {y}";
+                        x = in(xmm_reg) x, y = in(xmm_reg) y, r = lateout(xmm_reg) r);
+                }
+                _mm_cvtsi128_si32(r) as u32
+            }
+        }
     }
     let usable = |v: u32| (1..=254).contains(&((v >> 23) & 255)) && v & 0x7FFF_FFFF != 0x7F7F_FFFF;
     let mut seed = 0x2545_F491_4F6C_DD1Du64;

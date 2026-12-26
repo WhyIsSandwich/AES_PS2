@@ -235,6 +235,11 @@ pub struct Cdvd {
     pub pos: u32,
     /// Sector data waiting for DMA channel 3 (words).
     pub fifo: VecDeque<u32>,
+    /// Channel 3 is started and can take the next sector. Unit tests leave
+    /// this set so a read can fill the FIFO without a DMA controller.
+    dma_ready: bool,
+    /// A read is holding the next sector until channel 3 starts again.
+    waiting_dma: bool,
     /// Other registers (storage).
     pub regs: [u8; 0x100],
     pub nvram: Vec<u8>,
@@ -380,6 +385,8 @@ impl Cdvd {
             due: 0,
             pos: 0,
             fifo: VecDeque::new(),
+            dma_ready: true,
+            waiting_dma: false,
             regs: [0; 0x100],
             nvram,
             nvram_dirty: false,
@@ -705,6 +712,20 @@ impl Cdvd {
                     if now < self.due {
                         return;
                     }
+                    // Hardware reads a sector only while DMA3 can take it.
+                    // Letting the drive run ahead fills the FIFO, so a later
+                    // leftover transfer finishes before the driver unmasks
+                    // the DMA interrupt (DQ8's 24-sector movie reads).
+                    if !self.dma_ready {
+                        self.waiting_dma = true;
+                        return;
+                    }
+                    if self.waiting_dma {
+                        if now > self.due {
+                            self.due = now;
+                        }
+                        self.waiting_dma = false;
+                    }
                     self.status = (self.status & !(ST_SEEKING | ST_PAUSED)) | ST_READING;
                     let mut buf = vec![0u8; size as usize];
                     if let Some(d) = disc.as_deref_mut() {
@@ -783,6 +804,11 @@ impl Cdvd {
     /// A read is still running or its data is not all taken.
     pub fn reading(&self) -> bool {
         matches!(self.job, Job::Read { .. }) || !self.fifo.is_empty()
+    }
+
+    /// Channel 3 START: the drive may deliver the next sector.
+    pub fn set_dma_ready(&mut self, ready: bool) {
+        self.dma_ready = ready;
     }
 
     #[cfg(target_arch="x86_64")]
@@ -1302,6 +1328,37 @@ mod tests {
         assert!(cd.take_irq());
         assert_eq!(cd.status, ST_SPINNING | ST_PAUSED);
         assert_eq!(cd.nstat, NSTAT_INIT | NSTAT_READY);
+    }
+
+    #[test]
+    fn a_read_holds_later_sectors_until_dma_restarts() {
+        let iso = temp_iso(
+            "cdvd-dma-hold",
+            &[("SYSTEM.CNF", b"BOOT2 = cdrom0:\\A.ELF;1\n".to_vec())],
+        );
+        let mut d = Disc::open(&iso.path).unwrap();
+        let mut cd = cdvd();
+        cd.advance(0, Some(&mut d));
+        for b in [1u8, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0] {
+            cd.write8(R_NSTAT, b, 0, None);
+        }
+        cd.write8(R_NCMD, N_READ_CD, 0, Some(&mut d));
+        let per = Cdvd::sector_cycles(2048, false);
+        cd.advance(per, Some(&mut d));
+        assert_eq!(cd.fifo.len(), 512);
+        cd.set_dma_ready(false);
+        cd.advance(3 * per, Some(&mut d));
+        assert_eq!(cd.fifo.len(), 512, "later sectors wait for DMA");
+        assert!(!cd.take_irq());
+        assert!(cd.reading());
+        cd.fifo.clear();
+        cd.set_dma_ready(true);
+        cd.advance(3 * per, Some(&mut d));
+        assert_eq!(cd.fifo.len(), 512);
+        cd.fifo.clear();
+        cd.advance(4 * per, Some(&mut d));
+        assert_eq!(cd.fifo.len(), 512);
+        assert!(cd.take_irq());
     }
 
     #[test]

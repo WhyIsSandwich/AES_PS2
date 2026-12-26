@@ -1,6 +1,9 @@
 //! The AVX / AVX-512 encodings [`super::swift`] needs and the assembler
 //! macro does not know: masked lanes, XMM16 - 31 and broadcast operands.
+//! On AVX2 the same calls keep 128-bit registers, blend the lanes, and
+//! leave rounding to MXCSR.
 use super::*;
+use std::sync::OnceLock;
 
 /// The last operand of an instruction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -14,7 +17,7 @@ pub(super) enum Rm {
 
 /// An instruction: opcode map (1: 0F, 2: 0F38, 3: 0F3A), mandatory prefix
 /// (0: none, 1: 66, 2: F3, 3: F2), W and opcode.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Op {
     map: u8,
     pp: u8,
@@ -33,6 +36,9 @@ const fn old(map: u8, pp: u8, code: u8) -> Op { Op { evex: false, ..op(map, pp, 
 pub(super) const LOAD: Op = op(1, 0, 0, 0x10); // vmovups
 pub(super) const STORE: Op = op(1, 0, 0, 0x11);
 pub(super) const MOVE: Op = op(1, 0, 0, 0x28); // vmovaps
+pub(super) const BLEND_D: Op = old(3, 1, 0x02); // vpblendd
+pub(super) const SELECT: Op = old(3, 1, 0x4a); // vblendvps
+const FROM_GPR: Op = old(1, 1, 0x6e); // vmovd xmm, r32
 pub(super) const ADD: Op = op(1, 0, 0, 0x58);
 pub(super) const MUL: Op = op(1, 0, 0, 0x59);
 pub(super) const SUB: Op = op(1, 0, 0, 0x5c);
@@ -80,8 +86,20 @@ pub(super) fn imm(v: u8) -> With { With { imm: Some(v), ..With::default() } }
 pub(super) fn lanes(k: u8) -> With { With { k, ..With::default() } }
 pub(super) fn only(k: u8) -> With { With { k, clear: k != 0, ..With::default() } }
 
+pub(super) fn avx512() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        use std::is_x86_feature_detected as has;
+        has!("avx512f") && has!("avx512vl") && has!("avx512dq") && has!("avx512bw") && has!("fma")
+    })
+}
+
 /// `op reg, v, rm`. A two-operand instruction passes `v` = 0.
 pub(super) fn put(a: &mut Assembler, op: Op, reg: u8, v: u8, rm: Rm, with: With) {
+    if avx512() { encode(a, op, reg, v, rm, with); } else { put_avx2(a, op, reg, v, rm, with); }
+}
+
+fn encode(a: &mut Assembler, op: Op, reg: u8, v: u8, rm: Rm, with: With) {
     let (b, x, spread) = match rm {
         Rm::R(r) => (r, 0, false),
         Rm::M { base, index, .. } => (base, index.map_or(0, |i| i.0), false),
@@ -135,4 +153,70 @@ pub(super) fn put(a: &mut Assembler, op: Op, reg: u8, v: u8, rm: Rm, with: With)
         }
     }
     if let Some(i) = with.imm { a.push(i); }
+}
+
+// The AVX2 swift form only uses 128-bit operations here. Setting evex to
+// false also disables compressed displacements in the shared encoder.
+fn vex(a: &mut Assembler, op: Op, reg: u8, v: u8, rm: Rm, imm: Option<u8>) {
+    assert!(op.vex || matches!(op, XOR_D | AND_D | AND_NOT_D));
+    encode(a, Op { vex: true, evex: false, ..op }, reg, v, rm, With { imm, ..With::default() });
+}
+
+fn scratch(reg: u8, v: u8, rm: Rm) -> u8 {
+    // XMM14 and XMM15 are reserved for the encoder. The FTOI correction
+    // reads both, but has already finished with XMM0 at that point.
+    [14, 15, 0].into_iter()
+        .find(|&h| h != reg && h != v && rm != Rm::R(h))
+        .expect("an AVX2 scratch")
+}
+
+fn put_avx2(a: &mut Assembler, op: Op, reg: u8, v: u8, mut rm: Rm, with: With) {
+    let mask = with.k;
+    // An unmasked shift has its destination in VEX.vvvv. The emitter
+    // handles partial stores with the pre-store value from its undo log.
+    assert!(with.len != 1 && (mask == 0 || !matches!(op, STORE | SHIFT_D)));
+    if op == MOVE && rm == Rm::R(reg) && !with.clear { return; }
+    if mask != 0 && !with.clear && matches!(op, MOVE | LOAD) {
+        // VPBLENDD can take the source register or memory operand directly.
+        vex(a, BLEND_D, reg, reg, rm, Some(mask));
+        return;
+    }
+
+    // Calculate partial results in scratch and merge once. This keeps the
+    // old destination live even when it is also one of the inputs.
+    let merge = mask != 0 && !with.clear;
+    let dst = if merge { scratch(reg, v, rm) } else { reg };
+    if op == SPREAD_GPR {
+        vex(a, FROM_GPR, dst, 0, rm, None);
+        vex(a, SPREAD, dst, 0, Rm::R(dst), None);
+    } else {
+        if let Rm::B { base, disp } = rm {
+            let tmp = if dst != v { dst } else { scratch(reg, v, rm) };
+            vex(a, SPREAD, tmp, 0, Rm::M { base, index: None, disp }, None);
+            rm = Rm::R(tmp);
+        }
+        vex(a, op, dst, v, rm, with.imm);
+    }
+    if merge {
+        vex(a, BLEND_D, reg, reg, Rm::R(dst), Some(mask));
+    } else if with.clear {
+        let zero = scratch(reg, v, rm);
+        vex(a, XOR, zero, zero, Rm::R(zero), None);
+        vex(a, BLEND_D, reg, zero, Rm::R(reg), Some(mask));
+    }
+}
+
+#[test]
+fn avx2_partial_writes_keep_the_old_destination_live() {
+    let mut a = Assembler::new(0);
+    let old = Rm::M { base: 3, index: None, disp: 32 };
+    put_avx2(&mut a, LOAD, 4, 0, old, lanes(5));
+    put_avx2(&mut a, MOVE, 4, 0, Rm::R(2), lanes(9));
+    put_avx2(&mut a, ADD, 0, 0, Rm::R(1), lanes(5));
+    assert_eq!(a.finalize().unwrap(), [
+        0xc4, 0xe3, 0x59, 0x02, 0x63, 0x20, 5, // vpblendd xmm4,xmm4,[rbx+32],5
+        0xc4, 0xe3, 0x59, 0x02, 0xe2, 9,       // vpblendd xmm4,xmm4,xmm2,9
+        0xc5, 0x78, 0x58, 0xf1,                   // vaddps xmm14,xmm0,xmm1
+        0xc4, 0xc3, 0x79, 0x02, 0xc6, 5,       // vpblendd xmm0,xmm0,xmm14,5
+    ]);
 }

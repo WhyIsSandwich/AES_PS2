@@ -232,6 +232,10 @@ impl Wait {
         false
     }
 
+    pub fn reads_gif(&self) -> bool {
+        self.devices && self.loads.iter().any(|l| matches!(l.place, Place::Device(0x1000_3000..=0x1000_37ff)))
+    }
+
     /// Shows that the EE repeats the trip that starts at its current state.
     pub fn prove(&mut self, ee: &Ee, bus: &mut Bus) -> bool {
         let done = self.try_prove(ee, bus).is_some();

@@ -979,6 +979,7 @@ impl IopHw {
                     cd.log.clear();
                 }
                 // A read's first sector may be due at once.
+                cd.set_dma_ready(self.dma.ch[IOP_CH_CDVD].chcr & IOP_CHCR_START != 0);
                 cd.advance(self.now, ctx.disc.as_deref_mut());
                 self.dma_busy = true;
                 true
@@ -1028,6 +1029,7 @@ impl IopHw {
     pub fn devices_advance(&mut self, now: u64, cycles: u64, ctx: &mut IopCtx) {
         self.now = now;
         if let Some(cd) = ctx.cdvd.as_deref_mut() {
+            cd.set_dma_ready(self.dma.ch[IOP_CH_CDVD].chcr & IOP_CHCR_START != 0);
             cd.advance(now, ctx.disc.as_deref_mut());
             if cd.reading() || self.dma.ch[IOP_CH_CDVD].chcr & IOP_CHCR_START != 0 {
                 self.dma_busy = true;
@@ -1458,6 +1460,7 @@ impl RealIop {
         } else if until >= self.wake {
             return false;
         }
+        cd.set_dma_ready(self.hw.dma.ch[IOP_CH_CDVD].chcr & IOP_CHCR_START != 0);
         cd.advance(until, None);
         true
     }

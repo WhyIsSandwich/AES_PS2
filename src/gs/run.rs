@@ -191,15 +191,31 @@ pub(super) fn take(gs: &mut Gs, descs: u64, nreg: u32, q: u32, data: &[[u32; 4]]
     let kind = gs.regs[PRIM as usize] as u32 & 7;
     let step = nreg as usize;
     let loops = data.len() / step;
-    if loops * step < RUN_MIN || gs.local_draw || gs.prim_log.is_some() || kind == 7
-        || gs.vq_len >= prim::vertices_needed(kind)
-        // The first vertex of a fan has to be in the queue.
-        || (kind == PRIM_TRIANGLE_FAN && gs.vq_len == 0)
-    {
+    if gs.local_draw || gs.prim_log.is_some() || kind == 7 {
+        #[cfg(feature = "observe")]
+        crate::observe::gs_prep(|s| s.run_miss_other += 1);
+        return None;
+    }
+    if loops * step < RUN_MIN {
+        #[cfg(feature = "observe")]
+        crate::observe::gs_prep(|s| s.run_miss_short += 1);
+        return None;
+    }
+    if gs.vq_len >= prim::vertices_needed(kind) {
+        #[cfg(feature = "observe")]
+        crate::observe::gs_prep(|s| s.run_miss_mid += 1);
+        return None;
+    }
+    // The first vertex of a fan has to be in the queue.
+    if kind == PRIM_TRIANGLE_FAN && gs.vq_len == 0 {
+        #[cfg(feature = "observe")]
+        crate::observe::gs_prep(|s| s.run_miss_fan += 1);
         return None;
     }
     let kicks = kicks_per_loop(descs, nreg);
     if kicks == 0 {
+        #[cfg(feature = "observe")]
+        crate::observe::gs_prep(|s| s.run_miss_layout += 1);
         return None;
     }
     let data = &data[..loops * step];
@@ -207,6 +223,12 @@ pub(super) fn take(gs: &mut Gs, descs: u64, nreg: u32, q: u32, data: &[[u32; 4]]
     let regs = DrawCtx::addresses(attr.ctxt as u8).map(|a| gs.regs[a as usize]);
     let mut feed = Feed::start(gs, q);
     let events = gs.events.as_mut()?;
+    #[cfg(feature = "observe")]
+    crate::observe::gs_prep(|s| {
+        s.run_take += 1;
+        s.run_quads += data.len() as u64;
+        s.run_start += 1;
+    });
     events.push(super::GsEvent::RunStart(RunStart { attr, regs, feed, descs, nreg }));
     let (full, rest) = data.as_chunks::<RUN_QW>();
     events.extend(full.iter().map(|q| super::GsEvent::RunData(RunData { q: *q, len: RUN_QW as u8 })));

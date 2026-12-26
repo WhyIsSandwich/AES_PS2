@@ -18,7 +18,7 @@
 use super::*;
 use super::encode::*;
 use super::native::{self, vf, vi, RESULT, ACC, CLIP_ISSUED, CLIP_JUDGED, CLIP_KNOWN, I, PC, Label};
-use aruanps2_vu::{Upper, Lower, decode::{Cond, FcOp, FlOp, Fmac, IOp, Src}, E_BIT, D_BIT, I_BIT, M_BIT, T_BIT};
+use aruanps2_vu::{Upper, Lower, decode::{Cond, Efu, FcOp, FlOp, Fmac, IOp, Src}, E_BIT, D_BIT, I_BIT, M_BIT, T_BIT};
 use std::mem::offset_of;
 
 /// Shorter stretches are not worth the entry checks.
@@ -31,6 +31,9 @@ const SEEN: u8 = 3;
 const FIRST: u8 = 4;
 const LAST: u8 = 29;
 const WIDE: u8 = 30; // and 31: scratch at 256 and 512 bits
+/// AVX2 keeps XMM4 - 13 for values and XMM14 - 15 as the wide scratch.
+const LAST_AVX2: u8 = 13;
+const WIDE_AVX2: u8 = 14;
 const RBX: u8 = 3;
 const RSP: u8 = 4;
 const RBP: u8 = 5; // the VI registers
@@ -74,9 +77,6 @@ const TROUBLE: i8 = 0x19;
 
 // The block's stack frame above the issue log and the 32 bytes of `TEMP`.
 const FRAME: i32 = native::TEMP + 32;
-/// The caller's MXCSR and [`MXCSR`].
-pub(super) const CALLER: i32 = FRAME;
-pub(super) const FAST: i32 = FRAME + 4;
 const NOW: i32 = FRAME + 8; // MXCSR as the block leaves
 const LOADED: i32 = FRAME + 12; // the I register, after a load in the block
 const START: i32 = FRAME + 16; // the clock at the entry
@@ -84,7 +84,7 @@ const START: i32 = FRAME + 16; // the clock at the entry
 pub(super) const TABLE: i32 = FRAME + 24;
 const KEPT: i32 = FRAME + 32; // what `undo` puts back: VI registers, and
 const SCALARS: i32 = KEPT + 32; // [`Kept`] ranges, 16 bytes each
-const SPILL: i32 = SCALARS + 16 * 6;
+const SPILL: i32 = SCALARS + 16 * 8;
 const OLD: i32 = SPILL + 33 * 16; // quadwords before each store
 const OLD_AT: i32 = OLD + 16 * PAIRS as i32; // and their addresses
 /// By pair: results and clip judgements a record needs later.
@@ -94,13 +94,16 @@ const CLIPS: i32 = STASH + 16 * PAIRS as i32;
 pub(super) const BASE: i32 = CLIPS + 4 * PAIRS as i32;
 /// The results behind [`RESULT`] records: one for each in the issue log.
 pub(super) const RESULTS: i32 = BASE + 16;
-pub(super) const SIZE: i32 = RESULTS + 16 * LOG_PAIRS as i32 - FRAME + 15 & !15;
+/// AVX2 keeps a MOVE / MR32 source here while the upper op runs.
+const COPY: i32 = RESULTS + 16 * LOG_PAIRS as i32;
+pub(super) const SIZE: i32 = COPY + 16 - FRAME + 15 & !15;
 
 pub(super) fn available() -> bool {
-    use std::is_x86_feature_detected as has;
-    aruanps2_vu::MathBackend::host() == aruanps2_vu::MathBackend::Avx512
-        && has!("avx512vl") && has!("avx512dq") && has!("avx512bw") && has!("fma")
+    encode::avx512() || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
 }
+
+fn last() -> u8 { if encode::avx512() { LAST } else { LAST_AVX2 } }
+fn wide() -> u8 { if encode::avx512() { WIDE } else { WIDE_AVX2 } }
 
 fn lane_mask(dest: u8) -> u8 { dest.reverse_bits() >> 4 }
 
@@ -149,7 +152,8 @@ fn upper_write(up: Upper) -> Option<(u8, u8)> {
 fn lower_write(lo: Lower) -> Option<(u8, u8)> {
     match lo {
         Lower::Lq { dest, ft, .. } | Lower::Lqi { dest, ft, .. } | Lower::Lqd { dest, ft, .. }
-        | Lower::Move { dest, ft, .. } | Lower::Mr32 { dest, ft, .. } | Lower::Mfir { dest, ft, .. } => Some((ft, lane_mask(dest))),
+        | Lower::Move { dest, ft, .. } | Lower::Mr32 { dest, ft, .. } | Lower::Mfir { dest, ft, .. }
+        | Lower::Mfp { dest, ft } => Some((ft, lane_mask(dest))),
         _ => None,
     }.filter(|&(r, m)| r != 0 && m != 0)
 }
@@ -175,7 +179,8 @@ fn known(pair: &MicroPair) -> bool {
         | Lower::Iaddiu { .. } | Lower::Isubiu { .. } | Lower::Iaddi { .. } | Lower::Ialu { .. } | Lower::Move { .. }
         | Lower::Mr32 { .. } | Lower::Mtir { .. } | Lower::Mfir { .. } | Lower::Div { .. } | Lower::Sqrt { .. } | Lower::Rsqrt { .. }
         | Lower::Waitq | Lower::Xtop { .. } | Lower::Xitop { .. } | Lower::Fcget { .. } | Lower::Fm { .. } | Lower::Br { .. } | Lower::Bal { .. }
-        | Lower::Jr { .. } | Lower::Jalr { .. })
+        | Lower::Jr { .. } | Lower::Jalr { .. } | Lower::Mfp { .. } | Lower::Waitp
+        | Lower::Efu { op: Efu::Esadd | Efu::Ersadd | Efu::Eleng, .. })
         || matches!(lo, Lower::Fc { op, .. } if op != FcOp::Set);
     upper && lower
 }
@@ -185,6 +190,11 @@ fn known(pair: &MicroPair) -> bool {
 enum Q { Unknown, Due(i32), Landed }
 
 fn waits(lo: Lower) -> bool { matches!(lo, Lower::Div { .. } | Lower::Sqrt { .. } | Lower::Rsqrt { .. } | Lower::Waitq) }
+
+/// The newest P result in flight: from before the block, or due at a clock
+/// and issued at another.
+#[derive(Clone, Copy, PartialEq)]
+enum P { Unknown, Due(i32, i32) }
 
 /// The timetable of a block: when each pair issues, from the entry on.
 struct Times {
@@ -197,15 +207,19 @@ struct Times {
     /// The pair that waits for a division from before the block. If that is
     /// still under way, all that follows moves by a time only known then.
     fence: Option<usize>,
+    /// When the first EFU operation issues: a P result from before the block
+    /// must not hold it up then.
+    elementary: Option<i32>,
 }
 
 /// The pairs from the first on that have a swift form, and their times.
 fn timetable(pairs: &[MicroPair]) -> Times {
     let mut written = [None::<i32>; 128];
-    let mut t = Times { issue: Vec::new(), mac: Vec::new(), early: Vec::new(), fence: None };
+    let mut t = Times { issue: Vec::new(), mac: Vec::new(), early: Vec::new(), fence: None, elementary: None };
     // The clock of the pair at the fence, once past it.
     let mut fence = i32::MIN;
     let mut q = Q::Unknown;
+    let mut p = P::Unknown;
     let mut flags: Vec<(usize, i32)> = Vec::new();
     for (n, pair) in pairs.iter().enumerate() {
         let (up, lo, ..) = pair.pipes();
@@ -221,6 +235,18 @@ fn timetable(pairs: &[MicroPair]) -> Times {
         let moved = |w: i32| w < fence && w + 4 > first;
         if pair.read_lanes().any(|l| written[l as usize].is_some_and(moved))
             || matches!(lo, Lower::Fm { .. }) && flags.iter().any(|f| moved(f.1)) { break; }
+        // The same for a P result; one from before the block that WAITP
+        // waits for could take any time. MFP takes what has landed.
+        let elementary = match (lo, p) {
+            (Lower::Efu { .. }, P::Due(due, from)) => Some((due - 1, from)),
+            (Lower::Waitp, P::Due(due, from)) => Some((due, from)),
+            (Lower::Waitp, P::Unknown) => break,
+            _ => None,
+        };
+        if let Some((until, from)) = elementary {
+            if from < fence && until > first { break; }
+            at = at.max(until);
+        }
         let early = t.early.len();
         for lane in pair.read_lanes().filter(|&l| written[l as usize].is_none()) {
             if at < 3 && !t.early.iter().any(|e| e.0 == lane / 4 && e.1 >> (lane & 3) & 1 != 0) {
@@ -238,6 +264,10 @@ fn timetable(pairs: &[MicroPair]) -> Times {
             q = Q::Landed;
         }
         match lo {
+            Lower::Efu { op, .. } => {
+                if p == P::Unknown { t.elementary = Some(at); }
+                p = P::Due(at + op.latency() as i32, at);
+            }
             Lower::Div { .. } => q = Q::Due(at + aruanps2_vu::DIV_LATENCY as i32),
             Lower::Sqrt { .. } => q = Q::Due(at + aruanps2_vu::SQRT_LATENCY as i32),
             Lower::Rsqrt { .. } => q = Q::Due(at + aruanps2_vu::RSQRT_LATENCY as i32),
@@ -389,9 +419,12 @@ impl Emit<'_> {
 
     fn constant(&mut self, field: usize) -> Rm { Rm::B { base: R11, disp: field as i32 } }
 
-    /// K register of these lanes, 0 for all four.
+    /// Mask of these lanes: a K register on AVX-512, the lane bits on AVX2.
+    /// 0 for all four.
     fn k(&self, lanes: u8) -> u8 {
-        if lanes == 15 { 0 } else { self.masks.iter().position(|&m| m == lanes).expect("a lane mask") as u8 + 1 }
+        if lanes == 15 { 0 }
+        else if encode::avx512() { self.masks.iter().position(|&m| m == lanes).expect("a lane mask") as u8 + 1 }
+        else { lanes }
     }
 
     /// Brings R9 to the clock `at`.
@@ -403,8 +436,8 @@ impl Emit<'_> {
 
     fn free(&mut self) -> u8 {
         self.tick += 1;
-        let pick = (FIRST..=LAST).find(|&h| self.owner[h as usize].is_none()).unwrap_or_else(|| {
-            (FIRST..=LAST).filter(|&h| self.pinned >> h & 1 == 0)
+        let pick = (FIRST..=last()).find(|&h| self.owner[h as usize].is_none()).unwrap_or_else(|| {
+            (FIRST..=last()).filter(|&h| self.pinned >> h & 1 == 0)
                 .min_by_key(|&h| (self.dirty >> self.owner[h as usize].unwrap() & 1, self.used[h as usize])).expect("a host register")
         });
         if let Some(old) = self.owner[pick as usize].take() {
@@ -495,6 +528,45 @@ impl Emit<'_> {
         if wait || self.q != Q::Unknown { self.q = Q::Landed; }
     }
 
+    /// Lands the P results due at `at`.
+    fn land_p(&mut self, at: i32) {
+        let (due, val, live) = (Vu::P_DUE_OFFSET as i32, Vu::P_VAL_OFFSET as i32, Vu::P_LIVE_OFFSET as i32);
+        let p = offset_of!(Vu, p) as i32;
+        self.reach(at);
+        dynasm!(self.a; again:; cmp DWORD [rbx + live], 0; je >none; cmp [rbx + due], r9; ja >none
+            ; mov eax, [rbx + val]; mov [rbx + p], eax
+            ; movups xmm0, [rbx + due + 16]; movups [rbx + due], xmm0; mov DWORD [rbx + live + 16], 0; jmp <again; none:);
+    }
+
+    /// ESADD / ERSADD / ELENG. The host does the sums, the root and the
+    /// quotient as the unit does; what it does not shows in MXCSR or as
+    /// exponent 255.
+    fn elementary(&mut self, op: Efu, fs: u8, at: i32) {
+        let (due, val, live) = (Vu::P_DUE_OFFSET as i32, Vu::P_VAL_OFFSET as i32, Vu::P_LIVE_OFFSET as i32);
+        self.land_p(at);
+        if self.dirty >> fs & 1 == 0 {
+            let from = place(fs);
+            dynasm!(self.a; vmovss xmm0, [rbp + from]; vmovss xmm1, [rbp + from + 4]; vmovss xmm2, [rbp + from + 8]);
+        } else {
+            let h = self.read(fs);
+            self.put(STORE, h, 0, Rm::M { base: RSP, index: None, disp: COPY }, With::default());
+            dynasm!(self.a; vmovss xmm0, [rsp + COPY]; vmovss xmm1, [rsp + COPY + 4]; vmovss xmm2, [rsp + COPY + 8]);
+        }
+        dynasm!(self.a; vmulss xmm0, xmm0, xmm0; vmulss xmm1, xmm1, xmm1; vaddss xmm0, xmm0, xmm1
+            ; vmulss xmm2, xmm2, xmm2; vaddss xmm0, xmm0, xmm2);
+        match op {
+            Efu::Eleng => dynasm!(self.a; vsqrtss xmm0, xmm0, xmm0),
+            Efu::Ersadd => dynasm!(self.a; mov eax, 0x3f80_0000; movd xmm1, eax; vdivss xmm0, xmm1, xmm0),
+            _ => {}
+        }
+        let (bad, latency) = (self.bad(), op.latency() as i32);
+        // Behind the one still in flight, if there is one.
+        dynasm!(self.a; movd eax, xmm0; mov ecx, eax; shr ecx, 23; cmp cl, 255u8 as i8; je =>bad
+            ; xor ecx, ecx; cmp DWORD [rbx + live], 0; setne cl; shl ecx, 4
+            ; mov [rbx + rcx + val], eax; lea rax, [r9 + latency]; mov [rbx + rcx + due], rax
+            ; mov DWORD [rbx + rcx + live], 1);
+    }
+
     /// DIV / SQRT / RSQRT of ordinary numbers: see [`native::quotient`].
     /// Zeros go through [`Emit::zeros`].
     fn quotient(&mut self, op: Quotient, num: Option<(u8, u8)>, den: (u8, u8), at: i32) {
@@ -522,11 +594,13 @@ impl Emit<'_> {
             aruanps2_vu::RSQRT_LATENCY
         } else if op == Quotient::Div {
             dynasm!(self.a; movd xmm1, eax; movd xmm2, edx; mov WORD [rbx + bits], 0);
-            self.a.extend([0x62u8, 0xf1, 0x76, 0x78, 0x5e, 0xca]); // vdivss xmm1,xmm1,xmm2,{rz-sae}
+            if encode::avx512() { self.a.extend([0x62u8, 0xf1, 0x76, 0x78, 0x5e, 0xca]); } // vdivss xmm1,xmm1,xmm2,{rz-sae}
+            else { dynasm!(self.a; vdivss xmm1, xmm1, xmm2); }
             aruanps2_vu::DIV_LATENCY
         } else {
             dynasm!(self.a; mov ecx, edx; shr ecx, 31; shl ecx, 4; mov [rbx + bits], cx; and edx, 0x7fff_ffff; movd xmm2, edx);
-            self.a.extend([0x62u8, 0xf1, 0x76, 0x78, 0x51, 0xca]); // vsqrtss xmm1,xmm1,xmm2,{rz-sae}
+            if encode::avx512() { self.a.extend([0x62u8, 0xf1, 0x76, 0x78, 0x51, 0xca]); } // vsqrtss xmm1,xmm1,xmm2,{rz-sae}
+            else { dynasm!(self.a; vsqrtss xmm1, xmm1, xmm2); }
             aruanps2_vu::SQRT_LATENCY
         } as i32;
         dynasm!(self.a; movd eax, xmm1; mov ecx, eax; and ecx, 0x7fff_ffff
@@ -675,15 +749,15 @@ impl Emit<'_> {
                 if n != 0 {
                     let scale = self.constant(offset_of!(Constants, up) + 4 * scale(n));
                     let Rm::B { base, disp } = scale else { unreachable!() };
-                    self.put(SPREAD, WIDE + 1, 0, Rm::M { base, index: None, disp }, With::default());
-                    self.put(MUL, WIDE + 1, x, Rm::R(WIDE + 1), With { len: 2, ..With::default() });
-                    x = WIDE + 1;
+                    self.put(SPREAD, wide() + 1, 0, Rm::M { base, index: None, disp }, With::default());
+                    self.put(MUL, wide() + 1, x, Rm::R(wide() + 1), With { len: 2, ..With::default() });
+                    x = wide() + 1;
                 }
-                self.put(TO_INT, WIDE, 0, Rm::R(x), With { len: 2, ..With::default() });
+                self.put(TO_INT, wide(), 0, Rm::R(x), With { len: 2, ..With::default() });
                 let source = if n != 0 { self.read(fs) } else { x };
-                self.put(AND_NOT_D, WIDE + 1, source, Rm::R(WIDE), With::default());
-                self.put(SHIFT_D, 4, WIDE + 1, Rm::R(WIDE + 1), imm(31));
-                self.put(ADD_D, to, WIDE, Rm::R(WIDE + 1), super::encode::lanes(self.k(lanes)));
+                self.put(AND_NOT_D, wide() + 1, source, Rm::R(wide()), With::default());
+                self.put(SHIFT_D, 4, wide() + 1, Rm::R(wide() + 1), imm(31));
+                self.put(ADD_D, to, wide(), Rm::R(wide() + 1), super::encode::lanes(self.k(lanes)));
             },
             Upper::Clip { fs, ft } => {
                 // Sign and magnitude: x > |w|, and -x > |w|, as integers. No
@@ -753,6 +827,17 @@ impl Emit<'_> {
             }
             Rm::M { .. } => unreachable!(),
         };
+        if !encode::avx512() {
+            // Only two negative inputs reverse signed order. The sign
+            // bit of the signed maximum selects exactly those lanes.
+            self.put(MAX_D, 0, x, Rm::R(y), With::default());
+            self.put(MIN_D, 2, x, Rm::R(y), With::default());
+            let (normal, reversed) = if max { (0, 2) } else { (2, 0) };
+            let dst = self.write(to, lanes);
+            // VBLENDVPS takes the mask register (XMM0) in imm[7:4].
+            self.put(SELECT, dst, normal, Rm::R(reversed), With { k, ..imm(0) });
+            return;
+        }
         self.put(SHIFT_D, 4, 0, Rm::R(x), imm(31));
         self.put(LOGIC, 0, x, magnitude, imm(KEY));
         self.put(SHIFT_D, 4, 2, Rm::R(y), imm(31));
@@ -782,8 +867,13 @@ impl Emit<'_> {
                 if lanes != 0 {
                     self.keep();
                     let h = self.read(fs);
-                    if lanes == 15 { self.put(STORE, h, 0, DATA, With::default()); }
-                    else { self.put(STORE, h, 0, DATA, super::encode::lanes(self.k(lanes))); }
+                    if lanes != 15 && !encode::avx512() {
+                        // keep() already loaded the old quadword into XMM0.
+                        self.put(BLEND_D, 0, 0, Rm::R(h), imm(lanes));
+                        self.put(STORE, 0, 0, DATA, With::default());
+                    } else {
+                        self.put(STORE, h, 0, DATA, super::encode::lanes(self.k(lanes)));
+                    }
                 }
                 if it != 0 && by != 0 { self.step(it, by); }
             }
@@ -804,6 +894,8 @@ impl Emit<'_> {
             Lower::Div { fs, fsf, ft, ftf } => self.quotient(Quotient::Div, Some((fs, fsf)), (ft, ftf), at),
             Lower::Sqrt { ft, ftf } => self.quotient(Quotient::Sqrt, None, (ft, ftf), at),
             Lower::Rsqrt { fs, fsf, ft, ftf } => self.quotient(Quotient::Rsqrt, Some((fs, fsf)), (ft, ftf), at),
+            Lower::Efu { op, fs, .. } => self.elementary(op, fs, at),
+            Lower::Mfp { .. } | Lower::Waitp => self.land_p(at),
             Lower::Fm { op, it, is } if it != 0 => {
                 let from = self.flow.times.mac[n].expect("a landed MAC result");
                 let (r, lanes) = self.flow.sums[from].unwrap();
@@ -852,8 +944,12 @@ impl Emit<'_> {
             }
             Lower::Move { fs, .. } | Lower::Mr32 { fs, .. } if lower_write(lo).is_some() && upper_write(up).is_some_and(|w| w.0 == fs) => {
                 let h = self.read(fs);
-                self.put(MOVE, WIDE, 0, Rm::R(h), With::default());
-                return Some(WIDE);
+                if encode::avx512() {
+                    self.put(MOVE, wide(), 0, Rm::R(h), With::default());
+                    return Some(wide());
+                }
+                self.put(STORE, h, 0, Rm::M { base: RSP, index: None, disp: COPY }, With::default());
+                return Some(0);
             }
             _ => {}
         }
@@ -884,7 +980,14 @@ impl Emit<'_> {
                 if is != 0 && by != 0 { self.step(is, by); }
             }
             Lower::Move { fs, .. } | Lower::Mr32 { fs, .. } => if let Some((r, m)) = target {
-                let from = copy.unwrap_or_else(|| self.read(fs));
+                let from = match copy {
+                    Some(c) if encode::avx512() => c,
+                    Some(_) => {
+                        self.put(LOAD, 0, 0, Rm::M { base: RSP, index: None, disp: COPY }, With::default());
+                        0
+                    }
+                    None => self.read(fs),
+                };
                 let h = self.write(r, m);
                 let k = self.k(m);
                 if matches!(lo, Lower::Mr32 { .. }) { self.put(PERMUTE, h, 0, Rm::R(from), With { k, imm: Some(0x39), ..With::default() }); }
@@ -893,6 +996,12 @@ impl Emit<'_> {
             Lower::Mfir { is, .. } => if let Some((r, m)) = target {
                 let from = 2 * is as i32;
                 dynasm!(self.a; movsx eax, WORD [rbp + from]);
+                let h = self.write(r, m);
+                self.put(SPREAD_GPR, h, 0, Rm::R(0), super::encode::lanes(self.k(m)));
+            },
+            Lower::Mfp { .. } => if let Some((r, m)) = target {
+                let p = offset_of!(Vu, p) as i32;
+                dynasm!(self.a; mov eax, [rbx + p]);
                 let h = self.write(r, m);
                 self.put(SPREAD_GPR, h, 0, Rm::R(0), super::encode::lanes(self.k(m)));
             },
@@ -1038,7 +1147,7 @@ impl Emit<'_> {
                 else { dynasm!(self.a; lea rax, [r9 + ahead]); }
             }
             let slot = Vu::READY_OFFSET as i32 + 32 * r as i32;
-            if lanes == 15 {
+            if lanes == 15 && encode::avx512() {
                 self.put(SPREAD_GPR_Q, WIDE, 0, Rm::R(0), With { len: 1, ..With::default() });
                 self.put(STORE_Q, WIDE, 0, Rm::M { base: RBX, index: None, disp: slot }, With { len: 1, ..With::default() });
             } else {
@@ -1089,6 +1198,9 @@ fn kept(pairs: &[MicroPair]) -> Vec<i32> {
     let mut v = Vec::new();
     if q { v.extend([offset_of!(Vu, q) as i32, offset_of!(Vu, status) as i32, Vu::Q_DUE_OFFSET as i32]); }
     if clips { v.extend([CLIP_ISSUED, CLIP_JUDGED]); }
+    if pairs.iter().any(|p| matches!(p.pipes().1, Lower::Efu { .. } | Lower::Mfp { .. } | Lower::Waitp)) {
+        v.extend([offset_of!(Vu, p) as i32, Vu::P_DUE_OFFSET as i32, Vu::P_DUE_OFFSET as i32 + 16]);
+    }
     v
 }
 
@@ -1110,7 +1222,7 @@ pub(super) fn emit(a: &mut Assembler, pairs: &[MicroPair], pc: usize, touch: boo
     // landed. By then its register may have moved on.
     let stash = (0..count).map(|n| flow.sums[n].is_some() && (n..count).any(|e|
         times.mac[e] == Some(n) && !flow.intact(n, e - 1) || leaves[e] && !flow.landed(n, e) && !flow.intact(n, e))).collect();
-    let any = flow.sums.iter().any(|s| s.is_some());
+    let any = times.elementary.is_some() || flow.sums.iter().any(|s| s.is_some());
 
     let mut early: Vec<(u8, u8, i32)> = Vec::new();
     for &(r, m, at) in &times.early {
@@ -1120,17 +1232,19 @@ pub(super) fn emit(a: &mut Assembler, pairs: &[MicroPair], pc: usize, touch: boo
     early.sort_by_key(|e| e.2);
 
     let mut masks: Vec<u8> = Vec::new();
-    let mut need = |m: u8| if m != 0 && m != 15 && !masks.contains(&m) { masks.push(m); };
-    for p in pairs {
-        let (up, lo, ..) = p.pipes();
-        let over = upper_write(up);
-        if let Some((_, _, m)) = arithmetic(up) { need(m); }
-        if let Some((_, m)) = over { need(m); }
-        if let Some((r, m)) = lower_write(lo) { need(match over { Some((u, o)) if u == r => m & !o, _ => m }); }
-        if let Lower::Sq { dest, .. } | Lower::Sqi { dest, .. } | Lower::Sqd { dest, .. } = lo { need(lane_mask(dest)); }
+    if encode::avx512() {
+        let mut need = |m: u8| if m != 0 && m != 15 && !masks.contains(&m) { masks.push(m); };
+        for p in pairs {
+            let (up, lo, ..) = p.pipes();
+            let over = upper_write(up);
+            if let Some((_, _, m)) = arithmetic(up) { need(m); }
+            if let Some((_, m)) = over { need(m); }
+            if let Some((r, m)) = lower_write(lo) { need(match over { Some((u, o)) if u == r => m & !o, _ => m }); }
+            if let Lower::Sq { dest, .. } | Lower::Sqi { dest, .. } | Lower::Sqd { dest, .. } = lo { need(lane_mask(dest)); }
+        }
+        // Few blocks use more K registers. They keep the other forms.
+        if masks.len() > 6 { return; }
     }
-    // Few blocks use more; they keep the other forms.
-    if masks.len() > 6 { return; }
 
     let sticky = offset_of!(Vu, status) as i32;
     let length = last(count - 1) + 1 + if times.fence.is_some() { aruanps2_vu::RSQRT_LATENCY as i32 } else { 0 };
@@ -1139,50 +1253,83 @@ pub(super) fn emit(a: &mut Assembler, pairs: &[MicroPair], pc: usize, touch: boo
     if pairs.iter().any(|p| matches!(p.pipes().1, Lower::Fc { .. } | Lower::Fcget { .. })) {
         dynasm!(a; cmp DWORD [rbx + CLIP_KNOWN], 0; je =>exact);
     }
+    if let Some(at) = times.elementary {
+        // The next EFU operation may issue a cycle before P lands.
+        let (due, live) = (Vu::P_DUE_OFFSET as i32, Vu::P_LIVE_OFFSET as i32);
+        dynasm!(a; lea rax, [r9 + at + 1]);
+        for slot in [0, 16] { dynasm!(a; cmp DWORD [rbx + live + slot], 0; je >idle; cmp [rbx + due + slot], rax; ja =>exact); }
+        dynasm!(a; idle:);
+    }
     // Operands read in cycle n have to be ready by then: gather the clocks,
     // each less its n (plus the highest n).
-    let wide = |k: u8| With { k, len: 1, ..With::default() };
+    let wide_k = |k: u8| With { k, len: 1, ..With::default() };
     if !early.is_empty() {
-        let (mut at, mut minus_one) = (early[0].2, false);
-        for (i, &(r, m, t)) in early.iter().enumerate() {
-            let slot = Rm::M { base: RBX, index: None, disp: Vu::READY_OFFSET as i32 + 32 * r as i32 };
-            let mut k = 0;
-            if m != 15 {
-                k = MASK;
-                dynasm!(a; mov eax, m as i32);
-                a.extend([0xc5u8, 0xf9, 0x92, 0xf8]); // kmovb k7,eax
+        if encode::avx512() {
+            let ready = a.new_dynamic_label();
+            let (mut at, mut minus_one) = (early[0].2, false);
+            for (i, &(r, m, t)) in early.iter().enumerate() {
+                let slot = Rm::M { base: RBX, index: None, disp: Vu::READY_OFFSET as i32 + 32 * r as i32 };
+                let mut k = 0;
+                if m != 15 {
+                    k = MASK;
+                    dynasm!(a; mov eax, m as i32);
+                    a.extend([0xc5u8, 0xf9, 0x92, 0xf8]); // kmovb k7,eax
+                }
+                if i == 0 { put(a, LOAD_Q, WIDE, 0, slot, With { clear: k != 0, ..wide_k(k) }); continue; }
+                if t != at && !std::mem::replace(&mut minus_one, true) {
+                    put(a, LOGIC, WIDE + 1, WIDE + 1, Rm::R(WIDE + 1), With { imm: Some(255), ..wide_k(0) });
+                }
+                for _ in at..t { put(a, SUB_Q, WIDE, WIDE, Rm::R(WIDE + 1), wide_k(0)); }
+                at = t;
+                put(a, MAX_Q, WIDE, WIDE, slot, wide_k(k));
             }
-            if i == 0 { put(a, LOAD_Q, WIDE, 0, slot, With { clear: k != 0, ..wide(k) }); continue; }
-            if t != at && !std::mem::replace(&mut minus_one, true) {
-                put(a, LOGIC, WIDE + 1, WIDE + 1, Rm::R(WIDE + 1), With { imm: Some(255), ..wide(0) });
+            let late = |a: &mut Assembler| {
+                dynasm!(a; lea rax, [r9 + at]);
+                put(a, SPREAD_GPR_Q, WIDE + 1, 0, Rm::R(0), wide_k(0));
+                put(a, COMPARE_Q, MASK, WIDE, Rm::R(WIDE + 1), With { imm: Some(6), ..wide_k(0) });
+                a.extend([0xc5u8, 0xf9, 0x98, 0xff]); // kortestb k7,k7
+            };
+            late(a);
+            if early[0].2 > 0 {
+                dynasm!(a; jnz =>exact);
+            } else {
+                // The unit stands still until the first pair has its operands,
+                // so all of the block moves. What is late even then would stall
+                // a pair further down.
+                dynasm!(a; jz =>ready; mov r8, r9);
+                for &(r, m, _) in early.iter().take_while(|e| e.2 == 0) {
+                    for l in (0..4).filter(|l| m >> l & 1 != 0) {
+                        dynasm!(a; mov rax, [rbx + Vu::READY_OFFSET as i32 + 32 * r as i32 + 8 * l]; cmp rax, r9; cmova r9, rax);
+                    }
+                }
+                dynasm!(a; lea rax, [r9 + length]; cmp rax, rdi; ja >stay);
+                late(a);
+                dynasm!(a; jz =>ready; stay: ; mov r9, r8; jmp =>exact; =>ready);
             }
-            for _ in at..t { put(a, SUB_Q, WIDE, WIDE, Rm::R(WIDE + 1), wide(0)); }
-            at = t;
-            put(a, MAX_Q, WIDE, WIDE, slot, wide(k));
-        }
-        let ready = a.new_dynamic_label();
-        let late = |a: &mut Assembler| {
-            dynasm!(a; lea rax, [r9 + at]);
-            put(a, SPREAD_GPR_Q, WIDE + 1, 0, Rm::R(0), wide(0));
-            put(a, COMPARE_Q, MASK, WIDE, Rm::R(WIDE + 1), With { imm: Some(6), ..wide(0) });
-            a.extend([0xc5u8, 0xf9, 0x98, 0xff]); // kortestb k7,k7
-        };
-        late(a);
-        if early[0].2 > 0 {
-            dynasm!(a; jnz =>exact);
         } else {
-            // The unit stands still until the first pair has its operands,
-            // so all of the block moves. What is late even then would stall
-            // a pair further down.
-            dynasm!(a; jz =>ready; mov r8, r9);
-            for &(r, m, _) in early.iter().take_while(|e| e.2 == 0) {
+            // Only stalls on the first pair move the whole timetable.
+            // Derive that start in R8, leaving R9 untouched on every exit
+            // to the exact translation. Later pairs can share one deadline
+            // per cycle, with a single memory compare per incoming lane.
+            dynasm!(a; mov r8, r9);
+            let mut cycle = 0;
+            for &(r, m, t) in &early {
+                if t != cycle {
+                    dynasm!(a; lea rax, [r8 + t]);
+                    cycle = t;
+                }
                 for l in (0..4).filter(|l| m >> l & 1 != 0) {
-                    dynasm!(a; mov rax, [rbx + Vu::READY_OFFSET as i32 + 32 * r as i32 + 8 * l]; cmp rax, r9; cmova r9, rax);
+                    let slot = Vu::READY_OFFSET as i32 + 32 * r as i32 + 8 * l;
+                    if t == 0 {
+                        dynasm!(a; mov rcx, [rbx + slot]; cmp rcx, r8; cmova r8, rcx);
+                    } else {
+                        dynasm!(a; cmp rax, [rbx + slot]; jb =>exact);
+                    }
                 }
             }
-            dynasm!(a; lea rax, [r9 + length]; cmp rax, rdi; ja >stay);
-            late(a);
-            dynasm!(a; jz =>ready; stay: ; mov r9, r8; jmp =>exact; =>ready);
+            if early[0].2 == 0 {
+                dynasm!(a; lea rax, [r8 + length]; cmp rax, rdi; ja =>exact; mov r9, r8);
+            }
         }
     }
     // What `undo` needs.
@@ -1198,9 +1345,11 @@ pub(super) fn emit(a: &mut Assembler, pairs: &[MicroPair], pc: usize, touch: boo
     let constants = &CONSTANTS as *const Constants as i64;
     dynasm!(a; mov r11, QWORD constants; mov r10, [rsp + 32]);
     if touch { dynasm!(a; mov r15, [rbx + Vu::TOUCH_OFFSET as i32]); }
-    for (i, &m) in masks.iter().enumerate() {
-        // kmovb k(i+1), [r11 + masks + m]
-        a.extend([0xc4u8, 0xc1, 0x79, 0x90, 0x43 | (i as u8 + 1) << 3, offset_of!(Constants, masks) as u8 + m]);
+    if encode::avx512() {
+        for (i, &m) in masks.iter().enumerate() {
+            // kmovb k(i+1), [r11 + masks + m]
+            a.extend([0xc4u8, 0xc1, 0x79, 0x90, 0x43 | (i as u8 + 1) << 3, offset_of!(Constants, masks) as u8 + m]);
+        }
     }
     if any { put(a, XOR, SEEN, SEEN, Rm::R(SEEN), With::default()); }
 
@@ -1269,6 +1418,7 @@ pub(super) fn emit(a: &mut Assembler, pairs: &[MicroPair], pc: usize, touch: boo
     }
     for (i, &at) in ranges.iter().enumerate().rev() { dynasm!(a; movups xmm0, [rsp + SCALARS + 16 * i as i32]; movups [rbx + at], xmm0); }
     let bails = 8 * (BAILS + pc) as i32;
-    dynasm!(a; mov r9, [rsp + START]; ldmxcsr [rsp + FAST]
-        ; mov rdx, [rsp + table]; inc DWORD [rdx + bails]; inc DWORD [rdx + 16 * BAILS as i32]; jmp =>exact);
+    dynasm!(a; mov r9, [rsp + START]; vldmxcsr [rsp + FpMode::ACTIVE]
+        ; mov rdx, [rsp + table]; inc DWORD [rdx + bails]; inc DWORD [rdx + 16 * BAILS as i32]);
+    dynasm!(a; jmp =>exact);
 }

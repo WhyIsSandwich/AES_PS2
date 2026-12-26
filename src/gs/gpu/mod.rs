@@ -41,14 +41,21 @@ mod record;
 mod tests;
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use super::swizzle::{MEM_SIZE, PAGE4, PAGE8, PAGE16, PAGE16S, PAGE32};
 use super::tex::ClutBuf;
 use super::{Gs, GsEvent};
 pub use present::{Crtc, Deinterlace, Pic, Post, PresentOpts};
 use record::{Kernel, Recorder};
+
+fn gpu_progress(args: std::fmt::Arguments<'_>) {
+    eprintln!("{args}");
+    let _ = std::io::stderr().flush();
+}
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -198,6 +205,7 @@ impl Core {
         }))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
         let info = adapter.get_info();
+        gpu_progress(format_args!("gpu: adapter {} ({:?})", info.name, info.backend));
         if info.device_type == wgpu::DeviceType::Cpu
             && std::env::var_os("AES_PS2_GPU_ALLOW_CPU").is_none()
         {
@@ -229,6 +237,7 @@ impl Core {
             ..Default::default()
         }))
         .map_err(|e| format!("GPU device: {e}"))?;
+        gpu_progress(format_args!("gpu: device ready"));
         let error: Arc<Mutex<Option<String>>> = Arc::default();
         let e2 = error.clone();
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
@@ -325,16 +334,25 @@ impl Core {
             source: wgpu::ShaderSource::Wgsl(PRESENT_SRC.into()),
         });
         let make = |layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, e: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            gpu_progress(format_args!("gpu: kernel {e}"));
+            let started = Instant::now();
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(e),
                 layout: Some(layout),
                 module,
                 entry_point: Some(e),
                 compilation_options: Default::default(),
                 cache: cache.as_ref(),
-            })
+            });
+            gpu_progress(format_args!(
+                "gpu: kernel {e} {:.1}s",
+                started.elapsed().as_secs_f32()
+            ));
+            pipeline
         };
         let triangles = || hardware.then(|| {
+            gpu_progress(format_args!("gpu: kernel triangles"));
+            let started = Instant::now();
             let format = wgpu::TextureFormat::R8Unorm;
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("GS independent triangles"), layout: Some(&draw_layout),
@@ -358,10 +376,19 @@ impl Core {
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
                 format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
             }).create_view(&Default::default());
+            gpu_progress(format_args!(
+                "gpu: kernel triangles {:.1}s",
+                started.elapsed().as_secs_f32()
+            ));
             (pipeline, view)
         });
         // The driver compiles a kernel on the thread that asks for it, and
         // the drawing kernels take seconds each: ask from one thread each.
+        gpu_progress(format_args!(
+            "gpu: compiling kernels ({}, {}); first launch can take a while",
+            if native_math { "native math" } else { "integer math" },
+            if hardware { "hardware triangles" } else { "compute only" },
+        ));
         let (draw, present) = ((&draw_layout, &draw_module), (&present_layout, &present_module));
         let (triangles, [k_rect, k_draw, k_broad, k_effect, k_clut, k_upload, k_copy, k_expand,
             k_pcrtc, k_deint, k_resample, k_post]) = std::thread::scope(|s| {
@@ -385,6 +412,10 @@ impl Core {
         queue.write_buffer(&tabs, 0, bytes(&tabs_data));
         queue.submit([]);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        gpu_progress(format_args!(
+            "gpu: kernels compiled in {:.1}s",
+            t0.elapsed().as_secs_f32()
+        ));
         if let (Some(c), Some(p)) = (&cache, &cache_path)
             && let Some(data) = c.get_data()
         {

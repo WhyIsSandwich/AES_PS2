@@ -2,6 +2,9 @@
 //! current machine. Links live only as long as their executable slab lease.
 use super::*;
 
+// Permit real firmware code in the two pages reserved for HLE hooks.
+pub(super) const FIRMWARE: u32 = 1 << 12;
+
 type Asm = VecAssembler<X64Relocation>;
 pub(super) type Run = unsafe extern "win64" fn(*mut u128,*const Entry,*const usize,u32,u32,u32,*const std::sync::atomic::AtomicU64,*mut [u32;4],*const Banks,usize) -> u64;
 
@@ -20,6 +23,15 @@ pub(super) struct Banks {
     pub vif:*const u32,
     pub gif:*const u32,
     pub tag:*const u32,
+    /// toIPU QWC. DMA does not retire during a native chain, so the live
+    /// field stays stable until the next pump, including past a slice.
+    pub ipu_to_qwc:*const u32,
+    /// IPU_CTRL and IPU_BP. Conversion does not run during a chain, and a
+    /// device store leaves before it takes effect. Filled on the first
+    /// aligned read of that register in this chain.
+    pub ipu_ctrl: std::cell::Cell<u32>,
+    pub ipu_bp: std::cell::Cell<u32>,
+    pub ipu_ready: std::cell::Cell<u8>,
     /// The bus, for device reads sampled at block entry (`sample_device`):
     /// the caller does not touch it while the chain runs.
     pub bus:*mut Bus,
@@ -98,6 +110,9 @@ pub(super) extern "win64" fn special(banks:&Banks, va:u32, mode:u32)->*mut u8 {
         0x10009000 if span<=4 =>banks.vif,
         0x1000a000 if span<=4 =>banks.gif,
         0x1000a030 if span<=4 =>banks.tag,
+        0x1000_b420 if span<=4 =>banks.ipu_to_qwc,
+        0x1000_2010 if span<=4 && !banks.crossing => ipu_bank(banks, 1),
+        0x1000_2020 if span<=4 && !banks.crossing => ipu_bank(banks, 2),
         _=>{
             if banks.crossing && !stable_past_slice(pa) { reject!(Device); }
             // SAFETY: the caller lent the bus and the slots for this call.
@@ -107,6 +122,19 @@ pub(super) extern "win64" fn special(banks:&Banks, va:u32, mode:u32)->*mut u8 {
         }
     };
     word.cast_mut().cast()
+}
+
+/// IPU_CTRL (`index` 1) or IPU_BP (`index` 2) for this chain.
+fn ipu_bank(banks: &Banks, index: u32) -> *const u32 {
+    let bit = if index == 2 { 2 } else { 1 };
+    let cell = if index == 2 { &banks.ipu_bp } else { &banks.ipu_ctrl };
+    if banks.ipu_ready.get() & bit == 0 {
+        // SAFETY: the chain driver lent the bus until it returns.
+        let bus = unsafe { &*banks.bus };
+        cell.set(bus.ipu.read(index) as u32);
+        banks.ipu_ready.set(banks.ipu_ready.get() | bit);
+    }
+    cell.as_ptr().cast_const()
 }
 
 /// The block owns the macro code for as long as its link is reachable.
@@ -260,7 +288,7 @@ pub(super) struct Link<'a> {
     pub repeat:bool,
     pub loop_base:Option<(usize,u32)>,
     pub macros:Option<&'a Macros>,
-    pub hilo:Option<(u32,usize,u64)>,
+    pub hilo:Option<(u32,usize,u64,bool)>,
     pub read_only:bool,
     pub uses:Option<(&'a [u8;32],u32)>,
     pub divider:Option<u32>,
@@ -290,7 +318,7 @@ pub(super) fn emit(&self,a:&mut Asm)->Option<usize> {
 /// holds the operands as the body expects them.
 pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
     let Self { pc,at,count,access,split,fpu,cop0,vector,loop_base,macros,hilo,uses,divider,cop2,.. }=*self;
-    let ok=|p:u32| p&3==0 && p&0xffff_e000!=0x8000_0000
+    let ok=|p:u32| p&3==0
         && (p>>30!=2 || (p&0x1fff_ffff)<RAM_WINDOW_END);
     if !ok(pc) || split.is_some_and(|(_,p)| !ok(p)) || at.iter().any(|&pa| pa>=RAM_WINDOW_END) { return None; }
     let miss=a.new_dynamic_label();
@@ -298,6 +326,12 @@ pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
     // the precise deadline, even when only part of the run will fit.
     let required = count + i32::from(macros.is_some());
     dynasm!(a;cmp edi,required;jb >budget_exit);
+    // Cached code can outlive a change of kernel. Check each linked entry
+    // before it can execute either part of a joined block.
+    let hook = |p: u32| p & 0xffff_e000 == 0x8000_0000;
+    if hook(pc) || split.is_some_and(|(_, p)| hook(p)) {
+        dynasm!(a;test ebp,FIRMWARE as i32;jz =>miss);
+    }
     if macros.is_some() || cop2.is_some() {
         // Bit 11 requires CU2, idle VU0 and an unextended scheduler slice.
         dynasm!(a;test ebp,2048;jz =>miss);
@@ -350,7 +384,7 @@ pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
         }
     }
     if access.len()>1 {dynasm!(a;lea r8,[rsp+8]);}
-    if let Some((at,pipe,latency)) = hilo {
+    if let Some((at,pipe,latency,move_to)) = hilo {
         // Mirror reserve_native_hilo. All code and data guards have
         // succeeded. R8 still carries the validated memory operands.
         // On a miss neither the clocks nor the guest budget may change.
@@ -363,7 +397,9 @@ pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
             ;mov rax,[r11+deadline];sub rax,rdi;add rax,at as i32
             ;mov rdx,[r11+clocks];mov r10,[rdx+off];sub r10,rax;jbe >ready
             ;mov r9d,edi;sub r9d,count;cmp r10,r9;ja =>miss
-            ;sub edi,r10d;add DWORD [r11+stalls],r10d;add rax,r10;ready:);
+            ;sub edi,r10d;add DWORD [r11+stalls],r10d;add rax,r10);
+        if move_to { dynasm!(a;mov QWORD [rdx+off],0); }
+        dynasm!(a;ready:);
         if latency != 0 {
             dynasm!(a;add rax,latency as i32;mov [rdx+off],rax);
         }

@@ -342,6 +342,8 @@ impl Gs {
             TRXDIR => {
                 self.regs[r] = data;
                 if let Some(ev) = self.events.as_mut() {
+                    #[cfg(feature = "observe")]
+                    crate::observe::gs_prep(|s| s.transfer += 1);
                     ev.push(GsEvent::Transfer {
                         bitbltbuf: self.regs[BITBLTBUF as usize],
                         trxpos: self.regs[TRXPOS as usize],
@@ -426,6 +428,8 @@ impl Gs {
                 tex::load_clut(&self.mem, &mut self.clut, &t, &tc);
             }
             if let Some(ev) = self.events.as_mut() {
+                #[cfg(feature = "observe")]
+                crate::observe::gs_prep(|s| s.clut_load += 1);
                 ev.push(GsEvent::ClutLoad {
                     tex0: t,
                     texclut: tc,

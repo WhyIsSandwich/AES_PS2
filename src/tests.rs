@@ -495,10 +495,15 @@ fn ipu_intra_macroblock_survives_mid_decode_snapshot() {
 }
 
 fn ipu_fifo_bits(bits: u64, n: u32) -> u128 {
+    ipu_fifo_bits_at(bits, n, 0)
+}
+
+fn ipu_fifo_bits_at(bits: u64, n: u32, start: u32) -> u128 {
     let mut q = 0u128;
     for i in 0..n {
         let bit = ((bits >> (n - 1 - i)) & 1) as u128;
-        q |= bit << (8 * (i / 8) + (7 - i % 8));
+        let pos = start + i;
+        q |= bit << (8 * (pos / 8) + (7 - pos % 8));
     }
     q
 }
@@ -549,6 +554,33 @@ fn ipu_fdec_crosses_a_quadword_and_waits_for_data() {
     b.write128(IPU_IN_FIFO, 0x78_56_34);
     assert_eq!(b.read32(IPU_CMD), 0x1234_5678);
     assert_eq!(b.read32(IPU_CMD + 32) & 127, 120);
+}
+
+/// A stalled intra macroblock must publish how far the decoder got.
+/// Dragon Quest VIII's movie player refills toIPU only when IPU_BP shows
+/// fewer than 32 bits left; leaving BP at the committed cursor deadlocks
+/// FDEC with a partial FIFO.
+#[test]
+fn ipu_stalled_macroblock_advances_the_live_bit_pointer() {
+    let mut p = Ps2::new();
+    // Intra FDEC, Q=1. The 28-bit block is four luma DC0+EOB codes and
+    // two chroma DC0 codes. BCLR 110 leaves 18 bits in the first quadword.
+    let bits = 0b10010_10010_10010_10010_0010_0010u64;
+    p.bus.write32(IPU_CMD, 110);
+    p.bus.write128(IPU_IN_FIFO, ipu_fifo_bits_at(bits >> 10, 18, 110));
+    p.bus.write32(IPU_CMD, 0x2c01_0000);
+    assert_ne!(p.bus.read32(IPU_CMD + 16) >> 31, 0, "FDEC still busy");
+    // The 18 bits finish Y0-Y2 and Y3's DC. Live BP wraps to the next
+    // quadword; the committed cursor would still show bit 110.
+    let bp = p.bus.read32(IPU_CMD + 32);
+    let left = (((bp >> 8) & 0xff) + ((bp >> 16) & 3)) * 128 - (bp & 127);
+    assert!(left < 18, "live remaining bits dropped below the stall size");
+    // Remaining 10 bits of the block, then padding for the FDEC peek.
+    p.bus.write128(IPU_IN_FIFO, ipu_fifo_bits(bits & 0x3ff, 10));
+    for _ in 0..48 {
+        assert_eq!(p.bus.read128(IPU_OUT_FIFO), 0x0080_0080_0080_0080_0080_0080_0080_0080);
+    }
+    assert_eq!(p.bus.read32(IPU_CMD + 16) >> 31, 0);
 }
 
 /// A command can end with fewer than 32 bits left in the IPU (the
@@ -1900,6 +1932,204 @@ fn flusha_does_not_wait_for_masked_path3_data() {
     assert!(g.p3.is_empty() && g.busy(), "and so does a started packet");
 }
 
+/// VIF1 goes on at the very cycle at which the VU1 program it waits for
+/// ends, not at the next multiple of some service interval: one more pair in
+/// a program starts the next one exactly one cycle later.
+#[test]
+fn vif1_goes_on_at_the_end_of_the_vu1_program_it_waits_for() {
+    for (threaded, hle) in [(false, false), (true, false), (false, true), (true, true)] {
+        let last_pair = |pairs: usize| {
+            let mut p = Ps2::new();
+            if hle { p.set_hle(Box::new(crate::hle::NoHle)); }
+            p.set_vu1_thread(threaded);
+            for (i, pair) in p.bus.vu1.micro.chunks_exact_mut(8).take(pairs + 1).enumerate() {
+                let upper = if i + 1 == pairs { NOPU | E_BIT } else { NOPU };
+                pair[..4].copy_from_slice(&NOPL.to_le_bytes());
+                pair[4..].copy_from_slice(&upper.to_le_bytes());
+            }
+            // Two programs, and more behind them than the FIFO holds.
+            let mut q = vec![[vcode(CMD_MSCAL, 0, 0), vcode(CMD_FLUSHE, 0, 0), vcode(CMD_MSCAL, 0, 0), vcode(CMD_FLUSHE, 0, 0)]];
+            q.extend([[0; 4]; 64]);
+            q.push([vcode(CMD_MARK, 0, 0x1234), 0, 0, 0]);
+            for (i, &w) in q.iter().enumerate() { put_qw(&mut p.bus.ram, 0x2_0000 + 16 * i as u32, w); }
+            p.bus.write32(PROG, 0x1000_FFFF); // b .
+            p.bus.write32(PROG + 4, 0);
+            p.ee.jump(0x8000_0000 | PROG);
+            p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+            p.bus.dmac.write(CH_BASE[CH_VIF1] + MADR, 0x2_0000);
+            p.bus.dmac.write(CH_BASE[CH_VIF1] + QWC, q.len() as u32);
+            start(&mut p.bus, CH_VIF1, CHCR_DIR);
+            p.run_cycles(8192);
+            assert_eq!(p.bus.vif1.mark, 0x1234);
+            assert!(!p.bus.vu1.running() && p.bus.vu1_end.is_none());
+            p.save_state();
+            p.bus.vu1.pair_start
+        };
+        let first = last_pair(300);
+        for more in 1..=40 {
+            assert_eq!(last_pair(300 + more as usize), first + 2 * more, "threaded {threaded}, built-in kernel {hle}, {more} more");
+        }
+    }
+}
+
+/// A packet VU1 kicks while it holds VIF1 reaches the GS at the clock of its
+/// XGKICK, however far VU1 ran on by itself: a polling EE sees its FINISH
+/// neither early nor at some later service point, nor the packet queued.
+#[test]
+fn a_packet_kicked_while_vu1_holds_vif1_comes_at_its_own_time() {
+    for threaded in [false, true] {
+        let seen = |pairs: usize| {
+            let mut p = Ps2::new();
+            p.set_vu1_thread(threaded);
+            for (i, pair) in p.bus.vu1.micro.chunks_exact_mut(8).take(1001).enumerate() {
+                let lower = if i == pairs { 0x8000_06FC } else { NOPL }; // XGKICK vi00
+                let upper = if i == 999 { NOPU | E_BIT } else { NOPU };
+                pair[..4].copy_from_slice(&lower.to_le_bytes());
+                pair[4..].copy_from_slice(&upper.to_le_bytes());
+            }
+            for (i, q) in ad_packet(0x61, 0).iter().enumerate() {
+                put_qw(&mut p.bus.vu1.data, 16 * i as u32, *q);
+            }
+            let mut q = vec![[vcode(CMD_MSCAL, 0, 0), vcode(CMD_FLUSHE, 0, 0), 0, 0]];
+            q.extend([[0; 4]; 64]);
+            for (i, &w) in q.iter().enumerate() { put_qw(&mut p.bus.ram, 0x2_0000 + 16 * i as u32, w); }
+            let code = [
+                0x8D0A_0000u32, // lw t2, 0(t0): GIF_STAT
+                0x018A_6025,    // or t4, t4, t2
+                0x8D2B_0000,    // lw t3, 0(t1): CSR
+                0x316B_0002,    // andi t3, t3, 2: FINISH
+                0x1160_FFFB,    // beqz t3, the first lw
+                0,
+                0x400D_4800,    // mfc0 t5, Count
+                0x1000_FFFF,    // b .
+                0,
+            ];
+            for (i, w) in code.iter().enumerate() { p.bus.write32(PROG + 4 * i as u32, *w); }
+            p.ee.jump(0x8000_0000 | PROG);
+            p.ee.gpr[8] = 0xB000_3020;
+            p.ee.gpr[9] = 0xB200_1000;
+            p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+            p.bus.dmac.write(CH_BASE[CH_VIF1] + MADR, 0x2_0000);
+            p.bus.dmac.write(CH_BASE[CH_VIF1] + QWC, q.len() as u32);
+            start(&mut p.bus, CH_VIF1, CHCR_DIR);
+            p.run_cycles(8192);
+            assert!(!p.bus.vu1.running());
+            assert_eq!(p.ee.gpr[12] as u32 & 1 << 8, 0, "threaded {threaded}: P1Q seen before the kick");
+            assert_ne!(p.ee.gpr[13] as u32, 0, "FINISH seen");
+            p.ee.gpr[13] as i64
+        };
+        let first = seen(300);
+        for more in 1..=80 {
+            let late = seen(300 + more) - first - more as i64;
+            // The polling loop takes six cycles.
+            assert!(late.abs() <= 6, "threaded {threaded}, {more} more pairs: {late} cycles off");
+        }
+    }
+}
+
+/// A force break stops VU1 where the machine is: a packet it would have
+/// kicked later never comes, even if VU1 had run on that far already.
+#[test]
+fn a_force_break_drops_the_packets_vu1_had_not_kicked_yet() {
+    let drawn = |(threaded, jit): (bool, bool), pairs: usize| {
+        let mut p = Ps2::new();
+        p.set_recompilers(jit);
+        p.set_vu1_thread(threaded);
+        for (i, pair) in p.bus.vu1.micro.chunks_exact_mut(8).take(1001).enumerate() {
+            let lower = if i == pairs { 0x8000_06FC } else { NOPL }; // XGKICK vi00
+            let upper = if i == 999 { NOPU | E_BIT } else { NOPU };
+            pair[..4].copy_from_slice(&lower.to_le_bytes());
+            pair[4..].copy_from_slice(&upper.to_le_bytes());
+        }
+        for (i, q) in ad_packet(FOGCOL, 0x123).iter().enumerate() {
+            put_qw(&mut p.bus.vu1.data, 16 * i as u32, *q);
+        }
+        let mut q = vec![[vcode(CMD_MSCAL, 0, 0), vcode(CMD_FLUSHE, 0, 0), 0, 0]];
+        q.extend([[0; 4]; 64]);
+        for (i, &w) in q.iter().enumerate() { put_qw(&mut p.bus.ram, 0x2_0000 + 16 * i as u32, w); }
+        let code = [
+            0x2529_FFFFu32, // addiu t1, t1, -1
+            0x1520_FFFE,    // bnez t1, back
+            0,
+            0x48C8_E000,    // ctc2 t0, FBRST
+            0x1000_FFFF,    // b .
+            0,
+        ];
+        for (i, w) in code.iter().enumerate() { p.bus.write32(PROG + 4 * i as u32, *w); }
+        p.ee.jump(0x8000_0000 | PROG);
+        p.ee.r.cop0[aruanps2_ee::reg::STATUS] |= 1 << 30; // CU2
+        p.ee.gpr[8] = (FB_FB << 8) as _;
+        p.ee.gpr[9] = 200;
+        p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+        p.bus.dmac.write(CH_BASE[CH_VIF1] + MADR, 0x2_0000);
+        p.bus.dmac.write(CH_BASE[CH_VIF1] + QWC, q.len() as u32);
+        start(&mut p.bus, CH_VIF1, CHCR_DIR);
+        p.run_cycles(4096);
+        assert_eq!(p.bus.vpu_stop[1], VPU_STOP_F, "the break came in the middle");
+        assert!(!p.bus.vu1.running());
+        p.bus.gs.regs[FOGCOL as usize] == 0x123
+    };
+    let last = [(false, false), (true, false), (false, true), (true, true)].map(|how| {
+        let drawn: Vec<bool> = (100..990).step_by(5).map(|n| drawn(how, n)).collect();
+        let n = drawn.iter().take_while(|&&d| d).count();
+        assert!(n > 0 && n < drawn.len() && drawn[n..].iter().all(|&d| !d), "(threaded, recompiled) {how:?}: {drawn:?}");
+        n
+    });
+    assert!((90..=98).contains(&last[0]) && last.iter().all(|&n| n == last[0]), "{last:?}");
+}
+
+/// A plain packet does not stop the machine, but an EE that looks at the
+/// GIF's registers finds it at the clock of its XGKICK all the same.
+#[test]
+fn the_ee_finds_a_plain_packet_in_the_gif_registers_on_time() {
+    for (threaded, jit) in [(false, false), (true, false), (false, true), (true, true)] {
+        let seen = |pairs: usize| {
+            let mut p = Ps2::new();
+            p.set_recompilers(jit);
+            p.set_vu1_thread(threaded);
+            for (i, pair) in p.bus.vu1.micro.chunks_exact_mut(8).take(1001).enumerate() {
+                let lower = if i == pairs { 0x8000_06FC } else { NOPL }; // XGKICK vi00
+                let upper = if i == 999 { NOPU | E_BIT } else { NOPU };
+                pair[..4].copy_from_slice(&lower.to_le_bytes());
+                pair[4..].copy_from_slice(&upper.to_le_bytes());
+            }
+            for (i, q) in ad_packet(FOGCOL, 0x123).iter().enumerate() {
+                put_qw(&mut p.bus.vu1.data, 16 * i as u32, *q);
+            }
+            let mut q = vec![[vcode(CMD_MSCAL, 0, 0), vcode(CMD_FLUSHE, 0, 0), 0, 0]];
+            q.extend([[0; 4]; 64]);
+            for (i, &w) in q.iter().enumerate() { put_qw(&mut p.bus.ram, 0x2_0000 + 16 * i as u32, w); }
+            let code = [
+                0x8D2B_0000u32, // lw t3, 0(t1): GIF_TAG0
+                0,
+                0,
+                0x1160_FFFC,    // beqz t3, the lw
+                0,
+                0x400D_4800,    // mfc0 t5, Count
+                0x1000_FFFF,    // b .
+                0,
+            ];
+            for (i, w) in code.iter().enumerate() { p.bus.write32(PROG + 4 * i as u32, *w); }
+            p.ee.jump(0x8000_0000 | PROG);
+            p.ee.gpr[9] = 0xB000_3040;
+            p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+            p.bus.dmac.write(CH_BASE[CH_VIF1] + MADR, 0x2_0000);
+            p.bus.dmac.write(CH_BASE[CH_VIF1] + QWC, q.len() as u32);
+            start(&mut p.bus, CH_VIF1, CHCR_DIR);
+            p.run_cycles(8192);
+            assert_eq!(p.bus.gs.regs[FOGCOL as usize], 0x123);
+            assert_ne!(p.ee.gpr[13] as u32, 0, "the tag seen");
+            p.ee.gpr[13] as i64
+        };
+        let first = seen(300);
+        for more in 1..=80 {
+            let late = seen(300 + more) - first - more as i64;
+            // The polling loop takes five cycles.
+            assert!(late.abs() <= 5, "threaded {threaded}, recompiled {jit}, {more} more pairs: {late} cycles off");
+        }
+    }
+}
+
 #[test]
 fn texture_data_handed_over_early_takes_its_time_and_survives_a_state() {
     const N: u32 = 1000;
@@ -2687,6 +2917,15 @@ fn savestate_round_trip_continues_frame_for_frame() {
     let mut c = Ps2::new();
     c.load_state(&gz).unwrap();
     assert!(c.save_state() == st);
+    assert!(!Ps2::savestate_uses_iop_kernel(&st).unwrap());
+    assert!(!Ps2::savestate_uses_iop_kernel(&gz).unwrap());
+    let mut kernel = b"APS2ST01".to_vec();
+    kernel.extend_from_slice(&6u32.to_le_bytes());
+    kernel.extend_from_slice(b"IOPK");
+    kernel.extend_from_slice(&5u32.to_le_bytes());
+    kernel.extend_from_slice(b"IOP1");
+    assert!(Ps2::savestate_uses_iop_kernel(&kernel).unwrap());
+    assert!(Ps2::savestate_uses_iop_kernel(&Ps2::gzip_state(&kernel).unwrap()).unwrap());
     assert!(a.framebuffer() == b.framebuffer(), "the picture on screen");
     let mut colours = vec![];
     for _ in 0..3 {
@@ -2847,7 +3086,7 @@ fn front_end_api_defaults() {
 }
 
 #[test]
-fn scaled_renderer_queues_work_early_and_keeps_transfer_order() {
+fn renderer_queues_work_early_and_keeps_transfer_order() {
     use std::sync::{Arc, Mutex};
     struct Probe(Arc<Mutex<Vec<usize>>>);
     impl Renderer for Probe {
@@ -2876,12 +3115,7 @@ fn scaled_renderer_queues_work_early_and_keeps_transfer_order() {
             p.run_cycles(1);
         }
         let sizes = seen.lock().unwrap();
-        if scale >= 3 {
-            assert_eq!(&sizes[..], &[8192,8192]);
-        } else {
-            assert!(sizes.is_empty());
-            assert_eq!(p.bus.gs.events.as_ref().unwrap().len(), 16384);
-        }
+        assert_eq!(&sizes[..], &[8192,8192], "{scale}x");
     }
 }
 

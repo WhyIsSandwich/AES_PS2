@@ -4,12 +4,28 @@
 //! the counters, the bounded slice trace, the live host-range map used by
 //! the sampler, and the report. Nothing here enters savestates.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use crate::observe::{Activity, ChainExit, Event, Unit, GATE_NAMES};
 use crate::sampler::{named_helpers, resolve, SampleBlock, SampleReport, Sampler};
 
 const TRACE_CAP: usize = 4096;
+
+/// Upper bounds of [`Snapshot::slice_lengths`], in EE cycles.
+pub const SLICE_LENGTHS: [u64; 7] = [32, 64, 128, 256, 512, 1024, u64::MAX];
+
+/// Names for [`Snapshot::fallback_causes`]: at most one cycle was left, the
+/// window met cold code, it ended in a delay slot, or how its last chain
+/// ended (`no-chain`: it ran none).
+pub const FALLBACK_NAMES: [&str; 13] = [
+    "tail", "cold", "delay-slot", "no-chain",
+    "guard", "budget", "code-changed", "collision", "no-link", "page-mapping", "protected-store", "device", "poll",
+];
+
+/// Set while [`with_profile`] counts. Otherwise only code ranges are kept:
+/// the sampler needs those of everything translated before it started.
+static COUNTING: AtomicBool = AtomicBool::new(false);
 
 /// Aggregated host measurements for one observed run.
 #[derive(Clone, Debug, Default)]
@@ -26,7 +42,13 @@ pub struct Snapshot {
     pub ee_steps: u64,
     pub ee_waits: u64,
     pub iop_idle: u64,
-    pub empty_pumps: u64,
+    /// Pumps skipped with nothing to do, and the DMA slots they covered.
+    pub empty_pump_calls: u64,
+    pub empty_pump_slots: u64,
+    /// Slices by the EE cycles they ran: see [`SLICE_LENGTHS`].
+    pub slice_lengths: [u64; SLICE_LENGTHS.len()],
+    /// Window fallbacks by cause: see [`FALLBACK_NAMES`].
+    pub fallback_causes: [u64; FALLBACK_NAMES.len()],
     pub invalidations: u64,
     pub compiles: u64,
     pub unloads: u64,
@@ -44,6 +66,7 @@ pub struct Snapshot {
     pub ipu_calls: u64,
     pub ipu_words: u64,
     pub ipu_ns: u64,
+    pub gs_prep: crate::observe::GsPrep,
     pub time_ns: [u64; 24],
     pub gates: [u64; GATE_NAMES.len()],
     pub dma_blocked: u64,
@@ -104,6 +127,10 @@ struct Inner {
     live: Vec<Live>,
     history: Vec<SampleBlock>,
     sampler: Sampler,
+    /// How the last chain of the window under way ended, and whether the
+    /// window met cold code.
+    last_chain: Option<ChainExit>,
+    met_cold: bool,
 }
 
 impl Inner {
@@ -113,6 +140,8 @@ impl Inner {
             live: Vec::new(),
             history: Vec::new(),
             sampler: Sampler::default(),
+            last_chain: None,
+            met_cold: false,
         }
     }
 
@@ -163,6 +192,7 @@ impl Inner {
                 self.snap.chain_calls += 1;
                 self.snap.linked_issues += u64::from(issued);
                 self.snap.chain_exits[reason as usize] += 1;
+                self.last_chain = Some(reason);
                 self.push_trace(TraceEvent::Chain {
                     pc,
                     next,
@@ -175,17 +205,29 @@ impl Inner {
                 issued,
                 ..
             } => self.snap.standalone_ee_issues += u64::from(issued),
-            Event::Cold { .. } => self.snap.cold += 1,
+            Event::Cold { .. } => {
+                self.snap.cold += 1;
+                self.met_cold = true;
+            }
             Event::Window {
                 pc,
                 next,
                 done,
                 ns,
+                end,
+                deadline,
+                delay,
                 ..
             } => {
                 self.snap.windows += 1;
+                let (chain, cold) = (self.last_chain.take(), std::mem::take(&mut self.met_cold));
                 if !done {
                     self.snap.window_fallbacks += 1;
+                    let cause = if deadline.saturating_sub(end) < 2 { 0 }
+                        else if cold { 1 }
+                        else if delay { 2 }
+                        else { chain.map_or(3, |reason| 4 + reason as usize) };
+                    self.snap.fallback_causes[cause] += 1;
                 }
                 self.push_trace(TraceEvent::Window { pc, next, done, ns });
             }
@@ -198,6 +240,8 @@ impl Inner {
             } => {
                 self.snap.slices += 1;
                 self.snap.slices_crossed += u64::from(crossed);
+                let length = SLICE_LENGTHS.iter().position(|&most| end - start <= most).unwrap();
+                self.snap.slice_lengths[length] += 1;
                 self.push_trace(TraceEvent::Slice {
                     start,
                     end,
@@ -208,7 +252,10 @@ impl Inner {
             Event::EeStep { .. } => self.snap.ee_steps += 1,
             Event::EeWait { start, end } if end > start => self.snap.ee_waits += 1,
             Event::IopIdle { .. } => self.snap.iop_idle += 1,
-            Event::EmptyPump { slots } => self.snap.empty_pumps += slots,
+            Event::EmptyPump { slots } => {
+                self.snap.empty_pump_calls += 1;
+                self.snap.empty_pump_slots += slots;
+            }
             Event::Invalidate { .. } => self.snap.invalidations += 1,
             Event::VuPaths {
                 fmac,
@@ -274,13 +321,15 @@ impl Inner {
     fn finish(&mut self) -> Snapshot {
         self.sampler.set_enabled(false);
         let ips = self.sampler.take_ips();
-        for range in self.live.drain(..) {
-            self.history.push(block_of(&range));
-        }
+        // Live ranges first: a freed address may have been used again. They
+        // stay for the next run, whose machine keeps its translations.
+        let mut blocks: Vec<SampleBlock> = self.live.iter().map(block_of).collect();
+        blocks.append(&mut self.history);
         let mut snap = std::mem::take(&mut self.snap);
-        snap.samples = resolve(&ips, &self.history, &named_helpers());
-        self.history.clear();
+        snap.samples = resolve(&ips, &blocks, &named_helpers());
+        snap.gs_prep = crate::observe::take_gs_prep();
         snap
+
     }
 }
 
@@ -312,21 +361,39 @@ fn inner() -> &'static Mutex<Inner> {
 
 /// Process observer used by [`with_profile`]. Keep this short.
 pub fn record(event: Event) {
+    if !COUNTING.load(Relaxed) && !matches!(event, Event::Code { .. } | Event::Mark { .. } | Event::Unload { .. }) {
+        return;
+    }
     if let Ok(mut inner) = inner().lock() {
         inner.record(event);
     }
 }
 
-/// Collect observe events for `run`. Call [`crate::observe::install`]
-/// with [`record`] once before creating machines if worker-thread
-/// `Code` events must be retained for sampling.
+/// Collect events for `run`, or with `sample` CPU samples instead: counters
+/// and activity timers stay off then, as they would show up in the samples.
+/// Call [`crate::observe::install`] with [`record`] once before creating
+/// machines, so that code translated before `run` can be named.
 pub fn with_profile<R>(sample: bool, run: impl FnOnce() -> R) -> (R, Snapshot) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COUNTING.store(false, Relaxed);
+            crate::observe::TIMING.store(true, Relaxed);
+        }
+    }
+    let restore = Restore;
     {
         let mut inner = inner().lock().expect("profile lock");
-        *inner = Inner::new();
+        inner.snap = Snapshot::default();
+        inner.history.clear();
+        (inner.last_chain, inner.met_cold) = (None, false);
         inner.sampler.set_enabled(sample);
     }
+    let _ = crate::observe::take_gs_prep();
+    COUNTING.store(!sample, Relaxed);
+    crate::observe::TIMING.store(!sample, Relaxed);
     let result = crate::observe::with_observer(record, run);
+    drop(restore);
     let snap = inner().lock().expect("profile lock").finish();
     (result, snap)
 }

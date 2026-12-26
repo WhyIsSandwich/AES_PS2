@@ -39,6 +39,7 @@ mod alloc;
 mod chain;
 mod direct;
 mod fpu;
+mod stream;
 use crate::code;
 // Only the primary way is directly reachable from generated code.
 // Cover a 256 KiB instruction footprint before folding higher bits.
@@ -153,7 +154,7 @@ impl Arena {
 }
 #[derive(Clone,Copy)]
 enum Timed {
-    HiLo { pipe: usize, latency: u64 },
+    HiLo { pipe: usize, latency: u64, move_to: bool },
     Divider(u32),
     Cop2(u8),
     Cop0 { rd: usize, word: u32 },
@@ -174,16 +175,17 @@ fn sample_device(b: &mut Bus, pa: u32, size: u8, span: u16, slot: &mut [u32; 18]
         let from = pa & !3;
         let n = (pa + span as u32 - from).div_ceil(4) as usize;
         #[cfg(feature="observe")]
-        let timer = std::time::Instant::now();
+        let timer = crate::observe::clock();
         for (k, w) in slot[..n].iter_mut().enumerate() {
             *w = b.hw_read32(from + 4 * k as u32);
         }
         #[cfg(feature="observe")]
-        crate::observe::IPU.update(|[calls,words,ns]| [calls+1,words+n as u64,ns+timer.elapsed().as_nanos() as u64]);
+        crate::observe::IPU.update(|[calls,words,ns]| [calls+1,words+n as u64,ns+crate::observe::since(timer)]);
         return Some(slot.as_mut_ptr().cast::<u8>().wrapping_add((pa & 3) as usize));
     }
     if span != size as u16 { return None; }
-    if vu_busy && (0x1000_3000..=0x1000_37ff).contains(&pa) { return None; }
+    // Nor while packets are due in the middle of the slice.
+    if (0x1000_3000..=0x1000_37ff).contains(&pa) && (vu_busy || b.kicks_pending()) { return None; }
     let v = match (pa, size) {
         (0x1200_0000..=0x1200_1fff, 1|2|4|8) =>
             b.gs.priv_read((pa - 0x1200_0000) & !7) >> (8*(pa & 7)),
@@ -266,6 +268,14 @@ struct Block {
     upper: Box<Macros>,
 }
 
+impl Block {
+    // Link::guards charges one slot for the first trailing macro.
+    fn link_min(&self) -> u8 {
+        let scalar = self.words.len() / 4 - self.upper.len();
+        (scalar + usize::from(!self.upper.is_empty())) as u8
+    }
+}
+
 /// A run of VU0 macros.
 #[derive(Default)]
 struct Macros {
@@ -292,6 +302,8 @@ impl Macros {
 struct Entry {
     pc: u32,
     hot: u8,
+    // Minimum issue budget checked at the linked entry, in existing padding.
+    link_min: u8,
     link: usize,
     block: Option<Box<Block>>,
     stamps: [u64;2],
@@ -645,7 +657,11 @@ impl Cache {
                 }
                 self.promote(slot, pc);
             }
+            // A previous block can leave too few cycles for the next link.
+            // Use the normal prefix path without setting up the native driver.
+            // Keep the first call and any pending worker launch unchanged.
             if attempt && self.entries[slot].link!=0 && !self.arena.links_lost
+                && (ran_total == 0 || budget >= self.entries[slot].link_min as u32 || worker.is_some())
                 && b.ram.len()>=crate::bus::RAM_SIZE && let Some(map)=cpu.native_map_id() {
                 if self.map!=map {
                     // Links know where their code was, not that it still is.
@@ -693,6 +709,10 @@ impl Cache {
                     vif:&raw const b.dmac.ch[crate::dmac::CH_VIF1].chcr,
                     gif:&raw const b.dmac.ch[crate::dmac::CH_GIF].chcr,
                     tag:&raw const b.dmac.ch[crate::dmac::CH_GIF].tadr,
+                    ipu_to_qwc:&raw const b.dmac.ch[crate::dmac::CH_IPU_TO].qwc,
+                    ipu_ctrl: std::cell::Cell::new(0),
+                    ipu_bp: std::cell::Cell::new(0),
+                    ipu_ready: std::cell::Cell::new(0),
                     bus:std::ptr::from_mut(b),
                     cpu:owner,
                     samples:chain_samples.as_mut_ptr(),
@@ -705,7 +725,8 @@ impl Cache {
                     && !b.vu0.running();
                 let mode=mask as u32 | ((cpu.block_fpu_available(u32::MAX,ran_total+stalls) as u32)<<8) | ((vector as u32)<<9)
                     | ((cpu.native_cop0_usable() as u32)<<10)
-                    | (((vector && *horizon == end) as u32)<<11);
+                    | (((vector && *horizon == end) as u32)<<11)
+                    | if b.hle.is_none() { chain::FIRMWARE } else { 0 };
                 // SAFETY: The first cache way owns all live link targets.
                 // No entry, slab, or mapping can move during native execution.
                 // Each target guards both its code and all RAM accesses before
@@ -843,6 +864,7 @@ impl Cache {
                         Box::new(joined)
                     } else { Box::new(head) }
                 });
+                e.link_min = e.block.as_deref().map_or(0, Block::link_min);
                 if e.block.is_none() {
                     e.hot = 255;
                     break 'blocks;
@@ -1084,7 +1106,8 @@ impl Cache {
                         // span. A skipped branch or fault must never issue an
                         // MMIO write. No native pointer aliases a register.
                         0x1000_3000..=0x1000_6fff | 0x1000_8000..=0x1000_e0ff |
-                        0x1200_0000..=0x1200_1fff if m.store && !*busy && b.trace.is_none() => {
+                        0x1200_0000..=0x1200_1fff if m.store && !*busy && b.trace.is_none()
+                            && !((0x1000_3000..=0x1000_37ff).contains(&pa) && b.kicks_pending()) => {
                             let after = m.at as u32 + 1;
                             if after < count {
                                 cut = Some(after);
@@ -1168,6 +1191,7 @@ impl Cache {
                             && let Some(mut head) = measured(&mut self.stats, &mut self.arena, pc, a, &whole.words[..at as usize * 4], Target::Ee)
                         {
                             head.device = stored;
+                            e.link_min = head.link_min();
                             e.block = Some(Box::new(head));
                             e.link = 0;
                             continue 'blocks;
@@ -1193,10 +1217,12 @@ impl Cache {
                     let elapsed=ran_total+stalls+at;
                     match op {
                         Timed::Divider(_) => {}
-                        Timed::HiLo { pipe, latency } => {
+                        Timed::HiLo { pipe, latency, move_to } => {
                             let slack = budget - count - u32::from(!block.upper.is_empty());
                             let Some(wait) = cpu.reserve_native_hilo(pipe, elapsed, latency, slack)
                                 else { break 'blocks };
+                            // MT clears a pending result only when it actually stalled.
+                            if move_to && wait != 0 { cpu.native_hilo_clocks()[pipe] = 0; }
                             budget -= wait;
                             stalls += wait;
                         }
@@ -1701,14 +1727,21 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
             Op::DivS|Op::SqrtS|Op::RsqrtS => Some(Timed::Divider(i.raw)),
             Op::Mfc0 if i.rd as usize!=aruanps2_ee::reg::RANDOM && (iop || !stored_cop0(i.rd)) =>
                 Some(Timed::Cop0{rd:i.rd as usize,word:i.raw}),
+            Op::Mthi | Op::Mthi1 | Op::Mtlo | Op::Mtlo1 => Some(Timed::HiLo {
+                pipe: matches!(i.op, Op::Mthi1 | Op::Mtlo1) as usize,
+                latency: 0,
+                move_to: true,
+            }),
             Op::Mult|Op::Multu|Op::Mult1|Op::Multu1|Op::Mfhi|Op::Mfhi1|Op::Mflo|Op::Mflo1 =>
                 Some(Timed::HiLo {
+                    move_to: false,
                     pipe:matches!(i.op,Op::Mult1|Op::Multu1|Op::Mfhi1|Op::Mflo1) as usize,
                     latency: if matches!(i.op, Op::Mult|Op::Multu|Op::Mult1|Op::Multu1) {
                         aruanps2_ee::MULT_LATENCY
                     } else { 0 },
                 }),
             Op::Div|Op::Divu|Op::Div1|Op::Divu1 => Some(Timed::HiLo {
+                move_to: false,
                 pipe: matches!(i.op, Op::Div1|Op::Divu1) as usize,
                 latency: aruanps2_ee::DIV_LATENCY,
             }),
@@ -1722,6 +1755,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
                 Op::Mfc0 | Op::Cfc2 => i.rt,
                 Op::DivS|Op::SqrtS|Op::RsqrtS => 0,
                 Op::Div|Op::Divu|Op::Div1|Op::Divu1 => 0,
+                Op::Mthi | Op::Mthi1 | Op::Mtlo | Op::Mtlo1 => 0,
                 _ => i.rd,
             }
         } else if let Some(d)=dest(i) {d} else {break};
@@ -2040,7 +2074,8 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     // A reservation is safe after the operand guards only when every
     // path issues the timed instruction and retires the whole block.
     let hilo = match timed {
-        Some((at,Timed::HiLo {pipe, latency})) if whole && upper.is_empty() => Some((at,pipe,latency)),
+        Some((at,Timed::HiLo {pipe, latency, move_to})) if whole && upper.is_empty() =>
+            Some((at,pipe,latency,move_to)),
         _ => None,
     };
     // The same holds for a divide, which always ends its block.
@@ -2123,6 +2158,9 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     let mut cached = None;
     let mut allocated_until = 0;
     let mut fp = fpu::Fpu::default();
+    if stream && exits == 0 && std::is_x86_feature_detected!("avx2") {
+        stream::copy_pairs(&mut a, &ops, &access);
+    }
     dynasm!(a; .arch x64; start:);
     // Collapse ADDIU counter,-1 / BNE counter,zero / NOP. R9 holds
     // complete iterations before the nearest device or timer event.
@@ -2187,8 +2225,13 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
                 Timed::Cop0{..} | Timed::Cop2(_) => {
                     if t!=0 {dynasm!(a; movsxd rax,DWORD [rsp+48]; mov [rcx+t],rax);}
                 }
-                Timed::HiLo { pipe, latency } => {
+                Timed::HiLo { pipe, latency, move_to } => {
                     let off = pipe as i32 * 8;
+                    if move_to {
+                        let reg = if matches!(i.op, Mthi | Mthi1) { HI } else { LO };
+                        dynasm!(a; mov rax,[rcx+s]; mov [rcx+reg+off],rax);
+                        continue;
+                    }
                     if matches!(i.op, Div|Div1|Divu|Divu1) {
                         // x86 faults on zero and signed MIN / -1. The EE
                         // defines quotient and remainder for both cases.
@@ -2924,6 +2967,8 @@ mod tests {
                 exit: std::cell::Cell::new(crate::observe::ChainExit::Poll),
                 direct: std::ptr::null_mut(), pages: pages.as_ptr(), segments: 0xff, ram: std::ptr::null_mut(),
                 stamps: std::ptr::null(), cpu: std::ptr::null_mut(), scratch: std::ptr::null_mut(), trace: false, busy: false, intc, vif, gif, tag,
+                ipu_to_qwc: &raw const b.dmac.ch[crate::dmac::CH_IPU_TO].qwc,
+                ipu_ctrl: std::cell::Cell::new(0), ipu_bp: std::cell::Cell::new(0), ipu_ready: std::cell::Cell::new(0),
                 bus: std::ptr::from_mut(b), samples: slots.as_mut_ptr(), poll: std::ptr::null_mut(), crossing, hilo:std::ptr::null_mut(), deadline:0, stalls:std::cell::Cell::new(0) };
             chain::special(&banks, va, chain::mode(&m, i) as u32)
         };
@@ -2940,6 +2985,29 @@ mod tests {
         assert_eq!(unsafe { p.add(0x30).cast::<u64>().read_unaligned() }, top);
         // Past the slice end the IPU can change at the service point.
         assert!(read(true, &mut b, &mut slots, 0x1000_2010, access(0x10, 4, 4), 2).is_null());
+        // Aligned poll registers return a chain bank. The IPU words live in
+        // Banks, so the pointers stay valid only while that Banks does.
+        {
+            let mut pages = vec![0; 1 << 20];
+            pages[(0x1000_2010u32 >> 12) as usize] = 0x1000_2000 | 1;
+            pages[(0x1000_b420u32 >> 12) as usize] = 0x1000_b000 | 1;
+            let banks = chain::Banks {
+                #[cfg(feature = "observe")]
+                exit: std::cell::Cell::new(crate::observe::ChainExit::Poll),
+                direct: std::ptr::null_mut(), pages: pages.as_ptr(), segments: 0xff, ram: std::ptr::null_mut(),
+                stamps: std::ptr::null(), cpu: std::ptr::null_mut(), scratch: std::ptr::null_mut(), trace: false, busy: false, intc, vif, gif, tag,
+                ipu_to_qwc: &raw const b.dmac.ch[crate::dmac::CH_IPU_TO].qwc,
+                ipu_ctrl: std::cell::Cell::new(0), ipu_bp: std::cell::Cell::new(0), ipu_ready: std::cell::Cell::new(0),
+                bus: std::ptr::from_mut(&mut b), samples: slots.as_mut_ptr(), poll: std::ptr::null_mut(), crossing: false, hilo:std::ptr::null_mut(), deadline:0, stalls:std::cell::Cell::new(0) };
+            let ctrl = chain::special(&banks, 0x1000_2010, chain::mode(&access(0x10, 4, 4), 5) as u32);
+            let bp = chain::special(&banks, 0x1000_2020, chain::mode(&access(0x20, 4, 4), 6) as u32);
+            let qwc = chain::special(&banks, 0x1000_b420, chain::mode(&access(0x20, 4, 4), 7) as u32);
+            assert!(!ctrl.is_null() && !bp.is_null() && !qwc.is_null());
+            assert_eq!(unsafe { ctrl.cast::<u32>().read() }, b.ipu.read(1) as u32);
+            assert_eq!(unsafe { bp.cast::<u32>().read() }, b.ipu.read(2) as u32);
+            assert_eq!(unsafe { qwc.cast::<u32>().read() }, b.dmac.ch[crate::dmac::CH_IPU_TO].qwc);
+        }
+        assert!(!read(true, &mut b, &mut slots, 0x1000_b420, access(0x20, 4, 4), 8).is_null());
         // The GIF FIFO pops on reads: never sampled.
         assert!(read(false, &mut b, &mut slots, 0x1000_6000, access(0, 4, 4), 3).is_null());
     }
@@ -3121,6 +3189,37 @@ mod tests {
         let v=b.ram.protect(0x4000);
         b.ram[0x4001]=3;
         assert_ne!(v,b.ram.protect(0x4000));
+    }
+
+    #[test]
+    fn firmware_links_stop_when_kernel_hooks_are_installed() {
+        use crate::kernel::{Kernel, K_RET_THREAD};
+        let mut bus = Bus::new();
+        let mut jit = Cache::new();
+        jit.enabled = true;
+        let mut cpu = running();
+        let start = 0x8000_4000;
+        bus.write32(0x4000, 0x03e0_0008); // jr ra
+        bus.write32(0x4004, 0);
+        bus.write32(K_RET_THREAD & RAM_MASK, 0x2442_0001);
+        bus.write32((K_RET_THREAD & RAM_MASK) + 4, 0x2442_0001);
+        bus.write32((K_RET_THREAD & RAM_MASK) + 8, 12);
+        jit.entry(start).hot = EE_HOT;
+        jit.entry(K_RET_THREAD).hot = EE_HOT;
+        cpu.gpr[31] = K_RET_THREAD as u128;
+        for firmware in [true, true, false] {
+            if !firmware { bus.hle = Some(Box::new(Kernel::new())); }
+            cpu.jump(start);
+            cpu.gpr[2] = 0;
+            let end = cpu.cycles + 4;
+            assert!(jit.run(&mut cpu, &mut bus, end));
+            assert_ne!(jit.entry(K_RET_THREAD).link, 0);
+            if firmware {
+                assert_eq!((cpu.pc, cpu.gpr[2]), (K_RET_THREAD + 8, 2));
+            } else {
+                assert_eq!((cpu.pc, cpu.gpr[2]), (K_RET_THREAD, 0));
+            }
+        }
     }
 
     #[test]
@@ -3353,6 +3452,43 @@ mod tests {
         ram[4]=1;
         assert!(!c.iop_run(&mut cpu,&mut ram,&[],20));
         assert!(cpu.in_delay);
+    }
+
+    #[test]
+    fn short_successor_uses_the_remaining_budget_and_rechecks_code() {
+        let start = 0x8000_4000;
+        let target = start + 0x40;
+        let mut b = Bus::new();
+        let mut c = Cache::new();
+        c.enabled = true;
+        let mut cpu = running();
+        cpu.gpr[8] = target as u128;
+        b.write32(0x4000, 0x0100_0008); // jr t0
+        b.write32(0x4004, 0);
+        for i in 0..8 { b.write32(0x4040 + 4 * i, 0x2421_0001); }
+        b.write32(0x4060, 12);
+        c.entry(target).hot = EE_HOT;
+        cpu.jump(target);
+        assert!(c.run(&mut cpu, &mut b, 8));
+        assert_ne!(c.entry(target).link, 0);
+        assert_eq!(c.entry(target).link_min, 8);
+        for left in (2..=8).rev() {
+            // A newly compiled predecessor reaches the cached successor
+            // through Rust with a partially consumed issue budget.
+            *c.entry(start) = Entry { pc: start, hot: EE_HOT, ..Default::default() };
+            cpu.jump(start);
+            cpu.gpr[1] = 0;
+            let end = cpu.cycles + 2 + left;
+            assert!(c.run(&mut cpu, &mut b, end));
+            assert_eq!((cpu.cycles, cpu.pc, cpu.gpr[1]), (end, target + 4 * left as u32, left as u128));
+        }
+        b.write32(0x4040, 0x2421_0002);
+        *c.entry(start) = Entry { pc: start, hot: EE_HOT, ..Default::default() };
+        cpu.jump(start);
+        let end = cpu.cycles + 5;
+        assert!(c.run(&mut cpu, &mut b, end));
+        assert_eq!((cpu.pc, cpu.gpr[1]), (target, 2));
+        assert_eq!(c.entry(target).link, 0);
     }
 
     #[test]
@@ -3618,7 +3754,7 @@ mod tests {
                 b.write32(0x4000+n*4,w);
             }
             b.write32(0x4050,12);
-            *c.entry(start) = Entry { pc:start,hot:12,link:0,block:None,stamps:[0;2] };
+            *c.entry(start) = Entry { pc:start,hot:12,link_min:0,link:0,block:None,stamps:[0;2] };
             let end = cpu.cycles+20;
             assert!(c.run(&mut cpu,&mut b,end));
             for _ in 0..20 { reference.step(&mut b); }
@@ -4772,11 +4908,12 @@ mod tests {
     fn native_chain_hilo_interlocks_match_step_at_deadlines() {
         let start = 0x8000_4000;
         for pipe in [0, 0x7000_0000] {
-            for op in [0x0022_1818,0x0022_001b] {
+            for (op, next) in [(0x0022_1818, 0x0000_2012), (0x0022_001b, 0x0000_2012),
+                               (0x0022_1818, 0x0020_0011), (0x0022_001b, 0x0020_0013)] {
                 let mut bus = Bus::new();
                 let mut jit = Cache::new();
                 jit.enabled = true;
-                for (i,word) in [0x2421_0001,op | pipe,0x0000_2012 | pipe,0x2485_0001,12].into_iter().enumerate() {
+                for (i,word) in [0x2421_0001,op | pipe,next | pipe,0x2485_0001,12].into_iter().enumerate() {
                     bus.write32(0x4000 + 4*i as u32,word);
                 }
                 jit.entry(start).hot = 12;
@@ -4816,6 +4953,7 @@ mod tests {
         let mut c=Cache::new();
         c.enabled=true;
         for word in [0x00221818,0x00221819,0x70221818,0x70221819,
+                     0x00200011,0x00200013,0x70200011,0x70200013,
                      0x1810,0x1812,0x70001810,0x70001812,0x40034800,0x40036000] {
             b.write32(0x4000,0x24210001);
             b.write32(0x4004,word);

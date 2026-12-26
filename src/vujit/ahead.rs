@@ -200,11 +200,11 @@ impl Writes {
     }
 }
 
-/// GIF packets queued by the worker: per XGKICK the start clock of its pair
-/// and its first quadword in `qw`.
+/// GIF packets queued by the worker: the XGKICKs, with their first quadword
+/// in `qw`.
 #[derive(Default)]
 struct Kicks {
-    marks: Vec<(u64, usize)>,
+    marks: Vec<crate::machine::gif::Kick>,
     qw: Vec<[u32; 4]>,
     /// Quadwords before this one were delivered.
     head: usize,
@@ -500,6 +500,67 @@ impl Ahead {
         None
     }
 
+    /// The first point before `until` at which the machine finds something
+    /// new: a packet kicked that has to arrive on time (any if `all`), or
+    /// the program through. Only while VIF1 waits
+    /// for that end: it writes nothing before, so the worker may go up to
+    /// `until` at once.
+    pub(crate) fn event_before(&mut self, until: u64, all: bool) -> Option<u64> {
+        if !self.out || self.between { return None; }
+        let at = until - self.shift;
+        self.shared.now.store(at, Relaxed);
+        self.answer();
+        while self.done.is_none() && self.ended.is_none() && self.seen < at {
+            self.seen = self.shared.progress.load(Acquire);
+            if self.seen < at { std::hint::spin_loop(); }
+            self.poll();
+        }
+        self.hand_on();
+        let end = match (&self.ended, &self.done) {
+            (Some(e), _) => Some((e.start, e.cycle)),
+            (None, Some(job)) => Some((job.vu.pair_start, job.vu.cycle)),
+            _ => None,
+        }.filter(|&(start, _)| start < at).map(|e| e.1);
+        // Packets from the end on are the next program's, on another clock.
+        let s = &self.shared;
+        let kick = if s.queued.load(Acquire) == 0 { None } else {
+            crate::machine::gif::first_stop(&s.kicks.lock().unwrap().marks, end.unwrap_or(at).min(at), all)
+        };
+        kick.map(|k| k + 1).or(end).map(|c| c + self.shift)
+    }
+
+    /// Packets wait to be delivered.
+    #[inline]
+    pub(crate) fn kicked(&self) -> bool { self.shared.queued.load(Relaxed) != 0 }
+
+    /// Queues the packets kicked before `now`, which lies within the slice
+    /// of the last [`Ahead::event_before`].
+    pub(crate) fn deliver_until(&mut self, now: u64, gif: &mut GifUnit) {
+        if !self.out || self.between || self.asked { return; }
+        let at = now - self.shift;
+        self.deliver(self.ended.map_or(at, |e| at.min(e.cycle)), gif);
+    }
+
+    /// The unit, taken back before, was stopped at the last service point:
+    /// what it did after that never happened.
+    pub(crate) fn forget(&mut self) {
+        debug_assert!(!self.out);
+        self.tail = None;
+        self.drop_from(self.now);
+    }
+
+    /// Drops the packets kicked at or after `now`.
+    fn drop_from(&self, now: u64) {
+        let s = &self.shared;
+        let mut k = s.kicks.lock().unwrap();
+        let keep = k.marks.partition_point(|m| m.0 < now);
+        if let Some(&(_, end, _)) = k.marks.get(keep) {
+            k.qw.truncate(end);
+            k.marks.truncate(keep);
+        }
+        s.queued.store(k.marks.len(), Release);
+    }
+
     /// Looks how far the worker is. With `ended` set `done` is the next
     /// program.
     fn poll(&mut self) {
@@ -575,7 +636,7 @@ impl Ahead {
         s.state.store(EMPTY, Release);
         let mut k = s.kicks.lock().unwrap();
         let keep = k.marks.partition_point(|m| m.0 < e.cycle);
-        if let Some(&(_, end)) = k.marks.get(keep) {
+        if let Some(&(_, end, _)) = k.marks.get(keep) {
             k.qw.truncate(end);
             k.marks.truncate(keep);
         }
@@ -696,7 +757,7 @@ impl Ahead {
         let s = &self.shared;
         if s.queued.load(Acquire) == 0 { return; }
         let mut k = s.kicks.lock().unwrap();
-        let n = k.marks.partition_point(|&(start, _)| start < now);
+        let n = k.marks.partition_point(|m| m.0 < now);
         if n == 0 { return; }
         let end = k.marks.get(n).map_or(k.qw.len(), |m| m.1);
         let head = k.head;
@@ -858,7 +919,7 @@ impl Run {
         vu.touch = Some(touch);
         let mut k = s.kicks.lock().unwrap();
         let keep = k.marks.partition_point(|m| m.0 < stamp);
-        if let Some(&(_, end)) = k.marks.get(keep) {
+        if let Some(&(_, end, _)) = k.marks.get(keep) {
             k.qw.truncate(end);
             k.marks.truncate(keep);
         }
@@ -967,7 +1028,7 @@ fn publish(s: &Shared, gif: &mut GifUnit, mute: u64) {
     let from = marks.get(skip).map_or(gif.p1.len(), |m| m.1);
     let mut k = s.kicks.lock().unwrap();
     let base = k.qw.len();
-    k.marks.extend(marks.drain(..).skip(skip).map(|(start, at)| (start, base + at - from)));
+    k.marks.extend(marks.drain(..).skip(skip).map(|(start, at, noticed)| (start, base + at - from, noticed)));
     k.qw.extend_from_slice(&gif.p1.as_slice()[from..]);
     gif.p1.clear();
     s.queued.store(k.marks.len(), Release);

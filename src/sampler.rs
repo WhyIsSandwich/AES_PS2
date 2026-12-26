@@ -39,6 +39,8 @@ pub struct SampleReport {
     pub helper: u64,
     pub rust: u64,
     pub unknown: u64,
+    /// Hits in translated code by unit, largest first.
+    pub units: Vec<(&'static str, u64)>,
     pub top: Vec<(String, u64)>,
 }
 
@@ -202,6 +204,10 @@ pub fn resolve(ips: &[u64], blocks: &[SampleBlock], helpers: &[(u64, u64, &'stat
             let guest = nearest_mark(block, ip);
             let key = format!("{}:{:08X}", block.unit, guest);
             *hits.entry(key).or_insert(0) += 1;
+            match report.units.iter_mut().find(|u| u.0 == block.unit) {
+                Some(u) => u.1 += 1,
+                None => report.units.push((block.unit, 1)),
+            }
             match block.unit {
                 "ee" => {
                     report.ee_native += 1;
@@ -235,10 +241,8 @@ pub fn resolve(ips: &[u64], blocks: &[SampleBlock], helpers: &[(u64, u64, &'stat
         }
         if let Some(name) = map_name(&maps, ip) {
             report.resolved += 1;
-            if name == "jit-anon" {
-                // Unexported anonymous executable maps on this host are
-                // llvmpipe shader JIT. EE/VU1 bodies already matched above.
-                report.present_share += 1;
+            if name == "anon-exec" || name.starts_with('[') {
+                // Not ours: EE, IOP and VU code lies in "memfd:code".
                 report.helper += 1;
             } else if name.contains("LLVM")
                 || name.contains("vulkan")
@@ -258,8 +262,9 @@ pub fn resolve(ips: &[u64], blocks: &[SampleBlock], helpers: &[(u64, u64, &'stat
     }
     let mut top: Vec<(String, u64)> = hits.into_iter().collect();
     top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    top.truncate(24);
+    top.truncate(64);
     report.top = top;
+    report.units.sort_by_key(|u| std::cmp::Reverse(u.1));
     report
 }
 
@@ -431,8 +436,11 @@ fn load_maps() -> Vec<(u64, u64, String)> {
         let Ok(start) = u64::from_str_radix(start, 16) else { continue };
         let Ok(end) = u64::from_str_radix(end, 16) else { continue };
         let path = parts.nth(3).unwrap_or("");
-        let name = if path.is_empty() || path.starts_with('[') {
-            "jit-anon".into()
+        let name = if path.is_empty() {
+            "anon-exec".into()
+        } else if path.starts_with('[') {
+            // "[vdso]" is where clock reads run.
+            path.to_string()
         } else {
             format!("map:{}", path.rsplit('/').next().unwrap_or(path))
         };

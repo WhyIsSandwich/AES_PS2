@@ -17,7 +17,7 @@ macro_rules! observe {
 macro_rules! timed {
     ($activity:expr) => {
         #[cfg(feature = "observe")]
-        let _timer = crate::observe::Timer($activity, std::time::Instant::now());
+        let _timer = crate::observe::Timer::start($activity);
     };
 }
 

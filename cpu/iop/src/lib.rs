@@ -668,7 +668,15 @@ impl Iop {
     }
 
     pub fn load(&mut self, r: &mut aruan_snap::Reader) -> Result<(), String> {
-        if r.u32()? != SNAP_MAGIC {
+        let magic = r.u32()?;
+        if magic != SNAP_MAGIC {
+            // Kernel snapshots prefix the CPU block with "IOPK".
+            if magic == 0x4B50_4F49 {
+                return Err(
+                    "IOP savestate: this snapshot uses the built-in IOP kernel; boot without a BIOS"
+                        .into(),
+                );
+            }
             return Err("IOP savestate: bad magic".into());
         }
         let gpr: [u32; 32] = r

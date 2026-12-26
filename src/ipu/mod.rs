@@ -1,5 +1,7 @@
-//! EE Image Processing Unit. Commands resume on FIFO traffic. The input
-//! cursor commits only after a complete macroblock, including predictions.
+//! EE Image Processing Unit. Commands resume on FIFO traffic. The committed
+//! input cursor advances only after a complete macroblock, including
+//! predictions. IPU_BP still follows the live decode cursor so a player
+//! that refills from the remaining-bit count can feed a stalled block.
 mod mpeg;
 mod vlc;
 use ErrCode::*;
@@ -108,6 +110,9 @@ pub struct Ipu {
     input: Vec<u8>,
     output: VecDeque<u128>,
     pos: usize,
+    /// Live decode cursor. Equals [`Self::pos`] between commands; a stalled
+    /// macroblock leaves it ahead of the committed cursor.
+    scan: usize,
     cmd: u32,
     ctrl: u32,
     value: u32,
@@ -132,6 +137,7 @@ impl Ipu {
             input: Vec::new(),
             output: VecDeque::new(),
             pos: 0,
+            scan: 0,
             cmd: 0,
             ctrl: 0,
             value: 0,
@@ -146,14 +152,26 @@ impl Ipu {
     }
     pub fn read(&self, index: u32) -> u64 {
         let busy = self.busy as u64;
-        let q = self.input.len() / 16;
+        let (bp, q) = self.visible();
         let fifo = q.saturating_sub(2).min(8) as u64;
         match index {
             0 => self.value as u64 | busy << 63,
             1 => self.ctrl as u64 | busy << 31 | fifo | (self.output.len().min(8) as u64) << 4,
-            2 => self.pos as u64 & 127 | fifo << 8 | (q.min(2) as u64) << 16,
+            2 => bp as u64 | fifo << 8 | (q.min(2) as u64) << 16,
             _ => self.top(),
         }
+    }
+    /// Bit pointer and queued quadwords as IPU_BP shows them. Fully
+    /// consumed quadwords are hidden even while a stalled macroblock
+    /// still holds them for the retry.
+    fn visible(&self) -> (usize, usize) {
+        let mut bp = self.scan;
+        let mut bytes = self.input.len();
+        while bp >= 128 && bytes >= 16 {
+            bp -= 128;
+            bytes -= 16;
+        }
+        (bp, bytes / 16)
     }
     /// IPU_TOP: the next 32 bits. With fewer in the IPU it is BUSY and
     /// shows the bits it has, left-aligned (games test those for a start
@@ -179,11 +197,12 @@ impl Ipu {
     fn bits(&self) -> Bits<'_> {
         Bits {
             data: &self.input,
-            pos: self.pos,
+            pos: self.scan,
         }
     }
     pub fn room(&self) -> bool {
-        self.input.len()
+        let (_, q) = self.visible();
+        q * 16
             < if self.busy && self.output.is_empty() {
                 2048
             } else {
@@ -261,10 +280,12 @@ impl Ipu {
             0 => {
                 self.input.clear();
                 self.pos = (v & 127) as usize;
+                self.scan = self.pos;
                 self.value = 0
             }
             1..=5 => {
                 self.pos += (v & 63) as usize;
+                self.scan = self.pos;
                 if v >> 28 == 1 || (v >> 28 == 2 && v & (1 << 26) != 0) {
                     self.dc = [128 << ((self.ctrl >> 16 & 3).min(2)); 3]
                 }
@@ -290,6 +311,7 @@ impl Ipu {
         if convert && self.credit < CSC_MB_BUSCLK {
             return false;
         }
+        self.scan = self.pos;
         let r = self.run();
         if convert && r.is_ok() {
             self.credit -= CSC_MB_BUSCLK;
@@ -307,12 +329,35 @@ impl Ipu {
         true
     }
     fn run(&mut self) -> Result<bool> {
-        let mut cmd = self.cmd;
-        let op = cmd >> 28;
+        let input = std::mem::take(&mut self.input);
         let mut b = Bits {
-            data: &self.input,
+            data: &input,
             pos: self.pos,
         };
+        let decoded = self.run_decode(&mut b);
+        let pos = b.pos;
+        self.input = input;
+        match decoded {
+            Err(e) => {
+                self.scan = pos;
+                Err(e)
+            }
+            Ok(None) => {
+                self.consume(pos);
+                Ok(true)
+            }
+            Ok(Some((cmd, repeat))) => {
+                self.cmd = cmd;
+                self.consume(pos);
+                self.more_blocks = repeat;
+                self.draining = !repeat && self.output.len() > 8;
+                Ok(!repeat && !self.draining)
+            }
+        }
+    }
+    fn run_decode(&mut self, b: &mut Bits<'_>) -> Result<Option<(u32, bool)>> {
+        let mut cmd = self.cmd;
+        let op = cmd >> 28;
         let mut repeat = false;
         match op {
             0 | 9 => {}
@@ -325,8 +370,7 @@ impl Ipu {
                         if b.peek(8)? == 0 {
                             b.pos = b.pos.next_multiple_of(8);
                             self.ctrl |= 1 << 15;
-                            self.consume(b.pos);
-                            return Ok(true);
+                            return Ok(None);
                         }
                         if b.vlc(vlc::MBA)? != 1 {
                             return Err(Invalid);
@@ -348,7 +392,7 @@ impl Ipu {
                     dc: self.dc,
                     q: (cmd >> 16 & 31) as usize,
                 };
-                let (pixels, mask) = block.decode(&mut b, &self.iq[(!intra) as usize])?;
+                let (pixels, mask) = block.decode(b, &self.iq[(!intra) as usize])?;
                 if !slice && b.peek(8)? == 0 {
                     self.ctrl |= 1 << 15;
                     b.pos = b.pos.next_multiple_of(8)
@@ -391,7 +435,7 @@ impl Ipu {
             7 | 8 => {
                 if cmd & 2047 != 0 {
                     let size = if op == 7 { 384 } else { 1024 };
-                    if b.pos + size * 8 > self.input.len() * 8 {
+                    if b.pos + size * 8 > b.data.len() * 8 {
                         return Err(More);
                     }
                     if op == 7 {
@@ -438,16 +482,13 @@ impl Ipu {
             }
             _ => return Err(Invalid),
         }
-        self.cmd = cmd;
-        self.consume(b.pos);
-        self.more_blocks = repeat;
-        self.draining = !repeat && self.output.len() > 8;
-        Ok(!repeat && !self.draining)
+        Ok(Some((cmd, repeat)))
     }
     fn consume(&mut self, pos: usize) {
         let count = (pos / 128).min(self.input.len() / 16);
         self.input.drain(..count * 16);
-        self.pos = pos - count * 128
+        self.pos = pos - count * 128;
+        self.scan = self.pos;
     }
 
     pub fn save(&self, w: &mut Writer) {
@@ -485,6 +526,7 @@ impl Ipu {
         self.ctrl = r.u32()?;
         self.value = r.u32()?;
         self.pos = r.u32()? as usize;
+        self.scan = self.pos;
         self.threshold = r.u32()?;
         self.busy = r.u32()? != 0;
         let v = r.u32()?;

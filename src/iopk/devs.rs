@@ -394,6 +394,11 @@ impl IopKernel {
             return crate::cdvd::DISC_NONE;
         }
         if let Some(cd) = ctx.cdvd.as_deref_mut() {
+            cd.set_dma_ready(
+                self.iop.hw.dma.ch[crate::iop_bus::IOP_CH_CDVD].chcr
+                    & crate::iop_bus::IOP_CHCR_START
+                    != 0,
+            );
             cd.advance(self.iop.cpu.cycles, ctx.disc.as_deref_mut());
         }
         self.cd_reg_r(crate::cdvd::R_TYPE, ctx)

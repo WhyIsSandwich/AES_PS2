@@ -1,11 +1,12 @@
 //! Hot VU0 and VU1 micro blocks. No native pointers or cache state enter saves.
 use crate::bus::Vu1Host;
-use aruanps2_vu::{MicroPair, Vu, VuStop};
+use aruanps2_vu::{MathBackend, MicroPair, Vu, VuStop};
 use crate::code::{Piece, Pool};
 use dynasmrt::{AssemblyOffset, DynasmApi, DynasmLabelApi, VecAssembler, dynasm, x64::X64Relocation};
 type Assembler = VecAssembler<X64Relocation>;
 
 mod native;
+use native::FpMode;
 mod ahead;
 mod encode;
 mod swift;
@@ -234,7 +235,10 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
     let saved = stack - 168;
     // Eight saved registers, return address, shadow space, fifth argument.
     let delay = stack + 64 + 8 + 32;
-    let simd = aruanps2_vu::MathBackend::host() != aruanps2_vu::MathBackend::Scalar;
+    let backend = MathBackend::host();
+    let mode = if modal { FpMode::Swift }
+        else if backend == MathBackend::Avx2 { FpMode::Avx2 }
+        else { FpMode::Host };
     // Preserve machine, host and event horizon in nonvolatile registers.
     dynasm!(a; .arch x64; push rbx; push rsi; push rdi; push r12; push r13; push r14; push r15; push rbp
         // The frame is longer than a page: touch those in between.
@@ -251,16 +255,16 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
     if unit == 1 {
         for n in 0..10u8 { dynasm!(a; movups [rsp+saved+16*n as i32],Rx(6+n)); }
         dynasm!(a; xorps xmm6,xmm6; xorps xmm7,xmm7; lea rbp,[rbx+native::vi(0)]);
-        if modal { dynasm!(a; stmxcsr [rsp+swift::CALLER]; mov DWORD [rsp+swift::FAST],swift::MXCSR as i32; ldmxcsr [rsp+swift::FAST]); }
         native::keep_log(&mut a);
     }
+    mode.enter(&mut a);
     // The interpreter and the machine do not keep the clip history. For VU1
     // `execute` has just gathered it.
     if unit == 0 { dynasm!(a; mov DWORD [rbx+Vu::CLIP_KNOWN_OFFSET as i32],0); }
     dynasm!(a; mov r9,r13);
     let chain = a.offset();
     dynasm!(a; start:);
-    let shape = Shape { unit, pc, data_mask, pc_mask, simd, vi, touch };
+    let shape = Shape { unit, pc, data_mask, pc_mask, backend, vi, touch };
     // A VU1 block that fits in the budget runs a second translation without
     // budget checks, publishing pipeline state only where a later reader or
     // an exit can see it. Which in-block results a precise stall reads back
@@ -271,7 +275,7 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
         let deps = body(&mut dry, &mut scratch, &shape, None, &mut native::Exits::default(), #[cfg(feature="observe")] &mut Vec::new());
         native::Plan::new(&decoded, deps)
     });
-    let mut fast_exits = native::Exits::new(modal);
+    let mut fast_exits = native::Exits::new(mode);
     #[cfg(feature="observe")]
     let mut marks = Vec::new();
     let finish = a.new_dynamic_label();
@@ -286,12 +290,12 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
         body(&mut a, &mut fast_pairs, &shape, Some(plan), &mut fast_exits, #[cfg(feature="observe")] &mut marks);
         dynasm!(a; jmp >done; =>precise);
     }
-    let mut exits=native::Exits::new(modal);
+    let mut exits=native::Exits::new(mode);
     body(&mut a, &mut pairs, &shape, None, &mut exits, #[cfg(feature="observe")] &mut marks);
     dynasm!(a; done:);
     // These forms compare whatever the unused lanes hold: the exceptions that
     // leaves are not the next swift block's.
-    if modal { dynasm!(a; ldmxcsr [rsp+swift::FAST]); }
+    if modal { mode.resume(&mut a); }
     dynasm!(a; =>finish);
     // Continue with the same issue log until a pipeline observer,
     // a full log or the scheduler requires precise state.
@@ -306,11 +310,11 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
         ; mov eax,[rbx+tpc]; cmp eax,current; je <start
         ; mov rdx,[rsp+table]; mov rax,[rdx+rax*8]; test rax,rax; jz >leave
         ; jmp rax; leave:);
+    mode.restore(&mut a);
     native::flush(&mut a);
     if unit == 1 {
         native::land_sticky(&mut a);
         for n in 0..10u8 { dynasm!(a; movups Rx(6+n),[rsp+saved+16*n as i32]); }
-        if modal { dynasm!(a; ldmxcsr [rsp+swift::CALLER]); }
     }
     native::leave_avx2(&mut a);
     dynasm!(a; mov eax,r14d; add rsp,stack; pop rbp; pop r15; pop r14; pop r13; pop r12; pop rdi; pop rsi; pop rbx; ret);
@@ -327,14 +331,14 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
 }
 
 /// What a translated body depends on besides its pairs.
-struct Shape { unit: u8, pc: usize, data_mask: i32, pc_mask: i32, simd: bool, vi: i32, touch: bool }
+struct Shape { unit: u8, pc: usize, data_mask: i32, pc_mask: i32, backend: MathBackend, vi: i32, touch: bool }
 
 /// Translates `pairs` once: the precise form (a budget check after every
 /// pair) or, with a plan, the form for a block that fits in the budget.
 /// Returns the dependency tracker (what the body waited for).
 fn body(a: &mut Assembler, pairs: &mut [MicroPair], shape: &Shape, plan: Option<&native::Plan>, exits: &mut native::Exits,
     #[cfg(feature="observe")] marks: &mut Vec<(usize,u32)>) -> native::Dependencies {
-    let Shape { unit, pc, data_mask, pc_mask, simd, vi, touch } = *shape;
+    let Shape { unit, pc, data_mask, pc_mask, backend, vi, touch } = *shape;
     let mut deps = native::Dependencies::micro(unit);
     deps.plan = plan.cloned();
     deps.touch = touch;
@@ -375,7 +379,7 @@ fn body(a: &mut Assembler, pairs: &mut [MicroPair], shape: &Shape, plan: Option<
             if it!=0 && step!=0 { dynasm!(a;add WORD [rbx+base],step); }
         }
         let next = (pc+n+1) as i32;
-        native::emit(&mut deps,a,pair,simd,exits,n,data_mask);
+        native::emit(&mut deps,a,pair,backend,exits,n,data_mask);
         if let Some((dst,src,imm)) = update.filter(|x| x.0 != 0) {
             let from = vi + 2 * src as i32;
             let to = vi + 2 * dst as i32;
@@ -504,7 +508,7 @@ impl MacroRun {
         let mut a = Assembler::new(0);
         let clock = std::mem::offset_of!(Vu, cycle) as i32;
         let stack = (48 + LOG_PAIRS * 8 + 24) as i32;
-        let simd = aruanps2_vu::MathBackend::host() != aruanps2_vu::MathBackend::Scalar;
+        let backend = MathBackend::host();
         // RCX = machine, RDX = end clock. R14D counts issued operations.
         dynasm!(a; .arch x64; push rbx; push rsi; push rdi; push r12; push r13; push r14; sub rsp,stack
             ; mov rbx,rcx; mov rdi,rdx; xor esi,esi; xor r12d,r12d; xor r14d,r14d
@@ -515,26 +519,29 @@ impl MacroRun {
         // ready and time to spare: one check replaces those of each operation.
         let late = pairs.len() <= MACRO_LATE;
         if late { native::open_late(&mut a, pairs.len()); }
-        let mut fast_exits = native::Exits::default();
-        if late && simd {
+        let mode = FpMode::for_macros(backend, &pairs);
+        mode.enter(&mut a);
+        let mut fast_exits = native::Exits::new(mode);
+        if late && backend != MathBackend::Scalar {
             let busy = a.new_dynamic_label();
             native::all_ready(&mut a, &pairs, busy);
             let mut deps = native::Dependencies::ready();
             for (n, pair) in pairs.iter().enumerate() {
-                native::emit(&mut deps, &mut a, pair, simd, &mut fast_exits, n, 255);
+                native::emit(&mut deps, &mut a, pair, backend, &mut fast_exits, n, 255);
             }
             dynasm!(a; mov r14d,pairs.len() as i32; jmp ->leave; =>busy);
         }
         let mut deps = native::Dependencies::new();
-        let mut exits = native::Exits::default();
+        let mut exits = native::Exits::new(mode);
         for (n, pair) in pairs.iter().enumerate() {
             // One record per operation at most: the log only needs a commit
             // when it would be full, not every block.
             if n != 0 && n % MACRO_FLUSH == 0 { native::flush(&mut a); }
             dynasm!(a; mov r14d,n as i32; cmp r9,rdi; jae ->leave);
-            native::emit(&mut deps, &mut a, pair, simd, &mut exits, n, 255);
+            native::emit(&mut deps, &mut a, pair, backend, &mut exits, n, 255);
         }
         dynasm!(a; mov r14d,pairs.len() as i32; ->leave:);
+        mode.restore(&mut a);
         native::settled(&mut a);
         if late { native::close_late(&mut a); } else { native::flush(&mut a); }
         native::leave_avx2(&mut a);
@@ -755,6 +762,29 @@ mod tests {
     /// register) over a few registers (dependent stalls), operands of every
     /// class (zero, denormal, tiny, ordinary, huge, exponent 255), results
     /// and flags still in flight from earlier operations, every budget.
+    #[test]
+    fn macro_budgets_and_helpers_preserve_the_host_mode() {
+        if !std::is_x86_feature_detected!("avx2") { return; }
+        let words = [0x4be2_0868, 0x4bc4_196a, 0x4be1_20ed, 0x4be2_08e8];
+        let ops: Vec<_> = words.iter().map(|&w| aruanps2_vu::decode_macro(w).unwrap()).collect();
+        let run = MacroRun::compile(&words).unwrap();
+        for value in [0x3e92_0123, 0x7fff_ffff, 0x0080_0000] {
+            for budget in [0, 1, 2, 3, 20] {
+                let mut fast = Vu::new(0);
+                fast.vf[1] = [0x3f80_0123; 4];
+                fast.vf[2] = [0x3f80_0765; 4];
+                fast.vf[4] = [value; 4];
+                let mut slow = fast.clone();
+                let issued = crate::code::check_mxcsr(|| run.run(&mut fast, budget));
+                assert_eq!(issued, slow.issue_run(&ops, budget));
+                let (mut a, mut b) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
+                fast.save(&mut a);
+                slow.save(&mut b);
+                assert!(a.buf == b.buf, "value {value:08x}, budget {budget}");
+            }
+        }
+    }
+
     #[test]
     fn compiled_macro_runs_issue_like_the_interpreter() {
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
@@ -992,6 +1022,7 @@ mod tests {
     /// memory that depend on each other.
     #[test]
     fn swift_blocks_match_the_interpreter() {
+        if !swift::available() { return; }
         let mut seed = 0x3C6E_F372_FE94_F82Bu64;
         let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
         let mut gif = GifUnit::new();
@@ -1019,7 +1050,7 @@ mod tests {
             vu.status = 0xc0 | next() as u16 & 0xf3f;
             vu.mac = next() as u16;
             vu.clip = next() as u32 & 0xff_ffff;
-            (vu.i, vu.q) = (value(next()), value(next()));
+            (vu.i, vu.q, vu.p) = (value(next()), value(next()), value(next()));
             (vu.top, vu.itop) = (next() as u16 & 0x3ff, next() as u16 & 0x3ff);
             vu.cycle = match trial % 3 { 0 => 0, 1 => next() % (1 << 40), _ => (1 << 32) - next() % 48 };
             // Few registers: dependences. Many: evictions.
@@ -1052,7 +1083,7 @@ mod tests {
                 let (it, is, id) = ((s >> 16) as u32 % 15, (s >> 20) as u32 % 16, (s >> 24) as u32 % 15);
                 let far = (s >> 32) as u32;
                 let two = |code: u32, t: u32, s: u32| 0x8000_003c | dest << 21 | t << 16 | s << 11 | (code >> 2) << 6 | code & 3;
-                let mut lower = match (s >> 40) % 40 {
+                let mut lower = match (s >> 40) % 44 {
                     0..=4 => dest << 21 | ft << 16 | is << 11 | far & 0x7ff,
                     5..=7 => 1 << 25 | dest << 21 | it << 16 | fs << 11 | far & 0x7ff,
                     8 | 9 => two(0x34, ft, is),
@@ -1075,6 +1106,11 @@ mod tests {
                     29 | 30 => (0x18 + [0, 2, 3][far as usize % 3]) << 25 | it << 16 | is << 11,
                     31 => 0x1c << 25 | it << 16,
                     32 => [0x10, 0x12, 0x13][far as usize % 3] << 25 | (far >> 8) & 0xff_ffff,
+                    // ESADD ERSADD ELENG, and ERLENG, which has no such form.
+                    40 | 41 => 0x8000_0000 | fs << 11 | if far & 15 == 0 { 0x73f } else { [0x73c, 0x73d, 0x73e, 0x73e][(far >> 4) as usize & 3] },
+                    // MFP, WAITP.
+                    42 => two(0x64, ft, 0),
+                    43 => if far & 3 == 0 { 0x8000_07bf } else { two(0x64, ft, 0) },
                     // Forward branches: any condition, BAL.
                     33..=35 if n + 8 < len => [0x20, 0x21, 0x28, 0x29, 0x2c, 0x2d, 0x2e, 0x2f][far as usize & 7] << 25 | it << 16 | is << 11 | 1 + (far >> 4) % 5,
                     // Back to the start three times.
@@ -1139,6 +1175,41 @@ mod tests {
         assert_eq!(TOTAL.get(), Some(committed as u32));
     }
 
+    #[test]
+    fn swift_shifts_only_for_dependencies_of_the_first_pair() {
+        if !swift::available() { return; }
+        let mut gif = GifUnit::new();
+        let mut host = Vu1Host { gif: &mut gif };
+        // A producer just issued. VF1 is consumed at cycle 0, VF3 at
+        // cycle 1. A stall on VF1 moves the six pairs before the E bit
+        // by three cycles. A later stall needs the exact translation.
+        for (reg, budget, swift) in [(1, 9, true), (1, 8, false), (3, 12, false), (5, 6, true)] {
+            let mut cache = Cache::new();
+            cache.enabled = true;
+            let mut fast = Vu::new(1);
+            fast.status = 0xc0;
+            fast.cycle = u32::MAX as u64 - 1;
+            for v in &mut fast.vf[1..] { *v = [0x3f80_0123; 4]; }
+            let write = 0x4be7_3000 | reg << 6 | 0x28;
+            fast.issue_macro(&aruanps2_vu::decode_macro(write).unwrap());
+            for (n, pair) in fast.micro.chunks_exact_mut(8).take(8).enumerate() {
+                let s = if n == 0 { 1 } else { 3 };
+                let end = if n == 6 { aruanps2_vu::E_BIT } else { 0 };
+                let up = end | 15 << 21 | 2 << 16 | s << 11 | (8 + n as u32) << 6 | 0x2a;
+                pair[..4].copy_from_slice(&LOWER_NOP.to_le_bytes());
+                pair[4..].copy_from_slice(&up.to_le_bytes());
+            }
+            fast.start(0);
+            let mut slow = fast.clone();
+            assert_eq!(cache.run(&mut fast, &mut host, budget), slow.run(budget, &mut host));
+            let (mut a, mut b) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
+            fast.save(&mut a);
+            slow.save(&mut b);
+            assert!(a.buf == b.buf, "vf{reg} budget {budget}");
+            assert_eq!(cache.links[2 * BAILS + 1] > 0, swift, "vf{reg} budget {budget}");
+        }
+    }
+
     /// Runs `lowers` (no upper operations) as one VU1 program and hands out
     /// the unit with how many swift blocks made it.
     fn one_swift_program(vu: &mut Vu, lowers: &[u32]) -> usize {
@@ -1171,6 +1242,33 @@ mod tests {
             let swift = one_swift_program(&mut vu, &[NOP, 0x8000_03be | 2 << 16 | 1 << 11, 0x8000_03bf, NOP, NOP, NOP, NOP, NOP]);
             assert!(swift > 0);
             assert_eq!(vu.q, aruanps2_vu::float::rsqrt(a, b).v, "{a:08x} / sqrt({b:08x})");
+        }
+    }
+
+    /// ELENG and the MFP that takes its result up stay in one swift block, as
+    /// does a second one with the first still in flight, and P is what the
+    /// interpreter makes of it.
+    #[test]
+    fn swift_blocks_keep_the_elementary_unit() {
+        if !swift::available() { return; }
+        const NOP: u32 = 0x8000_033c;
+        const WAITP: u32 = 0x8000_07bf;
+        let length = |fs: u32| 0x8000_073e | fs << 11;
+        let mfp = |ft: u32| 0x8000_067c | 15 << 21 | ft << 16;
+        for wait in [&[NOP; 20][..], &[WAITP], &[length(4), NOP, mfp(6), WAITP]] {
+            let program = [&[NOP, length(3)][..], wait, &[mfp(5), NOP, NOP]].concat();
+            let mut vu = Vu::new(1);
+            vu.vf[3] = [3.0f32, 4.0, 12.0, 0.0].map(f32::to_bits);
+            vu.vf[4] = [1.1f32, -2.3, 0.7, 9.0].map(f32::to_bits);
+            let mut slow = vu.clone();
+            assert_eq!(one_swift_program(&mut vu, &program), 1, "one block");
+            slow.micro.copy_from_slice(&vu.micro);
+            slow.status = 0xc0;
+            slow.start(0);
+            let mut gif = GifUnit::new();
+            assert_eq!(slow.run(1000, &mut Vu1Host { gif: &mut gif }), VuStop::Ended);
+            assert_eq!((vu.vf, vu.p, vu.cycle), (slow.vf, slow.p, slow.cycle));
+            if wait.len() != 4 { assert_eq!(vu.vf[5], [13f32.to_bits(); 4]); } else { assert_eq!(vu.vf[6], [13f32.to_bits(); 4]); }
         }
     }
 

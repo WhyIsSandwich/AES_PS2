@@ -113,6 +113,8 @@ impl Gif {
 
     /// Feeds one quadword of `path` (0..=2 for PATH1..PATH3).
     pub fn qword(&mut self, path: usize, q: [u32; 4], gs: &mut Gs) -> GifEvent {
+        #[cfg(feature = "observe")]
+        crate::observe::gs_prep(|s| s.qword[path] += 1);
         let Gif { paths, memo } = self;
         let p = &mut paths[path];
         let lo = q[0] as u64 | (q[1] as u64) << 32;
@@ -222,6 +224,10 @@ impl Gif {
             }
             None => false,
         };
+        #[cfg(feature = "observe")]
+        crate::observe::gs_prep(|s| {
+            if hit { s.drawctx_memo_hit += 1; } else { s.drawctx_memo_miss += 1; }
+        });
         if !hit {
             let regs = addrs.map(|a| gs.regs[a as usize]);
             *memo = Some(CtxMemo { attr, regs, ctx: super::DrawCtx::from_regs(&gs.regs, attr) });
@@ -244,6 +250,8 @@ impl Gif {
         let left = ((t.h-t.y)*t.w-t.x)*bits - t.nbits;
         let n = data.len().min(p.left as usize).min((left/128) as usize).min(16);
         if n < 2 { return None; }
+        #[cfg(feature = "observe")]
+        let started = crate::observe::clock();
         let events = gs.events.as_mut()?;
         let mut words = [0u64; 32];
         for (pair, q) in words.chunks_exact_mut(2).zip(&data[..n]) {
@@ -273,6 +281,12 @@ impl Gif {
         t.x = x%t.w;
         if t.y == t.h { *t = Default::default(); }
         p.left -= n as u32;
+        #[cfg(feature = "observe")]
+        crate::observe::gs_prep(|s| {
+            s.images_batch += 1;
+            s.images_qw += n as u64;
+            s.images_ns += crate::observe::since(started);
+        });
         Some((n, if p.left == 0 { Self::finish(p) } else { GifEvent::InTag }))
     }
 
@@ -284,11 +298,17 @@ impl Gif {
         if !p.active || p.flg != FLG_PACKED { return None; }
         if p.reg == 0 {
             let run = &data[..data.len().min(p.left as usize)];
+            #[cfg(feature = "observe")]
+            let started = crate::observe::clock();
             if let Some((n, q)) = super::run::take(gs, p.regs, p.nreg, p.q, run) {
+                #[cfg(feature = "observe")]
+                crate::observe::gs_prep(|s| s.run_ns += crate::observe::since(started));
                 p.q = q;
                 p.left -= n as u32;
                 return Some((n, if p.left == 0 { Self::finish(p) } else { GifEvent::InTag }));
             }
+            #[cfg(feature = "observe")]
+            crate::observe::gs_prep(|s| s.run_ns += crate::observe::since(started));
         }
         // A list repeating one three-register record (up to five vertices
         // per loop) feeds the same writes as the record alone.
@@ -314,7 +334,15 @@ impl Gif {
         let count = data.len().min(p.left as usize) / N * N;
         if count < 3*N { return None; }
         let data = &data[..count];
+        #[cfg(feature = "observe")]
+        let started = crate::observe::clock();
         Self::kicks::<N>(p, data, gs);
+        #[cfg(feature = "observe")]
+        crate::observe::gs_prep(|s| {
+            s.vertices_batch += 1;
+            s.vertices += (count / N) as u64;
+            s.vertices_ns += crate::observe::since(started);
+        });
         p.left -= count as u32;
         Some((count, if p.left == 0 { Self::finish(p) } else { GifEvent::InTag }))
     }

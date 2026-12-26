@@ -15,6 +15,7 @@
 use aruan_snap::{Reader, Writer};
 
 use crate::gs::gif::{FLG_IMAGE, FLG_PACKED, FLG_REGLIST};
+use crate::gs::regs::{FINISH, LABEL, SIGNAL};
 use crate::gs::{Gif, GifEvent, Gs};
 
 pub const GIF_CTRL: u32 = 0x1000_3000;
@@ -148,14 +149,28 @@ impl Qw {
     }
 }
 
+/// An XGKICK: the clock its pair began issuing at, the length of the queue
+/// before its packet, and whether the EE can notice when the packet arrives
+/// (it writes SIGNAL, FINISH or LABEL).
+pub type Kick = (u64, usize, bool);
+
+/// The first of `kicks` before `end` that has to arrive on time: one the EE
+/// can notice, or any if `all`.
+pub(crate) fn first_stop(kicks: &[Kick], end: u64, all: bool) -> Option<u64> {
+    kicks.iter().take_while(|k| k.0 < end).find(|k| all || k.2).map(|k| k.0)
+}
+
 /// The GIF: arbitration, registers, per-path input queues.
 pub struct GifUnit {
     pub parser: Gif,
     /// PATH1: packets copied out of VU1 data memory by XGKICK.
     pub p1: Qw,
-    /// When set (a VU1 running on its own thread): per XGKICK, the clock its
-    /// pair began issuing at and the PATH1 length before the packet.
-    pub p1_marks: Option<Vec<(u64, usize)>>,
+    /// When set (a VU1 that runs ahead of the machine): the XGKICKs.
+    pub p1_marks: Option<Vec<Kick>>,
+    /// Packets of a VU1 that ran ahead of the machine, and their marks:
+    /// not kicked yet, see [`GifUnit::release`].
+    early: Qw,
+    early_marks: Vec<Kick>,
     /// PATH2: VIF1 DIRECT data.
     pub p2: Qw,
     /// PATH3: the GIF FIFO (DMA ch2, 0x1000_6000).
@@ -194,6 +209,8 @@ impl GifUnit {
             parser: Gif::new(),
             p1: Qw::new(),
             p1_marks: None,
+            early: Qw::new(),
+            early_marks: Vec::new(),
             p2: Qw::new(),
             p3: Qw::new(),
             owner: 0,
@@ -215,8 +232,58 @@ impl GifUnit {
     /// Assumption: queued PATH1 / PATH2 data is dropped too.
     pub fn reset(&mut self) {
         let mask = self.vif_mask;
-        *self = GifUnit::new();
+        // Not kicked yet: the reset comes before them.
+        let (early, early_marks) = (std::mem::take(&mut self.early), std::mem::take(&mut self.early_marks));
+        *self = GifUnit { early, early_marks, ..GifUnit::new() };
         self.vif_mask = mask;
+    }
+
+    /// Runs VU1 ahead of the machine: its packets are held back until
+    /// [`GifUnit::release`] reaches the clock of their XGKICK.
+    pub(crate) fn ahead<T>(&mut self, run: impl FnOnce(&mut GifUnit) -> T) -> T {
+        std::mem::swap(&mut self.p1, &mut self.early);
+        self.p1_marks = Some(std::mem::take(&mut self.early_marks));
+        let result = run(self);
+        self.early_marks = self.p1_marks.take().unwrap_or_default();
+        std::mem::swap(&mut self.p1, &mut self.early);
+        result
+    }
+
+    /// The clock of the first XGKICK still held back.
+    #[inline]
+    pub(crate) fn next_kick(&self) -> Option<u64> {
+        self.early_marks.first().map(|m| m.0)
+    }
+
+    /// The first packet held back that has to arrive on time before `end`.
+    #[inline]
+    pub(crate) fn next_stop(&self, end: u64, all: bool) -> Option<u64> {
+        first_stop(&self.early_marks, end, all)
+    }
+
+    /// A queued packet may stay queued where the EE can see it: the GIF is
+    /// paused, or another path has it.
+    #[inline]
+    pub(crate) fn queues(&self) -> bool {
+        self.owner != 0 || self.ctrl & CTRL_PSE != 0
+    }
+
+    /// The machine reached `now`: queues the packets kicked before it.
+    #[inline]
+    pub(crate) fn release(&mut self, now: u64) {
+        if self.next_kick().is_none_or(|at| at >= now) { return; }
+        let n = self.early_marks.partition_point(|m| m.0 < now);
+        let end = self.early_marks.get(n).map_or(self.early.len(), |m| m.1);
+        self.p1.push_slice(&self.early.as_slice()[..end]);
+        self.early.drain_front(end);
+        self.early_marks.drain(..n);
+        for m in &mut self.early_marks { m.1 -= end; }
+    }
+
+    /// VU1 was stopped before it got to the packets held back.
+    pub(crate) fn forget_early(&mut self) {
+        self.early.clear();
+        self.early_marks.clear();
     }
 
     pub fn p3_masked(&self) -> bool {
@@ -268,7 +335,7 @@ impl GifUnit {
     /// data go out); a packet longer than the memory is cut there.
     pub fn xgkick(&mut self, data: &[u8], qaddr: u16) -> u32 {
         #[cfg(feature="observe")]
-        let start = std::time::Instant::now();
+        let start = crate::observe::clock();
         let nq = (data.len() / 16) as u32;
         let rd = |q: u32| -> [u32; 4] {
             let o = ((q % nq) * 16) as usize;
@@ -278,6 +345,7 @@ impl GifUnit {
         };
         let mut a = qaddr as u32;
         let mut total = 0u32;
+        let mut noticed = false;
         loop {
             let t = rd(a);
             self.p1.push_back(t);
@@ -313,9 +381,18 @@ impl GifUnit {
                 a+=span;
             }
             total+=count;
+            let regs = t[2] as u64 | (t[3] as u64) << 32;
+            if flg == FLG_PACKED && self.p1_marks.is_some() {
+                let packet = &self.p1.as_slice()[self.p1.len() - count as usize..];
+                for r in (0..nreg).filter(|r| regs >> (4 * r) & 0xF == 0xE) {
+                    noticed |= packet.iter().skip(r as usize).step_by(nreg as usize)
+                        .any(|q| matches!(q[2] as u8, SIGNAL | FINISH | LABEL));
+                }
+            }
             if eop || total >= nq {
+                if let Some(kick) = self.p1_marks.as_mut().and_then(|m| m.last_mut()) { kick.2 = noticed; }
                 #[cfg(feature="observe")]
-                crate::observe::KICK_NS.update(|ns| ns + start.elapsed().as_nanos() as u64);
+                crate::observe::KICK_NS.update(|ns| ns + crate::observe::since(start));
                 return total;
             }
         }

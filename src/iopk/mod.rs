@@ -2030,7 +2030,11 @@ impl IopSide for IopKernel {
     }
 
     fn load(&mut self, r: &mut Reader) -> Result<(), String> {
-        if r.u32()? != STATE_MAGIC {
+        let magic = r.u32()?;
+        if magic != STATE_MAGIC {
+            if magic == 0x3150_4F49 {
+                return Err("savestate has a real IOP CPU state; boot with a BIOS".into());
+            }
             return Err("savestate has no built-in IOP kernel state".into());
         }
         let version = r.u32()?;

@@ -213,6 +213,39 @@ impl QSlot {
     }
 }
 
+/// A P result in flight, as compiled code reads and writes it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PSlot {
+    due: u64,
+    val: u32,
+    live: u32,
+}
+
+/// The P results in flight, oldest first. An operation issues at the
+/// earliest one cycle before the previous result lands, so two are enough;
+/// the second is only live behind a live first one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PQueue([PSlot; 2]);
+
+impl PQueue {
+    #[inline]
+    fn live(&self) -> &[PSlot] { &self.0[..self.0.iter().take_while(|s| s.live != 0).count()] }
+    #[inline]
+    fn last(&self) -> Option<&PSlot> { self.live().last() }
+    fn push(&mut self, due: u64, val: u32) {
+        let n = self.live().len();
+        self.0[n] = PSlot { due, val, live: 1 };
+    }
+    /// Takes the oldest result if it is due.
+    #[inline]
+    fn land(&mut self, now: u64) -> Option<u32> {
+        let [first, second] = self.0;
+        (first.live != 0 && first.due <= now).then(|| { self.0 = [second, PSlot::default()]; first.val })
+    }
+}
+
 /// Where an upper result goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dst {
@@ -320,7 +353,7 @@ pub struct Vu {
     /// Every VF result in flight is ready by this clock.
     settled: u64,
     q_pend: QSlot,
-    p_pend: Vec<(u64, u32)>,
+    p_pend: PQueue,
     flag_q: std::collections::VecDeque<FlagEv>,
     /// Flag records of compiled macro runs nothing has looked at yet, in
     /// issue order and all newer than `flag_q`. [`Vu::settle`] and every
@@ -942,7 +975,7 @@ impl Vu {
             vf_ready: [[0; 4]; 32],
             settled: 0,
             q_pend: QSlot::default(),
-            p_pend: Vec::new(),
+            p_pend: PQueue::default(),
             flag_q: std::collections::VecDeque::with_capacity(8),
             late: Some(Box::new([[0; 2]; LATE])),
             late_len: 0,
@@ -977,7 +1010,7 @@ impl Vu {
         self.branch = None;
         self.vf_ready = [[0; 4]; 32];
         self.q_pend = QSlot::default();
-        self.p_pend.clear();
+        self.p_pend = PQueue::default();
         self.flag_q.clear();
         self.late_len = 0;
         self.behind = 0;
@@ -1123,6 +1156,12 @@ impl Vu {
     pub const Q_VAL_OFFSET: usize = std::mem::offset_of!(Vu,q_pend) + std::mem::offset_of!(QSlot,val);
     pub const Q_FLAGS_OFFSET: usize = std::mem::offset_of!(Vu,q_pend) + std::mem::offset_of!(QSlot,sflags);
     pub const Q_LIVE_OFFSET: usize = std::mem::offset_of!(Vu,q_pend) + std::mem::offset_of!(QSlot,live);
+    /// The two P results in flight, oldest first, 16 bytes each: due clock
+    /// (u64), value (u32), live flag (u32). Landing copies the value to `p` and
+    /// moves the second into the place of the first.
+    pub const P_DUE_OFFSET: usize = std::mem::offset_of!(Vu,p_pend) + std::mem::offset_of!(PSlot,due);
+    pub const P_VAL_OFFSET: usize = std::mem::offset_of!(Vu,p_pend) + std::mem::offset_of!(PSlot,val);
+    pub const P_LIVE_OFFSET: usize = std::mem::offset_of!(Vu,p_pend) + std::mem::offset_of!(PSlot,live);
 
     /// The clip history: issue clocks (4 x u32, newest first), judgements
     /// (u64, newest in bits 5-0) and whether they are known (u32).
@@ -1175,7 +1214,7 @@ impl Vu {
     pub fn native_scalar_sync(&mut self, ready:u64, wait:u32) -> u64 {
         let until = match wait {
             1 => self.q_pend.get().map_or(ready,|q| ready.max(q.due)),
-            2 | 3 => self.p_pend.last().map_or(ready,|&(due,_)| ready.max(due-(wait==3) as u64)),
+            2 | 3 => self.p_pend.last().map_or(ready,|p| ready.max(p.due-(wait==3) as u64)),
             _ => ready,
         };
         self.cycle=until;
@@ -1189,7 +1228,7 @@ impl Vu {
 
     pub fn queue_efu(&mut self, op:efu::Efu, fs:u8, field:u8) {
         let value=efu::eval(op,self.vf[fs as usize],field as usize);
-        self.p_pend.push((self.cycle+op.latency(),value));
+        self.p_pend.push(self.cycle+op.latency(),value);
     }
 
     /// Exact result for exceptional arithmetic operands and baseline hosts.
@@ -1476,12 +1515,12 @@ impl Vu {
             Lower::Efu { .. } if self.unit == 1 => {
                 // Throughput = latency - 1: the next may issue one cycle
                 // before the previous result lands.
-                if let Some(&(due, _)) = self.p_pend.last() {
+                if let Some(&PSlot { due, .. }) = self.p_pend.last() {
                     until = until.max(due - 1);
                 }
             }
             Lower::Waitp => {
-                if let Some(&(due, _)) = self.p_pend.last() {
+                if let Some(&PSlot { due, .. }) = self.p_pend.last() {
                     until = until.max(due);
                 }
             }
@@ -1510,13 +1549,7 @@ impl Vu {
             apply_q(&mut self.q, &mut self.status, q);
             self.q_pend = QSlot::default();
         }
-        while let Some(&(due, v)) = self.p_pend.first() {
-            if due > now {
-                break;
-            }
-            self.p = v;
-            self.p_pend.remove(0);
-        }
+        while let Some(v) = self.p_pend.land(now) { self.p = v; }
     }
 
     /// Lands everything in flight now.
@@ -1528,10 +1561,10 @@ impl Vu {
         if let Some(q) = std::mem::take(&mut self.q_pend).get() {
             apply_q(&mut self.q, &mut self.status, q);
         }
-        if let Some(&(_, v)) = self.p_pend.last() {
-            self.p = v;
+        if let Some(last) = self.p_pend.last() {
+            self.p = last.val;
         }
-        self.p_pend.clear();
+        self.p_pend = PQueue::default();
         self.vf_ready = [[0; 4]; 32];
     }
 
@@ -1546,7 +1579,7 @@ impl Vu {
         if let Some(p) = self.q_pend.get() {
             apply_q(&mut q, &mut status, p);
         }
-        let p = self.p_pend.last().map_or(self.p, |&(_, v)| v);
+        let p = self.p_pend.last().map_or(self.p, |p| p.val);
         (mac, status, clip, q, p)
     }
 
@@ -1573,8 +1606,8 @@ impl Vu {
         if let Some(q) = self.q_pend.get() {
             until = until.max(q.due);
         }
-        if let Some(&(d, _)) = self.p_pend.last() {
-            until = until.max(d);
+        if let Some(p) = self.p_pend.last() {
+            until = until.max(p.due);
         }
         until - self.cycle
     }
@@ -2083,7 +2116,7 @@ impl Vu {
                 // Assumption: VU0 has no EFU; its EFU opcodes do nothing.
                 if self.unit == 1 {
                     let v = efu::eval(op, self.vf[fs as usize], fsf as usize);
-                    self.p_pend.push((issue + op.latency(), v));
+                    self.p_pend.push(issue + op.latency(), v);
                 }
             }
         }
@@ -2339,10 +2372,10 @@ impl Vu {
         w.u64(q.due);
         w.u32(q.val);
         w.u16(q.sflags);
-        w.u32(self.p_pend.len() as u32);
-        for &(d, v) in &self.p_pend {
-            w.u64(d);
-            w.u32(v);
+        w.u32(self.p_pend.live().len() as u32);
+        for p in self.p_pend.live() {
+            w.u64(p.due);
+            w.u32(p.val);
         }
         w.u32(self.flag_q.len() as u32);
         for e in &self.flag_q {
@@ -2410,9 +2443,9 @@ impl Vu {
         if n > 2 {
             return Err("VU savestate: bad EFU queue".into());
         }
-        self.p_pend.clear();
+        self.p_pend = PQueue::default();
         for _ in 0..n {
-            self.p_pend.push((r.u64()?, r.u32()?));
+            self.p_pend.push(r.u64()?, r.u32()?);
         }
         let n = r.u32()? as usize;
         if n > 16 {

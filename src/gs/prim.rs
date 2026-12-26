@@ -75,12 +75,14 @@ impl DrawCtx {
 
     /// Snapshot of the registers selected by `attr.ctxt`.
     pub fn from_regs(r: &[u64; NREGS], attr: PrimAttr) -> Self {
+        #[cfg(feature = "observe")]
+        let started = crate::observe::clock();
         let c = attr.ctxt as usize;
         let tex0 = Tex0::from(r[TEX0_1 as usize + c]);
         let tex1 = Tex1::from(r[TEX1_1 as usize + c]);
         let m1 = Miptbp::from(r[MIPTBP1_1 as usize + c]);
         let m2 = Miptbp::from(r[MIPTBP2_1 as usize + c]);
-        Self {
+        let ctx = Self {
             attr,
             tex0,
             clamp: Clamp::from(r[CLAMP_1 as usize + c]),
@@ -99,7 +101,13 @@ impl DrawCtx {
             colclamp: r[COLCLAMP as usize] & 1 != 0,
             pabe: r[PABE as usize] & 1 != 0,
             scanmsk: r[SCANMSK as usize] as u32 & 3,
-        }
+        };
+        #[cfg(feature = "observe")]
+        crate::observe::gs_prep(|s| {
+            s.drawctx_decode += 1;
+            s.drawctx_ns += crate::observe::since(started);
+        });
+        ctx
     }
 
     /// Snapshot from the values of [`DrawCtx::addresses`]: the same decode as
@@ -219,6 +227,8 @@ impl Gs {
                 log.push(prim);
             }
             if let Some(ev) = self.events.as_mut() {
+                #[cfg(feature = "observe")]
+                crate::observe::gs_prep(|s| s.prim_emit += 1);
                 ev.push(super::GsEvent::Prim(prim));
             }
         }

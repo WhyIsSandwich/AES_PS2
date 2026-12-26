@@ -126,6 +126,8 @@ impl Gs {
         if t.dir != XFER_HOST_TO_LOCAL {
             return;
         }
+        #[cfg(feature = "observe")]
+        crate::observe::gs_prep(|s| s.hwreg += 1);
         if let Some(ev) = self.events.as_mut() {
             use super::GsEvent;
             // Events are sized for a complete triangle. Keep adjacent

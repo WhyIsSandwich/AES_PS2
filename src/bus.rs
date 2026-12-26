@@ -333,6 +333,11 @@ pub struct Bus {
     /// while a program runs there.
     #[cfg(target_arch = "x86_64")]
     pub(crate) vu1_ahead: Option<Box<crate::vujit::Ahead>>,
+    /// VU1 ran on to its program's end while it held VIF1: the clock of that
+    /// end and the pair it left. Until then the unit reads as running.
+    pub(crate) vu1_end: Option<(u64, u32)>,
+    /// The clock of the instruction the EE is stepping through.
+    pub(crate) ee_now: u64,
     /// Stop reasons per VU (`VPU_STOP_*`), shown in VPU-STAT.
     pub vpu_stop: [u8; 2],
     pub cmsar1: u32,
@@ -398,7 +403,7 @@ impl VuHost for Vu1Host<'_> {
     }
     fn xgkick_at(&mut self, data: &[u8], qaddr: u16, start: u64) -> u32 {
         if let Some(marks) = &mut self.gif.p1_marks {
-            marks.push((start, self.gif.p1.len()));
+            marks.push((start, self.gif.p1.len(), false));
         }
         self.gif.xgkick(data, qaddr)
     }
@@ -434,6 +439,8 @@ impl Bus {
             vu1: Vu::new(1),
             #[cfg(target_arch = "x86_64")]
             vu1_ahead: None,
+            vu1_end: None,
+            ee_now: 0,
             vpu_stop: [0; 2],
             cmsar1: 0,
             sif: Sif::new(),
@@ -468,6 +475,27 @@ impl Bus {
         self.hw[o..o + 4].copy_from_slice(&v.to_le_bytes());
     }
 
+    /// VU1 kicked packets the machine has not queued yet. The GIF's
+    /// registers then depend on the very cycle of an access.
+    #[inline]
+    pub(crate) fn kicks_pending(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if self.vu1_ahead.as_ref().is_some_and(|a| a.kicked()) { return true; }
+        self.gif.next_kick().is_some()
+    }
+
+    /// The EE looks at the GIF between two service points: the packets VU1
+    /// kicked by now go through first. None of them is one that has to stop
+    /// the machine, see `Ps2::service_point`.
+    #[inline]
+    fn deliver_kicks(&mut self) {
+        if !self.kicks_pending() || !self.dma_held_by_vu1() { return; }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(a) = &mut self.vu1_ahead { a.deliver_until(self.ee_now, &mut self.gif); }
+        self.gif.release(self.ee_now);
+        if !self.gif.p1.is_empty() { self.gif.service(&mut self.gs); }
+    }
+
     /// 32-bit register read in 0x1000_0000-0x1000_FFFF.
     pub fn hw_read32(&mut self, addr: u32) -> u32 {
         let a = addr & !3;
@@ -481,7 +509,10 @@ impl Bus {
                     r as u32
                 }
             }
-            0x1000_3000..=0x1000_37FF => self.gif.read(a),
+            0x1000_3000..=0x1000_37FF => {
+                self.deliver_kicks();
+                self.gif.read(a)
+            }
             0x1000_3800..=0x1000_3BFF => self.vif0.read(a - vif::VIF0_REGS),
             0x1000_3C00..=0x1000_3FFF => self.vif1.read(a - vif::VIF1_REGS),
             0x1000_4000..=0x1000_7FFF => 0,
@@ -522,6 +553,7 @@ impl Bus {
                 self.kick = true;
             }
             0x1000_3000..=0x1000_37FF => {
+                self.deliver_kicks();
                 self.gif.write(a, v);
                 self.kick = true;
             }
@@ -869,12 +901,20 @@ impl Bus {
     }
 
     pub fn write_fbrst(&mut self, v: u32) {
+        // What VU1 kicked before it is stopped goes out.
+        if v >> 8 & (FB_FB | FB_RS) != 0 { self.deliver_kicks(); }
         #[cfg(target_arch = "x86_64")]
         if let Some(a) = &mut self.vu1_ahead {
             a.force_join(&mut self.vu1, &mut self.vif1);
         }
         for (u, sh) in [(0usize, 0u32), (1, 8)] {
             let b = v >> sh;
+            if u == 1 && b & (FB_FB | FB_RS) != 0 {
+                self.vu1_end = None;
+                self.gif.forget_early();
+                #[cfg(target_arch = "x86_64")]
+                if let Some(a) = &mut self.vu1_ahead { a.forget(); }
+            }
             let vu = if u == 0 { &mut self.vu0 } else { &mut self.vu1 };
             if b & FB_FB != 0 {
                 vu.force_break();

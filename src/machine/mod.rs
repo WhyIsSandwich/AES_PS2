@@ -109,13 +109,12 @@ pub const LONG_FIELD_IS_EVEN: bool = true;
 /// Picture shown before the first V-BLANK and while both read circuits
 /// are off (assumption: black, 640 x 448).
 pub const BLANK_PICTURE: (usize, usize) = (640, 448);
-/// GS events buffered for the GPU renderer before they are submitted
-/// mid-frame (bounds the buffer during big uploads; otherwise everything
-/// goes at the vertical blank or at a sync point).
-pub const GPU_FLUSH_EVENTS: usize = 1 << 16;
-/// At 3x and 4x the GPU shades at least nine samples per native pixel.
-/// Start rasterizing earlier so scanout overlaps less of the next field.
-const SCALED_FLUSH_EVENTS: usize = 1 << 13;
+/// GS work (`GsEvent::weight`) buffered for the GPU renderer before it is
+/// submitted mid-field; the rest goes at the vertical blank or at a sync
+/// point. Low enough that the GPU draws while the field still runs: held
+/// back to the vertical blank, a field's drawing makes a short next field
+/// wait for its picture.
+pub const GPU_FLUSH_EVENTS: usize = 1 << 13;
 
 const STATE_MAGIC: &[u8; 8] = b"APS2ST01";
 /// 2: the RDRAM controller, CDVD, SIO2 and SPU2 joined the state.
@@ -134,6 +133,28 @@ fn gunzip_state(data: &[u8]) -> Result<Vec<u8>, String> {
         .read_to_end(&mut raw)
         .map_err(|e| format!("savestate gzip: {e}"))?;
     Ok(raw)
+}
+
+fn raw_state_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.starts_with(&[0x1f, 0x8b]) {
+        gunzip_state(data)
+    } else {
+        Ok(data.to_vec())
+    }
+}
+
+/// Built-in kernel snapshots store `IOPK`, a kernel version, then the
+/// IOP CPU (`IOP1`). A real-BIOS snapshot stores the CPU first.
+fn iop_kernel_snapshot(raw: &[u8]) -> bool {
+    const CPU: u32 = 0x3150_4F49; // "IOP1"
+    raw.windows(12).any(|w| {
+        let magic = u32::from_le_bytes(w[0..4].try_into().unwrap());
+        let version = u32::from_le_bytes(w[4..8].try_into().unwrap());
+        let cpu = u32::from_le_bytes(w[8..12].try_into().unwrap());
+        magic == crate::iopk::STATE_MAGIC
+            && (2..=crate::iopk::STATE_VERSION).contains(&version)
+            && cpu == CPU
+    })
 }
 
 /// Host time at GS synchronization boundaries, in nanoseconds.
@@ -975,6 +996,23 @@ impl Ps2 {
     /// memory as it was at TRXDIR). Big event buffers are submitted
     /// early.
     fn gpu_watch(&mut self) {
+        #[cfg(feature = "observe")]
+        struct WatchTimer(Option<std::time::Instant>, u64);
+        #[cfg(feature = "observe")]
+        impl Drop for WatchTimer {
+            fn drop(&mut self) {
+                crate::observe::gs_prep(|s| {
+                    s.gpu_watch += 1;
+                    s.gpu_watch_events += self.1;
+                    s.gpu_watch_ns += crate::observe::since(self.0);
+                });
+            }
+        }
+        #[cfg(feature = "observe")]
+        let _watch = WatchTimer(
+            crate::observe::clock(),
+            self.bus.gs.events.as_ref().map_or(0, |e| e.len().saturating_sub(self.scanned) as u64),
+        );
         while self.attached {
             let Some(ev) = self.bus.gs.events.as_ref() else {
                 return;
@@ -1003,8 +1041,7 @@ impl Ps2 {
                 }
             }
         }
-        let limit = if self.scale >= 3 { SCALED_FLUSH_EVENTS } else { GPU_FLUSH_EVENTS };
-        if self.queued >= limit && self.bus.gs.events.as_ref().is_some_and(|e| !e.is_empty()) {
+        if self.queued >= GPU_FLUSH_EVENTS && self.bus.gs.events.as_ref().is_some_and(|e| !e.is_empty()) {
             if self.attached
                 && let (Some(renderer), Some(events)) =
                     (self.renderer.as_mut(), self.bus.gs.events.as_mut())
@@ -1181,7 +1218,7 @@ impl Ps2 {
                 // It may have changed its mind at once.
                 if self.ee.cycles != now { continue; }
             }
-            let deadline = self.ee_deadline(now, end);
+            let deadline = self.service_point::<PROFILE>(now, end);
             let start = PROFILE.then(Instant::now);
             let limit = end.min(self.video.next);
             let crossed = self.execute_ee(deadline, limit);
@@ -1229,7 +1266,7 @@ impl Ps2 {
         #[cfg(target_arch="x86_64")]
         let parallel = self.vu_iop_overlap && last.saturating_sub(tick) >= 1024
             && self.bus.vu1.running() && self.vu_jit.enabled()
-            && self.bus.vu1.cycle < last
+            && self.bus.vu1.cycle < last && self.bus.vu1_end.is_none()
             && !self.bus.dmac.ch[dmac::CH_SIF0].running()
             && !self.bus.dma_reaches_vu1();
         #[cfg(target_arch="x86_64")]
@@ -1273,8 +1310,10 @@ impl Ps2 {
             if self.ee.sample_lines(int0, int1)
                 || !self.wait.holds(now, &mut self.bus, &self.ee.scratchpad[..]) { break; }
             let left = self.wait.limit - (now - start);
-            let deadline = self.ee_deadline(now, end);
+            let deadline = self.service_point::<PROFILE>(now, end);
             if deadline - now > left { break; }
+            // A register that may change in the middle of the slice.
+            if self.wait.reads_gif() && self.bus.kicks_pending() { break; }
             let mut last = deadline;
             // Nothing the EE could see happens for whole service intervals:
             // the same window a native chain may cross.
@@ -1297,6 +1336,63 @@ impl Ps2 {
         vblank
     }
 
+    /// The machine follows VU1 to the very end of a program that holds VIF1,
+    /// see [`Ps2::service_point`].
+    #[inline]
+    fn knows_vu1_end(&self) -> bool {
+        #[cfg(feature = "debug")]
+        if self.bus.ram.debug.is_some() { return false; }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(a) = &self.bus.vu1_ahead { return a.out; }
+        // A D / T stop has to be seen at its own time.
+        !self.bus.vu1.de && !self.bus.vu1.te
+    }
+
+    /// The next service point. While a program on VU1 is all that VIF1 and
+    /// the DMA wait for, nothing moves but the packets it kicks before its
+    /// end, and the stream goes on at that very cycle: VU1 runs first, and
+    /// its end is a service point. So is each kick the EE can notice; the
+    /// others go through with the next one, or when the EE looks at the GIF
+    /// (`Bus::deliver_kicks`), as no other path draws meanwhile.
+    #[inline]
+    fn service_point<const PROFILE: bool>(&mut self, now: u64, end: u64) -> u64 {
+        let deadline = self.ee_deadline(now, end);
+        if !self.bus.vu1.running() || !self.bus.dma_held_by_vu1() || !self.knows_vu1_end() { return deadline; }
+        let start = PROFILE.then(Instant::now);
+        let at = self.vu1_event_before(deadline);
+        if let Some(t) = start { self.prof.vu1 += t.elapsed().as_nanos() as u64; }
+        at.map_or(deadline, |at| at.clamp(now + 1, deadline))
+    }
+
+    fn vu1_event_before(&mut self, deadline: u64) -> Option<u64> {
+        let all = self.bus.gif.queues() || self.bus.gs.stalled();
+        #[cfg(target_arch = "x86_64")]
+        if let Some(ahead) = &mut self.bus.vu1_ahead { return ahead.event_before(deadline, all); }
+        let b = &mut self.bus;
+        if b.vu1_end.is_none() && b.vu1.cycle < deadline {
+            timed!(crate::observe::Activity::VU1);
+            let budget = deadline - b.vu1.cycle;
+            let (vu, generation) = (&mut b.vu1, b.micro_gen[1]);
+            #[cfg(target_arch = "x86_64")]
+            let jit = &mut self.vu_jit;
+            let stop = b.gif.ahead(|gif| {
+                let mut host = Vu1Host { gif };
+                #[cfg(target_arch = "x86_64")]
+                return jit.run_generation(vu, &mut host, budget, generation);
+                #[cfg(not(target_arch = "x86_64"))]
+                { let _ = generation; vu.run(budget, &mut host) }
+            });
+            #[cfg(feature = "observe")]
+            crate::observe::flush_kicks();
+            if stop == VuStop::Ended {
+                b.vu1_end = Some((b.vu1.cycle.min(deadline), b.vu1.tpc));
+                b.vu1.resume();
+            }
+        }
+        let kick = b.gif.next_stop(deadline, all).map(|k| k + 1);
+        kick.or(b.vu1_end.map(|e| e.0))
+    }
+
     #[inline]
     fn live_sif1(&self) -> bool {
         self.bus.dmac.ch[dmac::CH_SIF1].running() && self.iop.sif1_receiving()
@@ -1312,7 +1408,7 @@ impl Ps2 {
             // When the FIFO is full and the head command waits for
             // VU1, DMA cannot sample another buffer until VU1 stops.
             // Keep the normal scheduler ceiling and all video deadlines.
-            if b.dma_held_by_vu1() && b.hle.is_some() {
+            if b.dma_held_by_vu1() && self.knows_vu1_end() {
                 self.quantum()
             } else if b.dmac.fed != 0 && b.dma_requests() == 1 << dmac::CH_VIF1 {
                 // The FIFO's worth after what VIF1 has already.
@@ -1386,6 +1482,7 @@ impl Ps2 {
     fn step_ee(&mut self, slice_end: u64) {
         timed!(crate::observe::Activity::Interpreter);
         observe!(EeStep { pc: self.ee.pc, cycle: self.ee.cycles });
+        self.bus.ee_now = self.ee.cycles;
         if self.ee.try_step(&mut self.bus) == 0 {
             observe!(Cop2Wait { pc:self.ee.pc });
             #[cfg(feature="debug")]
@@ -1446,6 +1543,7 @@ impl Ps2 {
                     // native call and joined before the window returns (the
                     // loop refuses every VU1-observable read meanwhile).
                     let eligible = self.vu_overlap && self.bus.vu1.running() && !self.bus.vu0.running()
+                        && self.bus.vu1_end.is_none()
                         && slice_end.saturating_sub(self.bus.vu1.cycle) >= QUANTUM
                         && self.vu_jit.enabled();
                     if eligible && self.vu_worker.is_none() {
@@ -1454,7 +1552,7 @@ impl Ps2 {
                     }
                     let worker = if eligible { self.vu_worker.as_mut() } else { None };
                     #[cfg(feature="observe")]
-                    let from = (self.ee.pc, self.ee.cycles, Instant::now());
+                    let from = (self.ee.pc, self.ee.cycles, crate::observe::clock());
                     let (done, stop) = self.jit.run_window_job(
                         &mut self.ee,
                         &mut self.bus,
@@ -1462,7 +1560,7 @@ impl Ps2 {
                         &mut horizon,
                         worker,
                     );
-                    observe!(Window {pc:from.0, next:self.ee.pc, start:from.1, end:self.ee.cycles, deadline:slice_end, done, delay:self.ee.in_delay, kick:self.bus.kick, ns:from.2.elapsed().as_nanos() as u64});
+                    observe!(Window {pc:from.0, next:self.ee.pc, start:from.1, end:self.ee.cycles, deadline:slice_end, done, delay:self.ee.in_delay, kick:self.bus.kick, ns:crate::observe::since(from.2)});
                     if let Some(stop) = stop {
                         // The job ran VU1 to the slice end (or stopped it):
                         // same retirement as `run_vu` would give at this
@@ -1540,6 +1638,7 @@ impl Ps2 {
         #[cfg(target_arch = "x86_64")]
         let overlap = self.vu_iop_overlap && self.vu_jit.enabled()
             && self.bus.vu1.running() && self.bus.vu1.cycle.saturating_add(1024) <= now
+            && self.bus.vu1_end.is_none()
             && self.bus.dma_requests() & ((1 << dmac::CH_SIF0)
                 | (1 << dmac::CH_SIF1) | (1 << dmac::CH_SIF2)) == 0;
         #[cfg(not(target_arch = "x86_64"))]
@@ -1718,6 +1817,14 @@ impl Ps2 {
                 self.finish_vu(1, now, stop);
                 return;
             }
+        }
+        if unit == 1 { self.bus.gif.release(now); }
+        if unit == 1 && let Some((end, tpc)) = self.bus.vu1_end {
+            if end > now { return; }
+            self.bus.vu1_end = None;
+            self.bus.vu1.halt_at(tpc);
+            self.finish_vu(1, now, Some(VuStop::Ended));
+            return;
         }
         let b = &mut self.bus;
         let vu = if unit == 0 { &mut b.vu0 } else { &mut b.vu1 };
@@ -1967,6 +2074,8 @@ impl Ps2 {
     /// bytes at every scale.
     pub fn save_state(&mut self) -> Vec<u8> {
         self.vu1_quiesce();
+        debug_assert!(self.bus.vu1_end.is_none() && self.bus.gif.next_kick().is_none(),
+            "a run ends at or past what VU1 did ahead of it");
         if self.attached && !self.bus.gs.local_draw {
             self.gpu_sync();
             if self.attached {
@@ -2014,15 +2123,18 @@ impl Ps2 {
             .map_err(|e| format!("savestate gzip: {e}"))
     }
 
+    /// True when the snapshot was captured with the built-in IOP kernel.
+    /// Those states need a BIOS-less boot. A real-BIOS snapshot needs the
+    /// same BIOS dump that recorded it.
+    pub fn savestate_uses_iop_kernel(data: &[u8]) -> Result<bool, String> {
+        Ok(iop_kernel_snapshot(&raw_state_bytes(data)?))
+    }
+
     /// Restores a state from [`Ps2::save_state`], or from a gzip of those
     /// bytes. A wrong magic, an old version, a truncated or corrupt state
     /// is refused with an error and the machine is left unchanged.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
-        if data.starts_with(&[0x1f, 0x8b]) {
-            let raw = gunzip_state(data)?;
-            return self.load_raw_state(&raw);
-        }
-        self.load_raw_state(data)
+        self.load_raw_state(&raw_state_bytes(data)?)
     }
 
     fn load_raw_state(&mut self, data: &[u8]) -> Result<(), String> {
@@ -2352,6 +2464,10 @@ pub(crate) fn vif_run(b: &mut Bus, unit: usize) -> bool {
     if (if unit == 0 { &b.vif0 } else { &b.vif1 }).no_work() {
         return false;
     }
+    #[cfg(feature = "observe")]
+    let started = crate::observe::clock();
+    #[cfg(feature = "observe")]
+    crate::observe::gs_prep(|s| s.vif[unit] += 1);
     let p12 = b.gif.p12_busy();
     let busy = b.gif.busy();
     let p3i = b.gif.p3_image();
@@ -2388,5 +2504,7 @@ pub(crate) fn vif_run(b: &mut Bus, unit: usize) -> bool {
     if progress {
         b.kick = true;
     }
+    #[cfg(feature = "observe")]
+    crate::observe::gs_prep(|s| s.vif_ns[unit] += crate::observe::since(started));
     progress
 }

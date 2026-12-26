@@ -348,13 +348,37 @@ pub enum Activity {
     WorkerWait,
 }
 
-pub(crate) struct Timer(pub Activity, pub std::time::Instant);
+/// Whether activity timers read the clock. A sampling run turns them off, or
+/// the samples would show the timers.
+pub(crate) static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The time now, unless a sampling run turned the timers off.
+#[inline]
+pub(crate) fn clock() -> Option<std::time::Instant> {
+    TIMING.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now)
+}
+
+/// Nanoseconds since `clock`, 0 without timers.
+#[inline]
+pub(crate) fn since(start: Option<std::time::Instant>) -> u64 {
+    start.map_or(0, |t| t.elapsed().as_nanos() as u64)
+}
+
+pub(crate) struct Timer(Activity, Option<std::time::Instant>);
+impl Timer {
+    #[inline]
+    pub(crate) fn start(activity: Activity) -> Self {
+        Self(activity, clock())
+    }
+}
 impl Drop for Timer {
     fn drop(&mut self) {
-        emit(Event::Time {
-            activity: self.0,
-            ns: self.1.elapsed().as_nanos() as u64,
-        });
+        if let Some(start) = self.1 {
+            emit(Event::Time {
+                activity: self.0,
+                ns: start.elapsed().as_nanos() as u64,
+            });
+        }
     }
 }
 
@@ -363,6 +387,64 @@ thread_local! {
     pub(crate) static KICK_NS: Cell<u64> = const { Cell::new(0) };
     pub(crate) static IPU: Cell<[u64;3]> = const { Cell::new([0;3]) };
     pub(crate) static VU: Cell<[u64;2]> = const { Cell::new([0;2]) };
+    static GS_PREP: std::cell::RefCell<GsPrep> = const { std::cell::RefCell::new(GsPrep::ZERO) };
+}
+
+/// CPU-side GS preparation on the emulation thread: GIF decode, DrawCtx,
+/// primitive records, VIF and the GPU event handoff. Hits always count
+/// under `observe`; times follow [`TIMING`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GsPrep {
+    pub run_take: u64,
+    pub run_quads: u64,
+    pub run_miss_short: u64,
+    pub run_miss_mid: u64,
+    pub run_miss_fan: u64,
+    pub run_miss_layout: u64,
+    pub run_miss_other: u64,
+    pub vertices_batch: u64,
+    pub vertices: u64,
+    pub qword: [u64; 3],
+    pub images_batch: u64,
+    pub images_qw: u64,
+    pub hwreg: u64,
+    pub drawctx_decode: u64,
+    pub drawctx_memo_hit: u64,
+    pub drawctx_memo_miss: u64,
+    pub prim_emit: u64,
+    pub run_start: u64,
+    pub clut_load: u64,
+    pub transfer: u64,
+    pub gpu_watch: u64,
+    pub gpu_watch_events: u64,
+    pub vif: [u64; 2],
+    pub run_ns: u64,
+    pub vertices_ns: u64,
+    pub images_ns: u64,
+    pub drawctx_ns: u64,
+    pub vif_ns: [u64; 2],
+    pub gpu_watch_ns: u64,
+}
+
+impl GsPrep {
+    const ZERO: Self = Self {
+        run_take: 0, run_quads: 0, run_miss_short: 0, run_miss_mid: 0, run_miss_fan: 0,
+        run_miss_layout: 0, run_miss_other: 0, vertices_batch: 0, vertices: 0, qword: [0; 3],
+        images_batch: 0, images_qw: 0, hwreg: 0, drawctx_decode: 0, drawctx_memo_hit: 0,
+        drawctx_memo_miss: 0, prim_emit: 0, run_start: 0, clut_load: 0, transfer: 0,
+        gpu_watch: 0, gpu_watch_events: 0, vif: [0; 2], run_ns: 0, vertices_ns: 0,
+        images_ns: 0, drawctx_ns: 0, vif_ns: [0; 2], gpu_watch_ns: 0,
+    };
+}
+
+#[inline]
+pub(crate) fn gs_prep(f: impl FnOnce(&mut GsPrep)) {
+    GS_PREP.with(|s| f(&mut s.borrow_mut()));
+}
+
+/// Take and clear the GS preparation counters for this thread.
+pub fn take_gs_prep() -> GsPrep {
+    GS_PREP.with(|s| std::mem::take(&mut *s.borrow_mut()))
 }
 
 pub(crate) fn flush_kicks() {
