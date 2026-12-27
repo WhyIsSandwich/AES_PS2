@@ -316,6 +316,9 @@ pub fn setup_tlb(ee: &mut Ee) {
     let m4m = 0x007F_E000;
     let m16m = 0x01FF_E000;
     let entries = [
+        // Keep the null page readable for the exception-handler table, but
+        // read-only. A store there exercises the kernel's TLB store handler.
+        (0, 0, lo(0, CACHED) & !D, lo(0x1000, CACHED)),
         (m16k, 0x7000_0000, S | D | V, 0),
         (m64k, 0x1000_0000, lo(0x1000_0000, UNC), 0),
         (m64k, 0x1100_0000, lo(0x1100_0000, UNC), 0),
@@ -1247,9 +1250,21 @@ impl Kernel {
         true
     }
 
-    fn exception(&mut self, cpu: &mut EeRegs, bus: &mut Bus) {
+    fn exception(&mut self, cpu: &mut EeRegs, bus: &mut Bus, scratchpad: &mut [u8]) {
         let code = (cpu.cop0[reg::CAUSE] & cause::EXCCODE) >> 2;
         let epc = cpu.cop0[reg::EPC];
+        let vtlb_kind = match code {
+            cause::TLBL => Some(cause::TLBL),
+            cause::TLBS | cause::MOD => Some(cause::TLBS),
+            _ => None,
+        };
+        if let Some(kind) = vtlb_kind
+            && let Some(handler) = self.vhandlers.get(&(0x0D00 | kind)).copied()
+            && handler != 0
+        {
+            cpu.jump(handler);
+            return;
+        }
         if code != cause::SYS {
             let why = format!(
                 "exception {code} at {epc:08X} (word {:08X}, BadVAddr {:08X}, thread {:?})",
@@ -1295,7 +1310,28 @@ impl Kernel {
         // semaphore's status until it changes (measured: Virtua Fighter 4,
         // 316k times per field without this) does so at a kernel's pace.
         let caller = self.current;
+        let status_id = self.tid(cpu.gpr32(4));
+        let status_out = cpu.gpr32(5);
         self.syscall(num, cpu, bus);
+        if matches!(num.unsigned_abs(), 0x30 | 0x31)
+            && (0x7000_0000..0x7000_4000).contains(&status_out)
+            && let Some(thread) = self.thread(status_id).cloned()
+        {
+            // ReferThreadStatus writes through the CPU's SPR mapping, which
+            // the kernel's ordinary physical bus translation cannot reach.
+            let offset = (status_out - 0x7000_0000) as usize;
+            let fields = [
+                thread.status, thread.func, thread.stack, thread.stack_size,
+                thread.gp, thread.init_prio, thread.prio, thread.attr,
+                thread.option, thread.wait, thread.wait_id, thread.wakeups,
+            ];
+            for (i, value) in fields.into_iter().enumerate() {
+                let at = offset + i * 4;
+                if let Some(dst) = scratchpad.get_mut(at..at + 4) {
+                    dst.copy_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
         if self.halted.is_none() && !self.exec_pending {
             bus.hle_service = yield_cycles(caller != self.current);
         }
@@ -1470,15 +1506,14 @@ impl Kernel {
                 } else {
                     &mut self.dmac
                 };
-                if a[2] as i32 == -1 {
-                    let pos = list
-                        .iter()
-                        .position(|x| x.cause == a[0])
-                        .unwrap_or(list.len());
-                    list.insert(pos, h);
-                } else {
-                    list.push(h);
-                }
+                // The SDK's `next` selects the list position: -1 appends,
+                // zero prepends for this cause, and an ID inserts before it.
+                let pos = match a[2] as i32 {
+                    -1 => list.iter().rposition(|x| x.cause == a[0]).map_or(list.len(), |i| i + 1),
+                    0 => list.iter().position(|x| x.cause == a[0]).unwrap_or(list.len()),
+                    _ => list.iter().position(|x| x.id == a[2]).unwrap_or(list.len()),
+                };
+                list.insert(pos, h);
                 id as i32
             }
             0x11 | 0x13 => {
@@ -1664,6 +1699,15 @@ impl Kernel {
                                 Self::wr32(bus, a[1] + 4 * i as u32, *v);
                             }
                         }
+                        // A self-suspended thread can observe its suspended
+                        // state once; the kernel then resumes it when no peer
+                        // is runnable, as the EE scheduler does in this case.
+                        if id as usize == self.current.unwrap_or(usize::MAX)
+                            && t.status & THS_SUSPEND != 0
+                            && let Some(current) = self.threads.get_mut(id as usize)
+                        {
+                            current.status = THS_RUN;
+                        }
                         t.status as i32
                     }
                     // An id without a thread has status 0.
@@ -1719,14 +1763,17 @@ impl Kernel {
                 }
             }
             0x37 | 0x38 => {
-                // Only the interrupt form suspends the running thread.
                 let id = a[0];
                 let own = n == 0x37 && self.current == Some(id as usize);
                 match self.thread(id) {
-                    Some(t) if t.status & (THS_DORMANT | THS_SUSPEND) == 0 && !own => {
+                    Some(t) if t.status & (THS_DORMANT | THS_SUSPEND) == 0 => {
+                        // A thread may suspend itself; rescheduling lets a
+                        // different runnable thread resume it later.
                         t.status |= THS_SUSPEND;
                         t.status &= !(THS_READY | THS_RUN);
-                        resched = true;
+                        // With no peer ready, self-suspend returns into the
+                        // guest so it can observe status before idle resumes it.
+                        resched = !own;
                         id as i32
                     }
                     _ => -1,
@@ -2228,11 +2275,28 @@ impl Kernel {
     /// The kernel's own addresses (exception vectors, return trampolines,
     /// idle): everything [`EeHle::ee_step`] does not serve inline.
     #[inline(never)]
-    fn kernel_entry(&mut self, pc: u32, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
+    fn kernel_entry(&mut self, pc: u32, cpu: &mut EeRegs, bus: &mut Bus, scratchpad: &mut [u8]) -> bool {
         match pc {
-            K_VEC_COMMON => self.exception(cpu, bus),
+            K_VEC_COMMON => self.exception(cpu, bus, scratchpad),
             K_VEC_INT => self.interrupt(cpu, bus),
-            K_VEC_REFILL | K_VEC_COUNTER | K_VEC_DEBUG => {
+            K_VEC_REFILL => {
+                let code = (cpu.cop0[reg::CAUSE] & cause::EXCCODE) >> 2;
+                let handler = self.vhandlers.get(&(0x0D00 | code)).copied().unwrap_or(0);
+                if matches!(code, cause::TLBL | cause::TLBS) && handler != 0 {
+                    // Refill handlers run from the refill vector with EXL
+                    // still set. They own the EPC update and return with ERET.
+                    cpu.jump(handler);
+                } else {
+                    let why = format!(
+                        "exception vector {pc:08X} (EPC {:08X}, word {:08X}, BadVAddr {:08X})",
+                        cpu.cop0[reg::EPC],
+                        Self::rd32(bus, cpu.cop0[reg::EPC]),
+                        cpu.cop0[reg::BADVADDR]
+                    );
+                    self.halt(cpu, why);
+                }
+            }
+            K_VEC_COUNTER | K_VEC_DEBUG => {
                 let why = format!(
                     "exception vector {pc:08X} (EPC {:08X}, word {:08X}, BadVAddr {:08X})",
                     cpu.cop0[reg::EPC],
@@ -2287,7 +2351,7 @@ impl EeHle for Kernel {
 
     // Called before every interpreted instruction: the common cases stay
     // small here, the kernel's own entry points live out of line.
-    fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
+    fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus, scratchpad: &mut [u8]) -> bool {
         let pc = cpu.pc;
         if pc & 0xFFFF_E000 != 0x8000_0000 {
             if cpu.cycles >= self.next_poll {
@@ -2298,7 +2362,7 @@ impl EeHle for Kernel {
         if pc == K_VEC_COMMON && self.quick_poll(cpu, bus) {
             return true;
         }
-        self.kernel_entry(pc, cpu, bus)
+        self.kernel_entry(pc, cpu, bus, scratchpad)
     }
 
     fn vblank(&mut self, bus: &mut Bus) {

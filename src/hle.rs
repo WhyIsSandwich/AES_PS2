@@ -39,7 +39,7 @@ pub trait EeHle: Send {
     /// Called before every EE instruction; `true` = handled (see the
     /// module docs). Keep the common path cheap: compare `cpu.pc` with
     /// the few addresses you hook and return `false` otherwise.
-    fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool;
+    fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus, scratchpad: &mut [u8]) -> bool;
     /// Cycles guaranteed free of hooks within the current code page.
     fn block_budget(&self, _cpu: &EeRegs) -> u64 { 0 }
     /// How many of the next steps before the clock `end` only let time pass
@@ -63,7 +63,7 @@ pub trait EeHle: Send {
 pub struct NoHle;
 
 impl EeHle for NoHle {
-    fn ee_step(&mut self, _cpu: &mut EeRegs, _bus: &mut Bus) -> bool {
+    fn ee_step(&mut self, _cpu: &mut EeRegs, _bus: &mut Bus, _scratchpad: &mut [u8]) -> bool {
         false
     }
     fn clone_box(&self) -> Box<dyn EeHle> {

@@ -323,10 +323,10 @@ impl Exits {
 }
 
 // The first 16 bytes of TEMP hold one vector across a helper call.
-// Both the micro and macro frames reserve at least 24 bytes here.
+// The next eight bytes belong to FpMode. Both frames reserve the outer save.
 // Chained micro blocks share this save until their common exit.
-const HOST_MODE: i32 = TEMP + 16;
-const VU_MODE: i32 = TEMP + 20;
+const HOST_MODE: i32 = TEMP + 24;
+const VU_MODE: i32 = TEMP + 28;
 
 pub(super) fn avx2() -> bool {
     aruanps2_vu::MathBackend::host() == aruanps2_vu::MathBackend::Avx2
@@ -812,7 +812,11 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,backe
         // its own consumers (above) and the block-end commit.
         land_q(a,wait!=0);
     }
+    // ADDi/ADDAi use nearest rounding on the VU, unlike the block's normal
+    // MXCSR round-toward-zero mode; compute those pairs with the exact VU path.
+    let immediate_add = matches!(up, Upper::Arith { op: Fmac::Add, src: Src::I, .. });
     let guarded=matches!(up,Upper::Arith{op,..} if op.flags())
+        && !immediate_add
         || matches!(up,Upper::Opmula{..}|Upper::Opmsub{..});
     let slow = (guarded && simd).then(|| a.new_dynamic_label());
     // Each VU1 chain has five counter words after the swift slots. Preserve
@@ -890,6 +894,10 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,backe
             }
             if exits.mode == FpMode::Swift { keep_log(a); }
             (Some(0),0)
+        }
+        Upper::Arith{op:Fmac::Add,src:Src::I,acc,dest,fd,..}=>{
+            exact(a,pair,Flags::Record);
+            ((!acc).then_some(fd),dest)
         }
         Upper::Arith{op,src,acc,dest,fd,fs,ft}=>{
             dynasm!(a; movdqu xmm0,[rbx+vf(fs)]);

@@ -192,6 +192,13 @@ fn add_is_exact_then_truncated() {
 }
 
 #[test]
+fn add_immediate_rounds_a_small_opposite_sign_operand_to_nearest() {
+    // ADDi's I path keeps 53.1 at this boundary; the generic VU adder
+    // truncates the same sum to the preceding representable value.
+    assert_eq!(float::add_immediate(0xB3E2_A618, 0x4254_6666).v, 0x4254_6666);
+}
+
+#[test]
 fn add_zero_signs_and_cancellation() {
     assert_eq!(float::add(f(1.5), f(-1.5)).v, 0, "x - x = +0");
     assert_eq!(float::add(SIGN, SIGN).v, SIGN, "-0 + -0 = -0");

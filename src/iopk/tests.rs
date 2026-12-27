@@ -419,6 +419,27 @@ fn ee_init(r: &mut Rig) {
 // ---- loading / linking --------------------------------------------------------
 
 #[test]
+fn linked_import_preserves_the_link_during_a_delayed_ra_load() {
+    let mut a = Asm::new();
+    a.imports("sysclib", &[27]); // strlen
+    let entry = a.at();
+    a.addiu(SP, SP, -24);
+    a.sw(RA, SP, 16);
+    a.la(A0, LOG);
+    a.call("sysclib", 27);
+    *a.w.last_mut().unwrap() = 0x8FBF_0010; // lw ra, 16(sp) in the JAL delay slot
+    a.addiu(V0, ZERO, 42);
+    a.addiu(SP, SP, 24);
+    a.jr(RA);
+
+    let mut r = Rig::new();
+    let id = r.start(&a.irx("linkra", entry));
+    r.run(1000);
+    let module = &r.k.k.modules[r.k.module_ix(id).unwrap()];
+    assert_eq!(module.result, 42);
+}
+
+#[test]
 fn irx_loads_relocates_and_links_imports() {
     let mut a = Asm::new();
     a.imports("sysclib", &[27]);
@@ -1757,7 +1778,7 @@ fn fileio_reads_a_file_through_the_drive() {
     r.run(100);
     let sd = bind(&mut r, crate::iop_hle::SID_FILEIO);
     let mut send = vec![0u32; 65];
-    send[1] = u32::from_le_bytes(*b"host");
+    send[1] = u32::from_le_bytes(*b"none");
     send[2] = u32::from_le_bytes(*b":a\0\0");
     call(&mut r, sd, 0, &send, 4);
     r.run(RPC_LATENCY + 200);

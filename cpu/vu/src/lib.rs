@@ -1627,7 +1627,7 @@ impl Vu {
     #[inline(always)]
     fn upper_compute(&self, up: &Upper) -> UpOut {
         #[cfg(target_arch="x86_64")]
-        if self.packed_math {
+        if self.packed_math && !matches!(up, Upper::Arith { op: Fmac::Add, src: Src::I, .. }) {
             if let Upper::Arith { op, src, acc, dest, fd, fs, ft } = *up {
                 if op.flags() && dest != 0 {
                     let a = self.vf[fs as usize];
@@ -1687,6 +1687,9 @@ impl Vu {
                         Src::I => self.i,
                     };
                     let r = match op {
+                        Fmac::Add if matches!(src, Src::I) => {
+                            float::add_immediate(a[f], bv)
+                        }
                         Fmac::Add => float::add(a[f], bv),
                         Fmac::Sub => float::sub(a[f], bv),
                         Fmac::Mul => float::mul(a[f], bv),
@@ -2279,10 +2282,16 @@ impl Vu {
         let (mac, status, clip, q, _) = self.drained_view();
         match reg {
             0..=15 => self.vi[reg as usize] as u32,
+            // VI19 is the VU implementation ID register and is read-only.
+            19 => 0x2E30,
+            // VI24 is a read-only control alias with a fixed lane pattern.
+            24 => 0x0C0C,
             16 => status as u32,
             17 => mac as u32,
             18 => clip,
-            20 => self.r,
+            // CFC2 exposes R's writable fraction; the unit's internal
+            // arithmetic keeps the implicit 1.0 exponent separately.
+            20 => self.r & 0x7F_FFFF,
             21 => self.i,
             22 => q,
             26 => self.tpc,

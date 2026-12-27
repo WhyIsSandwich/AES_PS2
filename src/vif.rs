@@ -117,6 +117,8 @@ pub struct VifEnv<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wait {
+    /// An I-bit command stops command decoding until FBRST.STC.
+    Interrupt,
     VuIdle,
     /// FLUSH: VU idle and PATH1 / PATH2 done.
     Flush,
@@ -356,17 +358,21 @@ impl Vif {
 
     /// The FIFO has room for a quadword.
     pub fn can_accept(&self) -> bool {
-        self.fifo.len() + 4 <= self.fifo_cap_words()
+        self.stalled() || self.fifo.len() + 4 <= self.fifo_cap_words()
     }
 
     /// A data quadword from the DMAC or the FIFO window.
     pub fn push(&mut self, q: [u32; 4]) {
+        // DMA completes while VIF is stopped at an I-bit; later words are
+        // discarded instead of accumulating behind the interrupt.
+        if self.stalled() { return; }
         self.fifo.push_slice(&q);
     }
 
     /// A DMAtag quadword transferred with CHCR.TTE: only its upper 64
     /// bits (two VIFcodes) enter the VIF.
     pub fn push_tag(&mut self, q: [u32; 4]) {
+        if self.stalled() { return; }
         self.fifo.push_slice(&q[2..]);
     }
 
@@ -451,6 +457,9 @@ impl Vif {
                 if v & FBRST_STC != 0 {
                     self.stat &= !(STAT_VSS | STAT_VFS | STAT_VIS | STAT_INT | STAT_ER0 | STAT_ER1);
                     self.stop_req = false;
+                    if self.state == State::Wait(Wait::Interrupt) {
+                        self.state = State::Idle;
+                    }
                 }
             }
             R_ERR => self.err = v & 7,
@@ -668,7 +677,17 @@ impl Vif {
         self.state = State::Idle;
         if self.ibit {
             self.ibit = false;
-            self.stat |= STAT_INT | STAT_VIS;
+            if (self.code >> 24) & 0x7F == CMD_MARK {
+                // MARK(I) raises INT/MRK but does not assert VIS; VIF keeps
+                // decoding commands after it, unlike ordinary I-bit codes.
+                self.stat |= STAT_INT;
+            } else {
+                // Hardware presents the interrupt as VPS=wait and drops
+                // prefetched commands from the VIF FIFO until STC resumes it.
+                self.fifo = Fifo::default();
+                self.state = State::Wait(Wait::Interrupt);
+                self.stat |= STAT_INT | STAT_VIS;
+            }
             self.irq = true;
         }
     }
@@ -773,6 +792,7 @@ impl Vif {
         let vu_idle = !env.vu.running();
         let p2_empty = env.path2.as_ref().is_none_or(|q| q.is_empty());
         match w {
+            Wait::Interrupt => false,
             Wait::VuIdle => vu_idle,
             Wait::Flush | Wait::PathsThenStart => vu_idle && !env.p12_busy && p2_empty,
             Wait::FlushA => vu_idle && !env.gif_busy && p2_empty,
@@ -857,7 +877,9 @@ impl Vif {
             buf: 0,
             nbits: 0,
         };
-        self.num = n;
+        // VIF0 exposes the raw NUM=0 encoding for 256 even when the command
+        // has no payload; VIF1 exposes the expanded 256 count in that case.
+        self.num = if self.unit == 0 { num } else { n };
         self.state = State::Unpack;
     }
 
@@ -953,6 +975,10 @@ impl Vif {
                             r[f] = v[f].wrapping_add(r[f]);
                             v[f] = r[f];
                         }
+                    } else if MODE == 3 {
+                        // STMOD 3 writes normally and leaves ROW at the last
+                        // unpacked vector for the next command.
+                        r = v;
                     }
                     for (b, word) in d.chunks_exact_mut(4).zip(v) {
                         b.copy_from_slice(&word.to_le_bytes());
@@ -971,12 +997,14 @@ impl Vif {
                 }
             }
         }
-        if MODE == 2 {
+        if MODE == 2 || MODE == 3 {
             self.r = r;
+        }
+        if k != u.k {
+            self.num = u.n - k;
         }
         u.k = k;
         u.words_left = left;
-        self.num = u.n - k;
         self.fifo.skip(src);
     }
 
@@ -986,6 +1014,7 @@ impl Vif {
         match mode {
             1 => self.unpack_words::<WORDS, FMT, 1>(vu),
             2 => self.unpack_words::<WORDS, FMT, 2>(vu),
+            3 => self.unpack_words::<WORDS, FMT, 3>(vu),
             _ => self.unpack_words::<WORDS, FMT, 0>(vu),
         }
     }
@@ -1076,6 +1105,12 @@ impl Vif {
             } else {
                 expand(v, u.vn, u.vl, u.usn)
             };
+            if u.vn == 1 {
+                // The packed reader's V2 path mirrors XY into ZW, matching
+                // the console's lane expansion for every element width.
+                lanes[2] = lanes[0];
+                lanes[3] = lanes[1];
+            }
             if MODE == 1 {
                 for j in 0..4 {
                     lanes[j] = lanes[j].wrapping_add(r[j]);
@@ -1085,6 +1120,10 @@ impl Vif {
                     r[j] = lanes[j].wrapping_add(r[j]);
                     lanes[j] = r[j];
                 }
+            } else if MODE == 3 {
+                // STMOD 3 copies each completed vector to ROW after packed
+                // sign/zero extension has been applied.
+                r = lanes;
             }
             let [x, y, z, w] = lanes;
             let q = x as u128 | (y as u128) << 32 | (z as u128) << 64 | (w as u128) << 96;
@@ -1106,7 +1145,7 @@ impl Vif {
             pos += 1;
             if pos == u.wl { pos = 0; addr += u.cl - u.wl; }
         }
-        if MODE == 2 {
+        if MODE == 2 || MODE == 3 {
             self.r = r;
         }
         self.fifo.skip(used);
@@ -1114,7 +1153,9 @@ impl Vif {
         self.up.nbits = nbits;
         self.up.words_left = words_left;
         self.up.k = k;
-        self.num = u.n - k;
+        if k != u.k {
+            self.num = u.n - k;
+        }
     }
 
     /// Whole vectors of any byte-sized format with plain or skipping
@@ -1134,8 +1175,12 @@ impl Vif {
         // Signed elements go to the top of their lane and shift down.
         let shift = if u.usn { 0 } else { 4 - element };
         let mut order = [0x80u8; 16];
-        for lane in 0..if u.vn == 0 { 4 } else { u.vn as usize + 1 } {
-            let from = if u.vn == 0 { 0 } else { lane * element };
+        let output_lanes = if u.vn == 0 || u.vn == 1 { 4 } else { u.vn as usize + 1 };
+        for lane in 0..output_lanes {
+            // V2 copies the input pair into both halves of the VU vector;
+            // V3 leaves W untouched, while scalar input broadcasts X.
+            let source_lane = if u.vn == 0 { 0 } else if u.vn == 1 { lane % 2 } else { lane };
+            let from = source_lane * element;
             for i in 0..element {
                 order[lane * 4 + shift + i] = (from + i) as u8;
             }
@@ -1221,7 +1266,9 @@ impl Vif {
             unsafe { _mm_storeu_si128(v.as_mut_ptr().cast(), r) };
             self.r = std::array::from_fn(|i| u32::from_le_bytes(v[4 * i..4 * i + 4].try_into().unwrap()));
         }
-        self.num = u.n - u.k;
+        if count != 0 {
+            self.num = u.n - u.k;
+        }
         self.up = u;
     }
 
@@ -1239,6 +1286,7 @@ impl Vif {
         let mode = match self.mode {
             1 => 1u8,
             2 => 2,
+            3 => 3,
             _ => 0,
         };
         let skipping = unmasked && self.up.cl >= self.up.wl;
@@ -1247,7 +1295,7 @@ impl Vif {
         // Whole V4-32 vectors in place are a plain copy (`unpack_words`), but
         // one split between two DMA slices leaves the rest out of step.
         #[cfg(target_arch = "x86_64")]
-        if (skipping || masked) && self.up.vl != 3 && self.up.nbits <= 128 && self.up.nbits % 8 == 0 && !(bits == 128 && mode == 0 && !masked && self.up.nbits == 0)
+        if (skipping || masked) && mode != 3 && self.up.vl != 3 && self.up.nbits <= 128 && self.up.nbits % 8 == 0 && !(bits == 128 && mode == 0 && !masked && self.up.nbits == 0)
             && std::is_x86_feature_detected!("ssse3")
         {
             let old = self.up.k;
@@ -1307,8 +1355,11 @@ impl Vif {
                 if self.up.k == self.up.n { break; }
             }
             let u = self.up;
-            let pos = u.k % u.wl;
-            let fill = u.cl < u.wl && pos >= u.cl;
+            // WL=0 is the console's no-cycle mode: it consumes no source
+            // vectors, advances addresses linearly, and saturates the mask
+            // row at COL3 instead of behaving like an explicit WL=1.
+            let pos = if u.wl == 0 { u.k.min(3) } else { u.k % u.wl };
+            let fill = u.wl == 0 || (u.cl < u.wl && pos >= u.cl);
             let raw = if fill {
                 None
             } else {
@@ -1329,13 +1380,23 @@ impl Vif {
                 self.up.nbits -= bits;
                 Some(v)
             };
-            let addr = if u.cl >= u.wl {
+            let addr = if u.wl == 0 {
+                u.base + u.k
+            } else if u.cl >= u.wl {
                 u.base + (u.k / u.wl) * u.cl + pos
             } else {
                 u.base + u.k
             };
             let row = pos.min(3) as usize;
-            let data = raw.map(|v| expand(v, u.vn, u.vl, u.usn));
+            let data = raw.map(|v| {
+                let mut lanes = expand(v, u.vn, u.vl, u.usn);
+                if u.vn == 1 {
+                    // V2 UNPACK repeats its XY pair into the upper lanes.
+                    lanes[2] = lanes[0];
+                    lanes[3] = lanes[1];
+                }
+                lanes
+            });
             self.write_vector(vu, addr, row, data, u.masked);
             self.up.k += 1;
             self.num = self.up.n - self.up.k;
@@ -1385,6 +1446,11 @@ impl Vif {
             };
             let a = o + j * 4;
             vu.data[a..a + 4].copy_from_slice(&v.to_le_bytes());
+            if self.mode == 3 {
+                // STMOD 3 updates ROW with the vector as actually written,
+                // including mask-selected R/C lanes.
+                self.r[j] = v;
+            }
             mark_word(&mut self.written, self.track, a / 4);
         }
     }
@@ -1404,7 +1470,14 @@ impl Vif {
         w.bool(self.irq);
         let (tag, a, b) = match self.state {
             State::Idle => (0u8, 0, 0),
-            State::Wait(x) => (1, x as u32, 0),
+            State::Wait(x) => (1, match x {
+                Wait::Interrupt => 5,
+                Wait::VuIdle => 0,
+                Wait::Flush => 1,
+                Wait::FlushA => 2,
+                Wait::PathsThenStart => 3,
+                Wait::NoP3Image => 4,
+            }, 0),
             State::StMask => (2, 0, 0),
             State::StRow(i) => (3, i as u32, 0),
             State::StCol(i) => (4, i as u32, 0),
@@ -1477,6 +1550,7 @@ impl Vif {
                 2 => Wait::FlushA,
                 3 => Wait::PathsThenStart,
                 4 => Wait::NoP3Image,
+                5 => Wait::Interrupt,
                 _ => return Err("vif: bad wait state".into()),
             }),
             2 => State::StMask,
@@ -1534,18 +1608,20 @@ fn low_mask(bits: u32) -> u128 {
     }
 }
 
-/// (CL, WL) from CYCLE. Assumption: WL = 0 is treated as CL = WL = 1
-/// (contiguous writes, mask row 0); the manual leaves it undefined.
+/// (CL, WL) from CYCLE. Preserve WL=0 because it selects the VIF's
+/// no-cycle mode rather than the explicit (1,1) cycle.
 pub fn cycle_regs(cycle: u32) -> (u32, u32) {
     let cl = cycle & 0xFF;
     let wl = (cycle >> 8) & 0xFF;
-    if wl == 0 { (1, 1) } else { (cl, wl) }
+    (cl, wl)
 }
 
 /// Input vectors an UNPACK of `n` written vectors consumes: all of them
 /// in skipping / plain mode (CL >= WL), CL of every WL in filling mode.
 pub fn data_vectors(n: u32, cl: u32, wl: u32) -> u32 {
-    if cl >= wl {
+    if wl == 0 {
+        0
+    } else if cl >= wl {
         n
     } else {
         (n / wl) * cl + (n % wl).min(cl)
@@ -1583,7 +1659,8 @@ fn unpack_lanes<const WORDS: usize, const FMT: u8>(src: &[u32; WORDS], usn: bool
         [x, src[1], src[2], 0]
     } else if WORDS == 2 {
         if FMT == 1 {
-            [x, src[1], 0, 0]
+            // V2 input repeats its two components into Z/W on the VIF.
+            [x, src[1], x, src[1]]
         } else {
             let y = src[1];
             [
@@ -1594,7 +1671,7 @@ fn unpack_lanes<const WORDS: usize, const FMT: u8>(src: &[u32; WORDS], usn: bool
             ]
         }
     } else if FMT == 1 {
-        [widen16(x, usn), widen16(x >> 16, usn), 0, 0]
+        [widen16(x, usn), widen16(x >> 16, usn), widen16(x, usn), widen16(x >> 16, usn)]
     } else if FMT == 3 {
         let b = x.to_le_bytes();
         [
@@ -1635,7 +1712,8 @@ pub fn expand(raw: u128, vn: u32, vl: u32, usn: bool) -> [u32; 4] {
     };
     match vn {
         0 => [el(0); 4],
-        1 => [el(0), el(1), 0, 0],
+        // The hardware's V2 expansion duplicates XY into ZW.
+        1 => [el(0), el(1), el(0), el(1)],
         2 => [el(0), el(1), el(2), 0],
         _ => [el(0), el(1), el(2), el(3)],
     }
@@ -1880,6 +1958,7 @@ mod tests {
                                     2 => c0[(k % wl).min(3) as usize],
                                     _ => continue,
                                 };
+                                if mode == 3 { r[j as usize] = v; }
                                 mem[w * 4..w * 4 + 4].copy_from_slice(&v.to_le_bytes());
                                 written[w >> 6] |= 1 << (w & 63);
                             }

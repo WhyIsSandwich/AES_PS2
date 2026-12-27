@@ -515,9 +515,9 @@ fn thread_services_answer_like_the_console() {
         (0x33, 1, 0, -1, &[]),
         (0x34, 1, 0, -1, &[]),
         (0x33, 2, 0, -1, &[]),
-        (0x37, 1, 0, -1, &[]),
+        (0x37, 1, 0, ME, &[]),
         (0x37, 2, 0, -1, &[]),
-        (0x39, 1, 0, -1, &[]),
+        (0x39, 1, 0, ME, &[]),
         (0x25, 1, 0, -1, &[]),
         (0x2D, 1, 0, ME, &[]),
         (0x29, 1, 128, -1, &[]),
@@ -1342,8 +1342,9 @@ fn a_yield_matches_the_general_system_call_path() {
             }
         }
         let (mut kr, mut cr) = (k.clone(), cpu.clone());
-        assert!(k.ee_step(&mut cpu, &mut bus));
-        kr.exception(&mut cr, &mut bus_ref);
+        let (mut spr, mut spr_ref) = ([0; 0x4000], [0; 0x4000]);
+        assert!(k.ee_step(&mut cpu, &mut bus, &mut spr));
+        kr.exception(&mut cr, &mut bus_ref, &mut spr_ref);
         let what = format!("call {num:#x} irq {in_irq} installed {installed}");
         assert_eq!(cpu.gpr, cr.gpr, "{what}");
         assert_eq!((cpu.hi, cpu.lo, cpu.sa, cpu.fpr, cpu.acc, cpu.fcr31), (cr.hi, cr.lo, cr.sa, cr.fpr, cr.acc, cr.fcr31), "{what}");

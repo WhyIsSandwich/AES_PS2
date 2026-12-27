@@ -448,6 +448,11 @@ impl Dmac {
                         ch.pending = true;
                     }
                 }
+                MADR if matches!(c, CH_SPR_TO | CH_SPR_FROM) => {
+                    // SPR-channel MADR exposes the aligned physical address;
+                    // the guest's high-bit SPR alias is stripped on readback.
+                    ch.pend_madr = v & 0x7FFF_FFF0;
+                }
                 MADR => ch.pend_madr = v & 0xFFFF_FFF0,
                 QWC => ch.pend_qwc = v & 0xFFFF,
                 TADR => ch.pend_tadr = v & 0xFFFF_FFF0,
@@ -472,6 +477,7 @@ impl Dmac {
                     ch.phase = Phase::Off;
                 }
             }
+            MADR if matches!(c, CH_SPR_TO | CH_SPR_FROM) => ch.madr = v & 0x7FFF_FFF0,
             MADR => ch.madr = v & 0xFFFF_FFF0,
             QWC => ch.qwc = v & 0xFFFF,
             TADR => ch.tadr = v & 0xFFFF_FFF0,
@@ -740,14 +746,22 @@ impl Bus {
     /// opens its mask through VIF1, and the IPU takes no input between
     /// commands. No channel reads memory until VU1 stops.
     pub(crate) fn dma_held_by_vu1(&self) -> bool {
+        // Most calls are not in this wait state. Reject those before
+        // assembling the active request mask or inspecting other devices.
+        if self.dmac.started & (1 << CH_VIF1) == 0
+            || !self.vu1.running()
+            || !self.vif1.waiting_on_vector()
+            || self.vif1.can_accept()
+        {
+            return false;
+        }
+
         let others = self.dma_requests() & !(1 << CH_VIF1);
         let full = |c: usize| {
             let ch = &self.dmac.ch[c];
             ch.phase == Phase::Data && ch.qwc != 0 && !self.dev_ready(c)
         };
-        self.vu1.running() && self.vif1.waiting_on_vector() && !self.vif1.can_accept()
-            && self.dmac.started & 1 << CH_VIF1 != 0
-            && others & !(1 << CH_GIF | 1 << CH_IPU_TO) == 0
+        others & !(1 << CH_GIF | 1 << CH_IPU_TO) == 0
             && (others & 1 << CH_GIF == 0 || full(CH_GIF) && self.gif.p3_held())
             && (others & 1 << CH_IPU_TO == 0 || full(CH_IPU_TO) && !self.ipu.converting())
     }

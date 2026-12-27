@@ -145,6 +145,17 @@ pub struct IopCtx<'a> {
 /// emulated IOP hardware; an HLE implementation can answer the EE's SIF
 /// traffic (RPC) itself instead.
 pub trait IopSide: Send {
+    /// Takes bytes written to guest stdout/stderr, when the HLE backend
+    /// models those streams. Hardware-backed IOP implementations return no bytes.
+    fn take_stdout(&mut self) -> Vec<u8> { Vec::new() }
+    /// Mounts an in-memory file for the HLE `host:` device.
+    fn mount_host_file(&mut self, _path: &str, _bytes: Vec<u8>) -> Result<(), String> {
+        Err("host files are unavailable on this IOP backend".into())
+    }
+    /// Loads and starts one IOP module for a headless hardware test.
+    fn run_iop_module(&mut self, _bytes: &[u8], _path: &str, _args: &[u8]) -> Result<(), String> {
+        Err("direct IOP module startup is unavailable on this IOP backend".into())
+    }
     #[cfg(feature="observe")]
     fn observed_pc(&self) -> Option<u32> { None }
     /// Runs until the IOP clock reaches `until` (IOP cycles, EE / 8).

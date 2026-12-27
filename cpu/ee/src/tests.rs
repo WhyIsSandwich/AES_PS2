@@ -116,7 +116,7 @@ impl EeBus for Bus {
     fn bc2(&mut self) -> bool {
         self.bc2
     }
-    fn hle(&mut self, cpu: &mut EeRegs) -> bool {
+    fn hle(&mut self, cpu: &mut EeRegs, _scratchpad: &mut [u8]) -> bool {
         match self.hook.as_mut() {
             Some(h) => h(cpu),
             None => false,
@@ -1305,18 +1305,18 @@ fn qfsrv_and_the_sa_register() {
     m.set(12, 3);
     m.x(ri(0x18, 12, 0)); // mtsab t4, 0 -> 3 bytes
     m.x(sp(0x28, 0, 0, T3, 0)); // mfsa
-    assert_eq!(m.g(11), 24);
+    assert_eq!(m.g(11), 3);
     assert_eq!(p(&mut m, mmi1(27), s, t), lanes_b(3)); // bytes 3..18
     m.set(12, 0x13);
     m.x(ri(0x18, 12, 0x10)); // (0x13 ^ 0x10) & 15 = 3 bytes
-    assert_eq!(m.ee.sa, 24);
+    assert_eq!(m.ee.sa, 3);
     m.set(12, 1);
     m.x(ri(0x19, 12, 0)); // mtsah 1 halfword
     assert_eq!(p(&mut m, mmi1(27), s, t), lanes_b(2));
     m.set(12, 0);
     m.x(sp(0x29, 12, 0, 0, 0)); // mtsa 0
     assert_eq!(p(&mut m, mmi1(27), s, t), t);
-    m.set(12, 64);
+    m.set(12, 8);
     m.x(sp(0x29, 12, 0, 0, 0));
     assert_eq!(p(&mut m, mmi1(27), s, t), lanes_b(8));
 }

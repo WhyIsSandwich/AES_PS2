@@ -158,7 +158,7 @@ pub trait EeBus {
     /// HLE hook, called before the instruction at `cpu.pc` runs. Return
     /// `true` when the hook has handled it (the instruction is skipped;
     /// `pc` / registers must have been updated by the hook).
-    fn hle(&mut self, _cpu: &mut EeRegs) -> bool {
+    fn hle(&mut self, _cpu: &mut EeRegs, _scratchpad: &mut [u8]) -> bool {
         false
     }
     /// Extra service time, consumed once after a successful HLE hook.
@@ -451,7 +451,7 @@ impl Ee {
             self.raise(Exc::Int, cur, delay);
             return self.tick(EXCEPTION_CYCLES, None);
         }
-        if bus.hle(&mut self.r) {
+        if bus.hle(&mut self.r, &mut self.scratchpad[..]) {
             self.r.gpr[0] = 0;
             self.sync_map();
             return self.tick(HLE_CYCLES + bus.take_hle_cycles(), None);
@@ -789,7 +789,7 @@ impl Ee {
         self.r.pc = saved_next;
         self.r.next_pc = saved_next.wrapping_add(4);
         self.r.in_delay = false;
-        match self.exec(bus, inst, cur) {
+        match self.exec(bus, inst, cur, delay) {
             Ok(c) => self.tick(c, Some((inst.op, delay))),
             Err(Exc::Stall) => {
                 self.r.pc = cur;

@@ -923,6 +923,9 @@ impl Bus {
             if b & FB_RS != 0 {
                 vu.reset();
                 self.vpu_stop[u] = 0;
+                vu.de = false;
+                vu.te = false;
+                continue;
             }
             vu.de = b & FB_DE != 0;
             vu.te = b & FB_TE != 0;
@@ -1204,13 +1207,13 @@ impl EeBus for Bus {
     }
 
     #[inline]
-    fn hle(&mut self, cpu: &mut EeRegs) -> bool {
+    fn hle(&mut self, cpu: &mut EeRegs, scratchpad: &mut [u8]) -> bool {
         self.now = cpu.cycles;
         let Some(mut h) = self.hle.take() else {
             return false;
         };
         timed!(crate::observe::Activity::Hle);
-        let r = h.ee_step(cpu, self);
+        let r = h.ee_step(cpu, self, scratchpad);
         if self.hle.is_none() {
             self.hle = Some(h);
         }

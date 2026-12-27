@@ -123,7 +123,8 @@ const STATE_MAGIC: &[u8; 8] = b"APS2ST01";
 /// 5: dirty EE lines can hold a different SIF0 reply in main memory.
 /// Version 4 had only the EE view, so it starts with no lines tracked.
 /// 6: manual SPU2 DMA finish cycles.
-const STATE_VERSION: u32 = 6;
+/// 7: real-BIOS fast-quantum latch.
+const STATE_VERSION: u32 = 7;
 /// Savestates before manual SPU2 DMA timing. Version 5 also stored dirty lines.
 const STATE_VERSION_LINES: u32 = 5;
 
@@ -421,6 +422,8 @@ pub struct Ps2 {
     /// The real BIOS's file stem when booted through one (names the
     /// NVRAM copy in the saves folder).
     pub(crate) bios_stem: Option<String>,
+    /// Latched by Cross on pad 1 to switch a real BIOS to the normal quantum.
+    bios_fast_quantum: bool,
     #[cfg(target_arch = "x86_64")]
     jit: crate::jit::Cache,
     #[cfg(target_arch = "x86_64")]
@@ -519,6 +522,7 @@ impl Ps2 {
             measure_gpu_waits: std::env::var_os("PS2PROF_GPU_WAITS").is_some(),
             boot_note: String::new(),
             bios_stem: None,
+            bios_fast_quantum: false,
             #[cfg(target_arch = "x86_64")]
             jit: crate::jit::Cache::ee(_firmware),
             #[cfg(target_arch = "x86_64")]
@@ -664,6 +668,23 @@ impl Ps2 {
 
     pub fn frame_count(&self) -> u64 {
         self.frames
+    }
+
+    /// Takes bytes written by the guest to its stdout/stderr streams.
+    pub fn take_stdout(&mut self) -> Vec<u8> {
+        self.iop.take_stdout()
+    }
+
+    /// Makes `host_path` available to guest IOP services as an in-memory
+    /// `host:` file. Pass paths such as `host:tests/sample.irx`.
+    pub fn mount_host_file(&mut self, host_path: &str, bytes: Vec<u8>) -> Result<(), String> {
+        self.iop.mount_host_file(host_path, bytes)
+    }
+
+    /// Loads and starts an IOP module on the HLE IOP side. Intended for
+    /// headless IOP tests; normal guest programs use the SIF loadfile RPC.
+    pub fn run_iop_module(&mut self, bytes: &[u8], path: &str, args: &[u8]) -> Result<(), String> {
+        self.iop.run_iop_module(bytes, path, args)
     }
 
     /// The picture on screen, 0x00RRGGBB: the GPU renderer's newest
@@ -1142,6 +1163,16 @@ impl Ps2 {
     /// `pad::BTN_*` bits; sticks 0x00 left / up .. 0xFF right / down.
     /// Pressure bytes are 0xFF for pressed buttons, 0 otherwise.
     pub fn set_pad(&mut self, port: usize, buttons: u16, lx: u8, ly: u8, rx: u8, ry: u8) {
+        if port == 0 && self.real_bios() && !self.bios_fast_quantum
+            && buttons & crate::pad::BTN_CROSS != 0
+        {
+            self.bios_fast_quantum = true;
+            eprintln!(
+                "real-BIOS quantum switched 128 -> 1024 on Cross: EE cycle {}, PC {:08X}",
+                self.ee.cycles,
+                self.ee.pc,
+            );
+        }
         let Some(p) = self.pads.get_mut(port) else {
             return;
         };
@@ -1214,11 +1245,14 @@ impl Ps2 {
         self.iop.flush_scheduled();
     }
 
-    /// The device service interval of this machine ([`QUANTUM`], or
-    /// [`BIOS_QUANTUM`] while the real BIOS runs).
+    /// A real BIOS uses [`BIOS_QUANTUM`] until Cross is pressed on pad 1.
     #[inline]
     pub(crate) fn quantum(&self) -> u64 {
-        if self.real_bios() { BIOS_QUANTUM } else { QUANTUM }
+        if self.real_bios() && !self.bios_fast_quantum {
+            BIOS_QUANTUM
+        } else {
+            QUANTUM
+        }
     }
 
     fn dispatch<const PROFILE: bool>(&mut self, end: u64, stop_at_vblank: bool) {
@@ -1450,6 +1484,15 @@ impl Ps2 {
         end.min(self.video.next).min(now.saturating_add(quantum))
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_ee_deadline(&mut self, now:u64, end:u64)->u64 {
+        let old=self.video.next;
+        self.video.next=end.saturating_add(self.quantum());
+        let result=self.ee_deadline(now,end);
+        self.video.next=old;
+        result
+    }
+
     #[cfg(target_arch="x86_64")]
     #[inline]
     fn can_defer_iop(&self)->bool {
@@ -1580,9 +1623,9 @@ impl Ps2 {
                         self.vu_worker = crate::vujit::Worker::open();
                         if self.vu_worker.is_none() { self.vu_overlap = false; }
                     }
-                    let worker = if eligible { self.vu_worker.as_mut() } else { None };
                     #[cfg(feature="observe")]
                     let from = (self.ee.pc, self.ee.cycles, crate::observe::clock());
+                    let worker = if eligible { self.vu_worker.as_mut() } else { None };
                     let (done, stop) = self.jit.run_window_job(
                         &mut self.ee,
                         &mut self.bus,
@@ -2164,6 +2207,7 @@ impl Ps2 {
             None => w.bool(false),
         }
         self.bus.dcache.save(&mut w);
+        w.bool(self.bios_fast_quantum);
         w.buf
     }
 
@@ -2199,7 +2243,7 @@ impl Ps2 {
         }
         let mut r = Reader::new(&data[8..]);
         let v = r.u32()?;
-        if !matches!(v, 4 | STATE_VERSION_LINES | STATE_VERSION) {
+        if !matches!(v, 4 | 5 | 6 | STATE_VERSION) {
             return Err(format!("AruanPS2 savestate version {v} is not supported"));
         }
         let mut ee = Ee::new();
@@ -2207,7 +2251,7 @@ impl Ps2 {
         let mut bus = Bus::new();
         bus.load(&mut r)?;
         let mut iop = self.iop.clone_box();
-        if v >= STATE_VERSION {
+        if v >= 6 {
             iop.load(&mut r)?;
         } else {
             iop.load_legacy(&mut r)?;
@@ -2240,6 +2284,7 @@ impl Ps2 {
         if v >= STATE_VERSION_LINES {
             bus.dcache.load(&mut r)?;
         }
+        let bios_fast_quantum = if v >= STATE_VERSION { r.bool()? } else { false };
         if r.remaining() != 0 {
             return Err("savestate: trailing data".into());
         }
@@ -2284,6 +2329,7 @@ impl Ps2 {
         self.audio_done = self.ee.cycles / EE_PER_SAMPLE;
         self.synced = synced;
         self.gs_irq = gs_irq;
+        self.bios_fast_quantum = bios_fast_quantum;
         Ok(())
     }
 

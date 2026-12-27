@@ -86,27 +86,31 @@ pub fn pack(s: u32, e: i32, mant: u64) -> FRes {
     }
 }
 
-/// Alignment of the smaller addend. Assumption: the adder behaves as an
-/// exact adder followed by truncation (IEEE round toward zero): bits
-/// shifted out of the smaller operand are kept as a sticky bit, so
-/// `1.0 - tiny` truncates to the value just below 1.0. The manual only
-/// says "rounding: toward zero"; this is the one place to change if
-/// measurements show the adder drops the shifted-out bits instead.
+/// Alignment of the smaller addend, with selectable treatment for bits
+/// shifted beyond the retained precision.
 #[inline]
-fn align_smaller(m: u64, d: u32) -> u64 {
+fn align_smaller(m: u64, d: u32, drop_shifted_bits: bool) -> u64 {
     // 24 mantissa bits plus 39 guard bits leave the top bit for carry.
-    // Close cancellation (d <= 1) is exact. For wider gaps at most
-    // one normalization shift is needed, so a sticky bit is sufficient.
     let lo = m << 39;
     if d >= 63 {
-        1
+        if drop_shifted_bits { 0 } else { 1 }
     } else {
         let v = lo >> d;
-        if v << d != lo { v | 1 } else { v }
+        if !drop_shifted_bits && v << d != lo { v | 1 } else { v }
     }
 }
 
 pub fn add(a: u32, b: u32) -> FRes {
+    add_impl(a, b, false)
+}
+
+/// EE scalar ADD/SUB discard the smaller operand's shifted-out bits at the
+/// adder boundary; other PS2 arithmetic paths retain the sticky bit.
+pub fn add_no_sticky(a: u32, b: u32) -> FRes {
+    add_impl(a, b, true)
+}
+
+fn add_impl(a: u32, b: u32, drop_shifted_bits: bool) -> FRes {
     let (sa, ea, ma) = parts(a);
     let (sb, eb, mb) = parts(b);
     if ma == 0 && mb == 0 {
@@ -125,7 +129,7 @@ pub fn add(a: u32, b: u32) -> FRes {
         (sb, eb, mb, ea, ma)
     };
     let big = m_hi << 39;
-    let small = align_smaller(m_lo, (e_hi - e_lo) as u32);
+    let small = align_smaller(m_lo, (e_hi - e_lo) as u32, drop_shifted_bits);
     let m = if sa == sb { big + small } else { big - small };
     if m == 0 {
         // Exact cancellation gives +0 in round-toward-zero.
@@ -136,9 +140,45 @@ pub fn add(a: u32, b: u32) -> FRes {
     pack(s, e_hi + (p - 62), mant)
 }
 
+/// VU `ADDi` rounds its finite normal result to nearest. The hardware
+/// transfer corpus distinguishes this from the truncating scalar add path.
+pub fn add_immediate(a: u32, b: u32) -> FRes {
+    if (a | b) & 0x7F80_0000 == 0x7F80_0000 {
+        return add(a, b);
+    }
+    FRes::plain(from_f64_nearest(to_f64(a) + to_f64(b)))
+}
+
+/// Converts an exact f64 sum to the VU format with round-to-nearest-even.
+/// Integer conversion makes this independent of the JIT's MXCSR mode.
+pub(crate) fn from_f64_nearest(v: f64) -> u32 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 32) as u32) & SIGN;
+    let ef = ((bits >> 52) & 0x7FF) as i32;
+    if ef == 0 { return sign; }
+    if ef == 0x7FF { return sign | MAX; }
+    let mut e = ef - 1023 + 127;
+    let mantissa = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    let mut retained = mantissa >> 29;
+    let discarded = mantissa & ((1u64 << 29) - 1);
+    let halfway = 1u64 << 28;
+    if discarded > halfway || (discarded == halfway && retained & 1 != 0) {
+        retained += 1;
+    }
+    if retained == 1 << 24 {
+        retained >>= 1;
+        e += 1;
+    }
+    pack(sign, e, retained).v
+}
+
 #[inline]
 pub fn sub(a: u32, b: u32) -> FRes {
     add(a, b ^ SIGN)
+}
+
+pub fn sub_no_sticky(a: u32, b: u32) -> FRes {
+    add_no_sticky(a, b ^ SIGN)
 }
 
 #[inline]

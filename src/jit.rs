@@ -1534,11 +1534,29 @@ unsafe extern "win64" fn scalar(fpr: *mut u32, acc: *mut u32, flags: *mut u32, r
         let d = fpr.add(((raw >> 6) & 31) as usize);
         let op = raw & 63;
         let result = match op {
-            0 | 24 => float::add(a, b),
-            1 | 25 => float::sub(a, b),
-            2 | 26 => float::mul(a, b),
-            28 | 30 => float::madd(*acc, a, b),
-            29 | 31 => float::msub(*acc, a, b),
+            0 | 24 => float::add_no_sticky(a, b),
+            1 | 25 => float::sub_no_sticky(a, b),
+            2 | 26 => {
+                let power_fs = a & 0x007f_ffff == 0 && a & 0x7f80_0000 != 0;
+                float::mul(a, if power_fs && b & 0x007f_ffff == 0x007f_ffff { b & !1 } else { b })
+            }
+            28 | 30 | 29 | 31 => {
+                let power_fs = a & 0x007f_ffff == 0 && a & 0x7f80_0000 != 0;
+                let product = float::mul(a, if power_fs && b & 0x007f_ffff == 0x007f_ffff { b & !1 } else { b });
+                let subtract = matches!(op, 29 | 31);
+                let ea = (a >> 23) & 0xff;
+                let eb = (b >> 23) & 0xff;
+                if product.o && ea + eb > 400 {
+                    float::FRes { v: if subtract { product.v ^ float::SIGN } else { product.v }, ..product }
+                } else {
+                    let sum = if subtract {
+                        float::sub_no_sticky(*acc, product.v)
+                    } else {
+                        float::add_no_sticky(*acc, product.v)
+                    };
+                    float::FRes { v: sum.v, o: sum.o || product.o, u: sum.u || product.u }
+                }
+            }
             32 => { *d = float::itof(a, 0); return; }
             36 => { *d = float::ftoi(a, 0); return; }
             40 => { *d = float::max(a, b); return; }
@@ -2540,8 +2558,9 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
             if matches!(i.op, Mtsa | Mtsab | Mtsah) {
                 if i.rs == 0 { dynasm!(a;xor eax,eax); } else { dynasm!(a;mov eax,[rcx+s]); }
                 match i.op {
-                    Mtsab => dynasm!(a;xor eax,z;and eax,15;shl eax,3),
-                    Mtsah => dynasm!(a;xor eax,z;and eax,7;shl eax,4),
+                    Mtsa => dynasm!(a;and eax,15),
+                    Mtsab => dynasm!(a;xor eax,z;and eax,15),
+                    Mtsah => dynasm!(a;xor eax,z;and eax,7;shl eax,1),
                     _ => {}
                 }
                 dynasm!(a;mov [rcx+SA],eax);
@@ -2622,7 +2641,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
                 Qfsrv => {
                     // (rs:rt) >> SA bits: pick three of the four 64-bit
                     // words by SA bit 6, then two double shifts by SA & 63.
-                    dynasm!(a; push rdx; push r8; mov r11,rcx; mov ecx,[r11+SA]; and ecx,127
+                    dynasm!(a; push rdx; push r8; mov r11,rcx; mov ecx,[r11+SA]; and ecx,15; shl ecx,3
                         ; test ecx,64; jnz >upper
                         ; mov rax,[r11+t]; mov rdx,[r11+t+8]; mov r8,[r11+s]; jmp >shift
                         ; upper: ; mov rax,[r11+t+8]; mov rdx,[r11+s]; mov r8,[r11+s+8]
@@ -5813,7 +5832,7 @@ mod tests {
             let end=cpu.cycles+8;
             assert!(c.run(&mut cpu,&mut b,end));
             for _ in 0..8 { other.step(&mut b); }
-            assert_eq!((cpu.fpr,cpu.acc,cpu.fcr31),(other.fpr,other.acc,other.fcr31));
+            assert_eq!((cpu.fpr,cpu.acc,cpu.fcr31),(other.fpr,other.acc,other.fcr31), "value {value:08x}");
         }
     }
 

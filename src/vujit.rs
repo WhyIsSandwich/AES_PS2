@@ -509,7 +509,7 @@ impl MacroRun {
         let pairs = raw.iter().map(|&w| Self::pair(w)).collect::<Option<Box<[MicroPair]>>>()?;
         let mut a = Assembler::new(0);
         let clock = std::mem::offset_of!(Vu, cycle) as i32;
-        let stack = (48 + LOG_PAIRS * 8 + 24) as i32;
+        let stack = (48 + LOG_PAIRS * 8 + 40) as i32;
         let backend = MathBackend::host();
         // RCX = machine, RDX = end clock. R14D counts issued operations.
         dynasm!(a; .arch x64; push rbx; push rsi; push rdi; push r12; push r13; push r14; sub rsp,stack
@@ -1138,6 +1138,7 @@ mod tests {
                 let (mut a, mut b) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
                 fast.save(&mut a);
                 slow.save(&mut b);
+                assert_eq!(fast.p, slow.p, "trial {trial}: P register");
                 assert!(a.buf == b.buf, "trial {trial} budget {budget} of {len} pairs: first mismatch {:?}, clock {} vs {}, status {:03x} vs {:03x}, vi {:x?} vs {:x?}, vf {:?}, acc {:08x?} vs {:08x?}, q {:08x} vs {:08x}",
                     a.buf.iter().zip(&b.buf).position(|(x, y)| x != y), fast.cycle, slow.cycle, fast.status, slow.status, fast.vi, slow.vi,
                     (0..32).find(|&r| fast.vf[r] != slow.vf[r]).map(|r| format!("{r}: {:08x?} vs {:08x?}", fast.vf[r], slow.vf[r])),

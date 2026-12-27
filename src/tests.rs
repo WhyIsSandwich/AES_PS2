@@ -64,6 +64,26 @@ fn run_dma(b: &mut Bus, s: &mut [u8]) -> u64 {
     b.dma_run(s, 10_000)
 }
 
+#[test]
+fn ee_iteration_deadline_boundaries() {
+    let mut p=Ps2::new();
+    let now=p.ee.cycles;
+    for distance in [32,52,53,54] {
+        assert_eq!(p.test_ee_deadline(now,now+distance),now+distance);
+        let fits=p.test_ee_deadline(now,now+distance).saturating_sub(now)>=53;
+        assert_eq!(fits,distance>=53,"distance={distance}");
+    }
+
+    // A running VIF1 producer makes the real scheduler cap its EE interval
+    // at one FIFO, which is 16 QW * 2 EE cycles per bus clock = 32 cycles.
+    p.bus.dmac.write(D_CTRL,CTRL_DMAE);
+    p.bus.dmac.write(CH_BASE[CH_VIF1]+MADR,0x2000);
+    p.bus.dmac.write(CH_BASE[CH_VIF1]+QWC,64);
+    start(&mut p.bus,CH_VIF1,CHCR_DIR);
+    assert_eq!(p.test_ee_deadline(now,now+1024),now+32);
+    assert!(p.test_ee_deadline(now,now+1024).saturating_sub(now)<53);
+}
+
 fn gif_tag(nloop: u32, eop: bool, flg: u32, nreg: u32, regs: u64) -> [u32; 4] {
     let lo = nloop as u64 | (eop as u64) << 15 | (flg as u64) << 58 | (nreg as u64 & 15) << 60;
     [
@@ -363,7 +383,7 @@ fn channel_registers_read_back_masked() {
     d.write(base + TADR, 0x0000_5678);
     d.write(base + SADR, 0xFFFF);
     d.write(base + ASR0, 0x123F);
-    assert_eq!(d.read(base + MADR), 0x8000_1230);
+    assert_eq!(d.read(base + MADR), 0x0000_1230);
     assert_eq!(d.read(base + QWC), 0x2345);
     assert_eq!(d.read(base + TADR), 0x5670);
     assert_eq!(d.read(base + SADR), 0x3FF0);
@@ -1315,16 +1335,16 @@ fn unpack_cases() -> Vec<UnpackCase> {
             2,
             false,
             vec![1, 2, 3, 4],
-            vec![[1, 2, 0, 0], [3, 4, 0, 0]],
+            vec![[1, 2, 1, 2], [3, 4, 3, 4]],
         ),
-        (0x65, 1, false, vec![0xFFFE_0002], vec![[2, m(-2), 0, 0]]),
-        (0x65, 1, true, vec![0xFFFE_0002], vec![[2, 0xFFFE, 0, 0]]),
+        (0x65, 1, false, vec![0xFFFE_0002], vec![[2, m(-2), 2, m(-2)]]),
+        (0x65, 1, true, vec![0xFFFE_0002], vec![[2, 0xFFFE, 2, 0xFFFE]]),
         (
             0x66,
             1,
             false,
             vec![0x0000_807F],
-            vec![[0x7F, m(-128), 0, 0]],
+            vec![[0x7F, m(-128), 0x7F, m(-128)]],
         ),
         (0x68, 1, false, vec![1, 2, 3], vec![[1, 2, 3, 0]]),
         (
@@ -1395,7 +1415,8 @@ fn unpack_data_sizes_round_to_words() {
     assert_eq!(data_vectors(10, 4, 2), 10);
     assert_eq!(data_vectors(10, 1, 3), 4);
     assert_eq!(data_vectors(5, 2, 4), 3);
-    assert_eq!(cycle_regs(0), (1, 1));
+    assert_eq!(cycle_regs(0), (0, 0));
+    assert_eq!(cycle_regs(0x0101), (1, 1));
 }
 
 #[test]
@@ -1588,6 +1609,7 @@ fn unpack_mask_rows_and_columns() {
 fn unpack_offset_and_difference_modes() {
     let mut r = VifRig::new(0);
     r.feed(&[
+        vcode(CMD_STCYCL, 0, 0x0101),
         vcode(CMD_STROW, 0, 0),
         10,
         20,
@@ -1629,6 +1651,7 @@ fn vif1_double_buffer_and_flg() {
     let mut r = VifRig::new(1);
     r.vu = vu1_with_end_program();
     r.feed(&[
+        vcode(CMD_STCYCL, 0, 0x0101),
         vcode(CMD_BASE, 0, 0x10),
         vcode(CMD_OFFSET, 0, 0x20),
         vcode(CMD_ITOP, 0, 0x55),
@@ -1659,7 +1682,7 @@ fn vif1_double_buffer_and_flg() {
     assert_eq!(r.vif.read(R_TOPS), 0x10, "DBF back to 0");
     // VIF0 has no TOPS: FLG is ignored there.
     let mut v0 = VifRig::new(0);
-    v0.feed(&[vcode(CMD_BASE, 0, 0x10), vcode(0x6C, 1, 0x8001), 1, 2, 3, 4]);
+    v0.feed(&[vcode(CMD_STCYCL, 0, 0x0101), vcode(CMD_BASE, 0, 0x10), vcode(0x6C, 1, 0x8001), 1, 2, 3, 4]);
     assert_eq!(v0.qw(1), [1, 2, 3, 4]);
 }
 
@@ -1811,6 +1834,8 @@ fn ibit_interrupts_and_stalls_until_stc() {
     assert_eq!(r.vif.mark, 0);
     r.vif.write(R_FBRST, FBRST_STC);
     r.run();
+    assert_eq!(r.vif.mark, 0);
+    r.feed(&[vcode(CMD_MARK, 0, 4)]);
     assert_eq!(r.vif.mark, 4);
     // MII masks the interrupt and the stall.
     let mut r = VifRig::new(0);
@@ -2103,7 +2128,7 @@ fn a_force_break_drops_the_packets_vu1_had_not_kicked_yet() {
         p.bus.dmac.write(CH_BASE[CH_VIF1] + QWC, q.len() as u32);
         start(&mut p.bus, CH_VIF1, CHCR_DIR);
         p.run_cycles(4096);
-        assert_eq!(p.bus.vpu_stop[1], VPU_STOP_F, "the break came in the middle");
+        assert_eq!(p.bus.vpu_stop[1], VPU_STOP_F, "the break came in the middle: threaded={threaded} jit={jit} kick_pair={pairs}");
         assert!(!p.bus.vu1.running());
         p.bus.gs.regs[FOGCOL as usize] == 0x123
     };
@@ -2543,6 +2568,9 @@ fn cop2_system_registers_and_transfers() {
     assert!(b.bc2());
     b.ctc2(COP2_FBRST, FB_RS);
     assert!(!b.vu0.running());
+    b.ctc2(COP2_FBRST, FB_DE << 8 | FB_TE);
+    b.ctc2(COP2_FBRST, u32::MAX);
+    assert_eq!(b.cfc2(COP2_FBRST), 0);
 }
 
 #[test]
@@ -2775,6 +2803,7 @@ fn vif1_blocked_payload_wakes_when_vector_finishes() {
 fn vif1_dma_loads_and_runs_a_vu1_program() {
     let mut p = Ps2::new();
     let words = [
+        vcode(CMD_STCYCL, 0, 0x0101),
         vcode(CMD_MPG, 2, 0),
         NOPL,
         NOPU | E_BIT,
@@ -2788,7 +2817,6 @@ fn vif1_dma_loads_and_runs_a_vu1_program() {
         vcode(CMD_MSCAL, 0, 0),
         vcode(CMD_FLUSHE, 0, 0),
         vcode(CMD_MARK, 0, 0xBEEF),
-        0,
         0,
         0,
     ];
@@ -3016,15 +3044,15 @@ fn savestate_round_trip_continues_frame_for_frame() {
 #[test]
 fn state_preserves_a_pending_sif_reply_and_reads_legacy_states() {
     let mut p = Ps2::new();
-    let legacy = p.save_state();
-    assert_eq!(&legacy[8..12], &6u32.to_le_bytes());
+    let baseline = p.save_state();
+    assert_eq!(&baseline[8..12], &7u32.to_le_bytes());
     let line = 0x9000;
     let b = &mut p.bus;
     b.dcache.cache_op(0x18, line, &mut b.ram);
     b.ram.write_span(line as usize, 16).fill(0x11);
     assert!(b.dcache.sif0(line, &[0x22; 16], &b.ram));
     let state = p.save_state();
-    assert_eq!(&state[8..12], &6u32.to_le_bytes());
+    assert_eq!(&state[8..12], &7u32.to_le_bytes());
     let mut restored = Ps2::new();
     assert!(restored.load_state(&state[..state.len() - 1]).is_err());
     restored.load_state(&state).unwrap();
@@ -3032,9 +3060,12 @@ fn state_preserves_a_pending_sif_reply_and_reads_legacy_states() {
     assert_eq!(b.ram[line as usize], 0x11);
     b.dcache.cache_op(0x1a, line, &mut b.ram);
     assert_eq!(b.ram[line as usize], 0x22);
+    let mut legacy = baseline.clone();
+    legacy[8..12].copy_from_slice(&6u32.to_le_bytes());
+    legacy.pop(); // Version 6 ends before the BIOS quantum flag.
     restored.load_state(&legacy).unwrap();
     assert_eq!(restored.bus.dcache.len(), 0);
-    assert!(legacy == restored.save_state());
+    assert!(baseline == restored.save_state());
 }
 
 #[test]
@@ -3080,7 +3111,7 @@ fn hle_hook_sees_every_instruction_and_is_saved() {
     #[derive(Clone)]
     struct Count(u64);
     impl crate::hle::EeHle for Count {
-        fn ee_step(&mut self, cpu: &mut aruanps2_ee::EeRegs, _: &mut Bus) -> bool {
+        fn ee_step(&mut self, cpu: &mut aruanps2_ee::EeRegs, _: &mut Bus, _: &mut [u8]) -> bool {
             self.0 += 1;
             if cpu.pc == 0x8000_0000 | PROG {
                 cpu.gpr[S0 as usize] = 99;
@@ -4018,7 +4049,7 @@ fn vu1_returns_to_its_thread_some_time_after_a_race() {
     ]);
     let turn = |p: &mut Ps2, cycles: u64| {
         p.bus.vu1.data[0x400..0x410].fill(0);
-        let mut words = vec![vcode(CMD_MSCAL, 0, 0)];
+        let mut words = vec![vcode(CMD_STCYCL, 0, 0x0101), vcode(CMD_MSCAL, 0, 0)];
         words.extend(std::iter::repeat_n(0, 64));
         send_vif1(p, words);
         p.run_cycles(8192);
