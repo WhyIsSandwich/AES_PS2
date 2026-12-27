@@ -507,6 +507,7 @@ impl Ahead {
             self.poll();
             if self.done.is_some() || self.ended.is_some() { return self.answer(); }
             std::hint::spin_loop();
+            std::hint::spin_loop();
         }
     }
 
@@ -560,8 +561,11 @@ impl Ahead {
             // that is the progress of the next one.
             while self.done.is_none() && self.ended.is_none() && self.seen < at {
                 self.seen = self.shared.progress.load(Acquire);
-                if self.seen < at { std::hint::spin_loop(); }
                 self.poll();
+                if self.done.is_none() && self.ended.is_none() && self.seen < at {
+                    std::hint::spin_loop();
+                    std::hint::spin_loop();
+                }
             }
             // The next program starts from a unit that has every write.
             if self.done.is_some() { self.answer(); }
@@ -614,6 +618,7 @@ impl Ahead {
                 }
             }
             std::hint::spin_loop();
+            std::hint::spin_loop();
         }
         self.hand_on();
         let end = match (&self.ended, &self.done) {
@@ -663,10 +668,19 @@ impl Ahead {
 
     /// Looks how far the worker is. With `ended` set `done` is the next
     /// program.
+    #[inline(always)]
     fn poll(&mut self) {
         let s = &self.shared;
         let done = self.done.is_none() && s.state.load(Acquire) == DONE;
-        if s.went_on.load(Acquire) {
+        // Keep locks and slot transfers out of the progress polling loops.
+        let advanced = s.went_on.load(Acquire);
+        if done || advanced { self.receive(done, advanced); }
+    }
+
+    #[inline(never)]
+    fn receive(&mut self, done: bool, advanced: bool) {
+        let s = &self.shared;
+        if advanced {
             s.went_on.store(false, Relaxed);
             self.ended = s.ended.lock().unwrap().take();
         }

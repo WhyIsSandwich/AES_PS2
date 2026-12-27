@@ -147,7 +147,7 @@ impl Arena {
             link:0, slab: index, offset: AssemblyOffset(start), _lease: slab.lease.clone() })
     }
 
-    #[inline]
+    #[inline(always)]
     fn address(&self, native: &Native) -> Option<*const u8> {
         // SAFETY: `offset` lies in this slab.
         Some(unsafe { self.slabs[native.slab].code.as_ref()?.base().add(native.offset.0) })
@@ -671,18 +671,18 @@ impl Cache {
                     self.map=map;
                     b.ram.invalidate_all();
                 }
-                if self.arena.driver.is_none() {
+                let Some(driver) = self.arena.driver.as_ref() else {
                     self.arena.driver=chain::driver(&mut self.arena);
                     if self.arena.driver.is_none(){self.arena.links_lost=true;}
                     continue;
-                }
+                };
                 if ran_total == 0 && budget == 0 {
                     let mut limit=*horizon-cpu.cycles;
                     if let Some(h)=&b.hle {limit=limit.min(h.block_budget(cpu));}
                     budget=cpu.block_budget(b.intc.int0(),b.dmac.int1(),limit);
                 }
                 if budget<2 {break;}
-                let Some(ptr)=self.arena.address(self.arena.driver.as_ref().unwrap()) else {break};
+                let Some(ptr)=self.arena.address(driver) else {break};
                 // VU1 beside the chain: one job for the rest of the slice,
                 // owned by the worker until the window is joined.
                 if !*busy && let Some(w) = worker.take() {
@@ -695,6 +695,7 @@ impl Cache {
                 let mut hilo = *cpu.native_hilo_clocks();
                 let (pages,mask)=cpu.native_mapping();
                 let ram=b.ram.jit_ptr();
+                let stamps=b.ram.stamps();
                 let direct=std::ptr::from_mut(self.direct.enter(&b.ram,direct::Key {
                     map, segments:mask, ram:ram as usize, scratch:cpu.scratchpad.as_ptr() as usize }));
                 let pages=pages.as_ptr();
@@ -703,7 +704,7 @@ impl Cache {
                 let extra=chain::Banks {
                     #[cfg(feature = "observe")]
                     exit: std::cell::Cell::new(crate::observe::ChainExit::Poll),
-                    direct, pages, segments:mask, ram, stamps:b.ram.stamps(),
+                    direct, pages, segments:mask, ram, stamps,
                     hilo: &raw mut hilo,
                     scratch:cpu.scratchpad.as_mut_ptr(),
                     trace:b.trace.is_some() || (*horizon > end && (*busy || b.vu1.running())),
@@ -736,7 +737,7 @@ impl Cache {
                 // modifying state. A miss returns at the unexecuted instruction.
                 let packed=unsafe {
                     let enter:chain::Run=std::mem::transmute(ptr);
-                    enter(regs,self.entries.as_ptr(),table,pc,budget,mode,b.ram.stamps(),b.vu0.vf.as_mut_ptr(),&extra,self.entries[slot].link)
+                    enter(regs,self.entries.as_ptr(),table,pc,budget,mode,stamps,b.vu0.vf.as_mut_ptr(),&extra,self.entries[slot].link)
                 };
                 *cpu.native_hilo_clocks() = hilo;
                 let left=(packed>>32) as u32;

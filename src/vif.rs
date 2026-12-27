@@ -92,6 +92,43 @@ pub const CMD_MPG: u32 = 0x4A;
 pub const CMD_DIRECT: u32 = 0x50;
 pub const CMD_DIRECTHL: u32 = 0x51;
 
+/// Byte selectors for the SSSE3 UNPACK lane expansion, indexed by VN, VL,
+/// and USN. Keeping these in static data avoids rebuilding the selector with
+/// nested loops on each FIFO service.
+#[cfg(target_arch = "x86_64")]
+const fn build_unpack_shuffle_orders() -> [[[[u8; 16]; 2]; 3]; 4] {
+    let mut table = [[[[0x80; 16]; 2]; 3]; 4];
+    let mut vn = 0;
+    while vn < 4 {
+        let mut vl = 0;
+        while vl < 3 {
+            let element = 4 >> vl;
+            let mut usn = 0;
+            while usn < 2 {
+                let shift = if usn != 0 { 0 } else { 4 - element };
+                let output_lanes = if vn < 2 { 4 } else { vn + 1 };
+                let mut lane = 0;
+                while lane < output_lanes {
+                    let source_lane = if vn == 0 { 0 } else if vn == 1 { lane % 2 } else { lane };
+                    let mut byte = 0;
+                    while byte < element {
+                        table[vn][vl][usn][lane * 4 + shift + byte] = (source_lane * element + byte) as u8;
+                        byte += 1;
+                    }
+                    lane += 1;
+                }
+                usn += 1;
+            }
+            vl += 1;
+        }
+        vn += 1;
+    }
+    table
+}
+
+#[cfg(target_arch = "x86_64")]
+const UNPACK_SHUFFLE_ORDERS: [[[[u8; 16]; 2]; 3]; 4] = build_unpack_shuffle_orders();
+
 /// Assumption: FIFO depths in quadwords (VIF0 8, VIF1 16). They only
 /// change how far the DMAC runs ahead of decoding.
 pub const VIF0_FIFO_QW: usize = 8;
@@ -1174,20 +1211,9 @@ impl Vif {
         let element = 4usize >> u.vl;
         // Signed elements go to the top of their lane and shift down.
         let shift = if u.usn { 0 } else { 4 - element };
-        let mut order = [0x80u8; 16];
-        let output_lanes = if u.vn == 0 || u.vn == 1 { 4 } else { u.vn as usize + 1 };
-        for lane in 0..output_lanes {
-            // V2 copies the input pair into both halves of the VU vector;
-            // V3 leaves W untouched, while scalar input broadcasts X.
-            let source_lane = if u.vn == 0 { 0 } else if u.vn == 1 { lane % 2 } else { lane };
-            let from = source_lane * element;
-            for i in 0..element {
-                order[lane * 4 + shift + i] = (from + i) as u8;
-            }
-        }
         let load = |b: &[u8; 16]| unsafe { _mm_loadu_si128(b.as_ptr().cast()) };
         let wide = |v: u128| _mm_set_epi64x((v >> 64) as i64, v as i64);
-        let order = load(&order);
+        let order = load(&UNPACK_SHUFFLE_ORDERS[u.vn as usize][u.vl as usize][u.usn as usize]);
         let shift = _mm_cvtsi32_si128(8 * shift as i32);
         let rows = if MASKED { self.mask_rows(u.wl) } else { Default::default() };
         let rows = rows.map(|(take, fill, hold, words)| (wide(take), wide(fill), wide(hold), words));
