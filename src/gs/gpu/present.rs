@@ -216,6 +216,9 @@ pub enum Post {
 /// Presentation choices (front-end settings, never emulated state).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentOpts {
+    /// Return a leased high-resolution texture plus a native CPU preview.
+    /// Callers must consume the texture before requesting another frame.
+    pub gpu_output: bool,
     pub deinterlace: Deinterlace,
     /// Keep the half-line offset between the fields (bob jitters like
     /// the TV); false removes it (both fields line-doubled in place).

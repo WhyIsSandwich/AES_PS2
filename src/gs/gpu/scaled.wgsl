@@ -193,6 +193,19 @@ fn near_group(first: vec2<u32>, last: vec2<u32>, lo: vec2<i32>, hi: vec2<i32>, r
 fn walk(ls: u32, ln: u32, li: u32, x: u32, y: u32, pixel: vec2<u32>, first: vec2<u32>, last: vec2<u32>,
     packed: bool, rect: bool, step: bool) {
     let only = select(0xFFFFFFFFu, 0xFFFFFu, packed);
+    // Short lists cost less to test in place than to clear, atomically
+    // fill and synchronize a 2048-bit workgroup mask. At 8x a group
+    // shares one native pixel, so the packed bounds reject entire waves.
+    if rect || ln <= 6u {
+        let q = pixel & vec2<u32>(7u);
+        for (var i = 0u; i < ln; i++) {
+            let item = bins[ls + i];
+            if packed && (q.x < ((item >> 20u) & 7u) || q.x > ((item >> 26u) & 7u)
+                || q.y < ((item >> 23u) & 7u) || q.y > (item >> 29u)) { continue; }
+            raster(item & only, x, y, pixel, rect, true);
+        }
+        return;
+    }
     let lo = vec2<i32>(first * g_k);
     let hi = vec2<i32>(vec2<u32>(x, y) | vec2<u32>(7u));
     for (var at = 0u; at < ln; at += 2048u) {

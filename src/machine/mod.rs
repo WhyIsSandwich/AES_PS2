@@ -233,6 +233,8 @@ impl Profile {
 /// native size (presentation filters may resize it further).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedPicture {
+    #[cfg(feature="host-gpu")]
+    pub texture: Option<Arc<wgpu::Texture>>,
     pub pixels: Arc<Vec<u32>>,
     pub w: usize,
     pub h: usize,
@@ -680,6 +682,12 @@ impl Ps2 {
         self.hires.as_ref().map(|p| (p.pixels.clone(), p.w, p.h))
     }
 
+    /// The high-resolution RGBA8 lease when GPU output was requested.
+    #[cfg(feature="host-gpu")]
+    pub fn display_texture(&self)->Option<Arc<wgpu::Texture>> {
+        self.hires.as_ref()?.texture.clone()
+    }
+
     /// The picture on screen at the native size (savestate thumbnails):
     /// a k x picture is boxed down (k x k averages).
     pub fn native_preview(&self) -> (Vec<u32>, usize, usize) {
@@ -1043,7 +1051,21 @@ impl Ps2 {
                 }
             }
         }
-        if self.queued >= GPU_FLUSH_EVENTS && self.bus.gs.events.as_ref().is_some_and(|e| !e.is_empty()) {
+        // Keep a scaled colour/depth pass intact across longer bursts of
+        // geometry. A transfer to the CPU still flushes immediately above,
+        // and the recorder still splits on actual texture/target hazards.
+        if self.queued >= GPU_FLUSH_EVENTS
+            && (self.scale < 5 || self.queued >= 2 * GPU_FLUSH_EVENTS)
+            && let Some(last) = self.bus.gs.events.as_ref().and_then(|e| e.last()) {
+            // At high scales a forced cut inside PACKED geometry commits
+            // and then reloads the same colour/Z tiles. Give the recorder
+            // one further window to find a real pass boundary. Never hold
+            // back a readback, a display request or an unbounded stream.
+            if self.scale >= 7 && self.queued < 4 * GPU_FLUSH_EVENTS
+                && matches!(last, GsEvent::RunStart(_) | GsEvent::RunData(_) | GsEvent::ClutLoad { .. })
+            {
+                return;
+            }
             if self.attached
                 && let (Some(renderer), Some(events)) =
                     (self.renderer.as_mut(), self.bus.gs.events.as_mut())

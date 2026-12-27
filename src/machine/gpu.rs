@@ -44,6 +44,7 @@ fn field_shift(previous: Option<(Crtc, u16, bool)>, c: Crtc, y: u16) -> bool {
 
 fn shown(p: Picture) -> RenderedPicture {
     RenderedPicture {
+        texture: p.texture,
         pixels: p.pixels,
         w: p.w,
         h: p.h,
@@ -217,9 +218,8 @@ const BUFFERS: usize = 16;
 /// next field while the last is still drawn and copied back.
 const PICTURES: usize = 2;
 
-// Several reusable command buffers permit preparing the next DMA batches
-// during scanout. A display submission collects the preceding field
-// before returning. Barriers drain both workers in submission order.
+// A batch without a display can return its storage as soon as the GS has
+// encoded it. Only pictures and barriers need to wait on the scanout fence.
 struct Batch {
     events: Vec<GsEvent>,
     display: Option<(Crtc, u16, PresentOpts)>,
@@ -258,8 +258,10 @@ pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
     // send while the other one does.
     let (tx, jobs) = sync_channel(BUFFERS + 1);
     let (reply, rx) = sync_channel(BUFFERS + 1);
-    // Keep completion in submission order, including barriers. The reader owns no
-    // rendering state and can return a picture during GS preparation.
+    // Both producers together own at most BUFFERS replies plus the barrier.
+    // The GS sends all picture replies and the barrier through the reader,
+    // so collecting Idle still guarantees that all prior work is drained.
+    let encoded = reply.clone();
     type Read = Box<dyn FnOnce() -> (Picture, wgpu::Buffer, u64) + Send>;
     let (send, ready) = sync_channel::<(Reply, Option<Read>)>(BUFFERS + 1);
     let (recycle, spare) = sync_channel(2);
@@ -299,7 +301,9 @@ pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
                     (Reply::Complete(batch, None, g.error(), 0), read)
                 }
             };
-            if send.send(result).is_err() { break; }
+            if matches!(&result.0, Reply::Complete(batch, _, _, _) if batch.display.is_none()) {
+                if encoded.send(result.0).is_err() { break; }
+            } else if send.send(result).is_err() { break; }
         }
     });
     if worker.is_err() { return Box::new(gpu); }

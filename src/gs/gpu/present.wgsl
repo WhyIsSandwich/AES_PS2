@@ -261,6 +261,12 @@ fn resample(@builtin(global_invocation_id) id: vec3<u32>) {
     if ox >= ow || oy >= oh {
         return;
     }
+    if pr(4u) == 2u {
+        let i=id.y*u32(w)+id.x;
+        let v=src[i];
+        dst[i]=0xff000000u | ((v & 255u)<<16u) | (v & 65280u) | ((v>>16u)&255u);
+        return;
+    }
     if pr(4u) == 0u {
         dst[id.y * u32(ow) + id.x] = src[u32(oy * h / oh) * u32(w) + u32(ox * w / ow)];
         return;

@@ -206,6 +206,18 @@ impl PartialEq for Pages {
 impl Eq for Pages {}
 
 impl Pages {
+    // Promotion copies whole 32-bit words. A single high-byte consumer
+    // therefore protects the lower 24 bits on the same physical page too.
+    fn physical(mut self) -> Self {
+        for i in 0..8 {
+            let mask = self.w[i] | self.w[i+8] | self.w[i+16];
+            self.w[i] = mask;
+            self.w[i+8] = mask;
+            self.w[i+16] = mask;
+        }
+        self
+    }
+
     /// Every page (conservative: wrapping rectangles).
     pub fn full() -> Pages {
         Pages { w: [!0; 24], any: true }
@@ -326,6 +338,24 @@ enum PreOp {
     Other(Op),
 }
 
+// Only whole, consecutively addressed, non-wrapping pages replace every
+// bit of the old scaled image. Never infer this from a bounding box alone.
+fn replaced_words(p: &[u32; 16]) -> Option<(u32, u32)> {
+    let (wx, hy, _) = page_dims(p[6]);
+    let (w, h) = (p[7], p[14]);
+    if !matches!(p[6], PSMT4 | PSMT8 | PSMCT32 | PSMCT16 | PSMCT16S)
+        || p[2] != 0 || p[3] != w * h || p[4] & 31 != 0
+        || w == 0 || h == 0 || w != p[5] * 64 || w > 2048 || h > 2048
+        || w & ((1 << wx) - 1) != 0 || h & ((1 << hy) - 1) != 0
+        || p[8..12] != [0; 4]
+    {
+        return None;
+    }
+    let start = p[4] * 64;
+    let words = (w >> wx) * (h >> hy) * 2048;
+    (start + words <= 1 << 20).then_some((start, words))
+}
+
 /// Host -> local transfer in progress (bits received but not yet sent).
 #[derive(Clone, Default)]
 struct XferRec {
@@ -385,6 +415,10 @@ impl Run {
 /// Per-submit output plus the state that carries between submits.
 pub struct Recorder {
     pub triangle_pass: bool,
+    pub(super) layers: bool,
+    pub(super) decode: bool,
+    pub(super) strips: bool,
+    pub(super) cache_words: u32,
     pub(super) relaxed: bool,
     feedback: Option<(u32, u32)>,
     pub smooth_textures: bool,
@@ -415,6 +449,12 @@ pub struct Recorder {
     hi: Pages,
     /// Pages whose native memory is behind sample plane 0.
     pub(super) drawn: Pages,
+    // Uploaded textures live in native GPU memory until the GS actually
+    // addresses their samples. Never demote a render target or a copy.
+    targets: Pages,
+    consumers: Pages,
+    deferred: Pages,
+    defer_uploads: bool,
     names: Names,
     /// Field positions of the pictures copied into display buffers.
     pub(super) phases: super::phase::Phases,
@@ -562,6 +602,10 @@ impl Recorder {
     pub fn new() -> Recorder {
         Recorder {
             triangle_pass: false,
+            layers: false,
+            cache_words: 0,
+            decode: std::env::var_os("ARUANPS2_NO_ATLAS").is_none(),
+            strips: std::env::var_os("ARUANPS2_NO_STRIPS").is_none(),
             scaled_only: std::env::var("ARUANPS2_NATIVE_GS").as_deref() != Ok("1"),
             relaxed: std::env::var("ARUANPS2_RELAXED_GS").as_deref() != Ok("0"),
             feedback: None,
@@ -587,6 +631,10 @@ impl Recorder {
             bz: Pages::default(),
             hi: Pages::default(),
             drawn: Pages::default(),
+            targets: Pages::default(),
+            consumers: Pages::default(),
+            deferred: Pages::default(),
+            defer_uploads: std::env::var_os("ARUANPS2_EAGER_UPLOAD").is_none(),
             names: Names::default(),
             phases: Default::default(),
             count: vec![0; TILES_SIDE * TILES_SIDE],
@@ -635,12 +683,16 @@ impl Recorder {
 
     /// Every sample plane was just filled from native memory.
     pub fn forget_hi(&mut self) {
+        self.targets = Pages::default();
+        self.deferred = Pages::default();
         self.hi = Pages::default();
         self.drawn = Pages::default();
     }
 
     /// Start a submit at scale `k`.
     pub fn begin(&mut self, k: u32) {
+        self.consumers = Pages::default();
+        self.cache_words=0;
         self.prims.clear();
         self.ctxs.clear();
         self.stream.clear();
@@ -714,6 +766,71 @@ impl Recorder {
         self.flush_batch();
         // Uploads that waited for it.
         if !self.pre.is_empty() { self.flush_batch(); }
+        if self.strips && self.scaled_only && self.k >= 3 && self.relaxed {
+            super::surfaces::combine(&mut self.ops, &self.prims, &self.ctxs);
+        }
+    }
+
+    // Plan after seeing every consumer in this submission. Promotions
+    // execute before the first command, while native memory still holds
+    // the preceding submission's complete image.
+    pub(super) fn residency(&mut self) -> Pages {
+        if !self.defer_uploads || self.k < 3 || !self.scaled_only { return Pages::default(); }
+        self.consumers.add(&self.targets);
+        let protected = self.consumers.physical();
+        let mut expansions = Vec::new();
+        for (index, op) in self.ops.iter_mut().enumerate() {
+            if op.kernel != Kernel::Upload || op.p[11] != 0 { continue; }
+            let p = &mut op.p;
+            let mut footprint = Pages::default();
+            rect_pages(&mut footprint, p[4], p[5], p[6], p[8], p[9],
+                p[8] + p[7] - 1, p[9] + p[14] - 1);
+            if !footprint.hits(&protected) {
+                self.deferred.add(&footprint.physical());
+                p[12] = 1;
+            } else if matches!(p[6], PSMT4 | PSMT8) && let Some((start, words)) = replaced_words(p) {
+                // Finish packing the native image first. Scatter complete
+                // words to contiguous sample lanes before the next reader,
+                // instead of 8 competing nibble updates per word per plane.
+                p[12] = 1;
+                let mut args = [0; 16];
+                args[0] = start;
+                args[1] = words;
+                args[15] = self.k * self.k;
+                expansions.push((index + 1, Op {
+                    kernel: Kernel::Expand, p: args, groups: words / 64 * args[15],
+                }));
+            }
+        }
+        for (index, op) in expansions.into_iter().rev() {
+            self.ops.insert(index, op);
+        }
+        protected
+    }
+
+    pub(super) fn deferred_pages(&self) -> bool { self.deferred.any }
+
+    pub(super) fn promote(&mut self, pages: Pages) -> Vec<(Kernel, [u32; 16], u32)> {
+        if !self.deferred.hits(&pages) { return Vec::new(); }
+        let mut selected = pages.physical();
+        for (w, &pending) in selected.w.iter_mut().zip(&self.deferred.w) { *w &= pending; }
+        self.deferred.remove(&selected);
+        self.deferred.any = self.deferred.w[..8].iter().any(|&w| w != 0);
+        let mut ranges: Vec<(Kernel, [u32; 16], u32)> = Vec::new();
+        for page in selected.list() {
+            if let Some((_, p, groups)) = ranges.last_mut()
+                && p[0] + p[1] == page * 2048 {
+                p[1] += 2048;
+                *groups += 32 * p[15];
+            } else {
+                let mut p = [0;16];
+                p[0] = page * 2048;
+                p[1] = 2048;
+                p[15] = self.k * self.k;
+                ranges.push((Kernel::Expand, p, 32 * p[15]));
+            }
+        }
+        ranges
     }
 
     fn ctx_index(&mut self, c: &DrawCtx) -> u32 {
@@ -1230,6 +1347,7 @@ impl Recorder {
         };
         // Native memory has it, unless it was drawn.
         let from = name << 8 | u32::from(!pg.hits(&self.drawn)) << 16;
+        if from & (1 << 16) == 0 { self.consumers.add(&pg); }
         // The same load again, its source unchanged since: same palette.
         if let Some((l, _)) = &self.last_load
             && *l == load
@@ -1268,10 +1386,12 @@ impl Recorder {
     /// Where the texture of the current context lies: 0 for the sample
     /// planes, else bit 31 for native memory and the copy from bit 24 on.
     fn texture_place(&mut self, textured: bool, feedback: bool) -> u32 {
-        if !textured || feedback { return 0; }
+        if !textured { return 0; }
+        if feedback { self.consumers.add(&self.last_tex_pages); return 0; }
         if let Some(t) = self.names.tex { return t; }
         let pages = self.last_tex_pages;
         let place = if pages.hits(&self.drawn) || pages.hits(&self.hi) {
+            self.consumers.add(&pages);
             // Never both drawn and renamed, but for neighbours.
             if pages.hits(&self.names.late) { self.flush_batch(); }
             0
@@ -1355,6 +1475,8 @@ impl Recorder {
             p.dsay + h - 1,
         );
         let serial = sp.hits(&dp) || w > 2048 || h > 2048;
+        self.consumers.add(&sp);
+        self.targets.add(&dp);
         // Every sample plane is copied: the destination inherits the
         // source's planes (page granularity).
         if sp.hits(&self.drawn) { self.drawn.add(&dp); }
@@ -1445,6 +1567,11 @@ impl Recorder {
             };
             self.upload(op, &wp);
             self.hi.remove(&wp);
+            if self.defer_uploads && self.scaled_only && self.k >= 3 && replaced_words(&op.p).is_some() {
+                // An old render target is now a fully native texture again.
+                self.drawn.remove(&wp);
+                self.names.tex = None;
+            }
             // Drop the consumed words.
             let drop = (used / 32) as usize;
             x.words.drain(..drop);
@@ -1492,6 +1619,8 @@ impl Recorder {
         }
         flush(&mut self.ops,base,self.stream.len());
         if !self.batch.is_empty() {
+            self.targets.add(&self.bf);
+            self.targets.add(&self.bz);
             self.bin();
         }
         if let Some((_, lp)) = &self.last_load
@@ -1543,6 +1672,53 @@ impl Recorder {
     /// Bins the batch into 8 x 8 tiles; one draw op per resolution.
     fn bin(&mut self) {
         self.stat_batches += 1;
+        // Resolve wide fills and channel moves before expanding them into
+        // tiles. Keep the original primitive order across every boundary.
+        if self.triangle_pass && self.scaled_only && self.relaxed && self.k >= 3
+            && self.strips && self.feedback.is_none() {
+            let mut used = 0;
+            while let Some((n, op)) = super::surfaces::solid(self, &self.batch[used..]) {
+                self.ops.push(op);
+                used += n;
+                if used == self.batch.len() { return; }
+            }
+            self.batch.drain(..used);
+            if self.batch.len() <= 64 && self.batch.iter().all(|&(i, _)| {
+                let p = &self.prims[i as usize * PW..];
+                p[0] == PRIM_SPRITE && super::surfaces::channel(p, &self.ctxs[p[1] as usize * CW..], self.k).is_some()
+            }) {
+                for &(i, _) in &self.batch {
+                    let p = &self.prims[i as usize * PW..];
+                    let op = super::surfaces::channel(p, &self.ctxs[p[1] as usize * CW..], self.k).unwrap();
+                    super::surfaces::append_channel(&mut self.ops, op);
+                }
+                return;
+            }
+        }
+
+        // A screen pass can end with unrelated HUD sprites or an additive
+        // overlay. Keep their order, but don't force the preceding mesh
+        // through a general per-sample interpreter just for that tail.
+        if self.layers && self.decode && self.triangle_pass && self.scaled_only
+            && self.relaxed && self.k >= 3 && self.feedback.is_none() && self.batch.len() >= 32 {
+            let prefix = self.batch.iter().take_while(|&&(i, _)| {
+                let p = &self.prims[i as usize * PW..];
+                let c = &self.ctxs[p[1] as usize * CW..];
+                (3..=5).contains(&p[0]) && matches!(p[3], 128 | 144)
+                    && c[0] & 4 == 0 && c[38] == 0 && c[41] == 0x31
+                    && c[34] & 0x50000 == 0x50000
+            }).count();
+            if prefix >= 16 && prefix < self.batch.len() {
+                let tail = self.batch.split_off(prefix);
+                self.bin_tiles();
+                self.batch.clear();
+                self.batch.extend(tail);
+            }
+        }
+        self.bin_tiles();
+    }
+
+    fn bin_tiles(&mut self) {
         let ts = TILES_SIDE;
         let tile_rect = |b: &[i32; 4]| (b[0] / TILE, b[1] / TILE, b[2] / TILE, b[3] / TILE);
         // A shared tile rectangle needs only one ordered list. The GPU
@@ -1690,12 +1866,75 @@ impl Recorder {
             op(self.k, PASS_SCALED, ntiles * kk);
         } else if scaled_only {
             op(self.k, PASS_SCALED, ntiles * kk);
+            if self.triangle_pass && self.relaxed && self.k>=3 {
+                let first=self.batch[0].0;
+                let n=self.batch.len() as u32;
+                if matches!(kernel, Kernel::Draw | Kernel::Broad) && width == 0 && self.layers
+                    && (n >= 128 || ntiles >= 256) && self.batch.last().unwrap().0-first+1 == n {
+                    let layer = kernel == Kernel::Draw && n >= 1024 && n >= ntiles;
+                    super::surfaces::plan(self, first, n, self.k, layer);
+                } else if kernel==Kernel::Rect && width!=0 && n==1 && self.strips {
+                    let p=&self.prims[first as usize*PW..];
+                    let c=&self.ctxs[p[1] as usize*CW..];
+                    let alpha = super::surfaces::alpha_map(p, c);
+                    if alpha || super::surfaces::rgb(p, c) {
+                        let w = (p[14] - p[4]) / 16;
+                        let h = (p[15] - p[5]) / 16;
+                        let op = self.ops.last_mut().unwrap();
+                        op.p[0] = first;
+                        op.p[3] = w * h;
+                        op.p[4] = w;
+                        op.p[5] = h;
+                        if !alpha { op.p[6] = p[22] - p[12]; }
+                        op.p[15] = if alpha { super::surfaces::ALPHA } else { super::surfaces::RGB };
+                        op.groups = (w * h * kk).div_ceil(64);
+                    } else if c[0]==18 && matches!(c[3],2|0x32) && c[7]==1 && c[6]==1
+                        && c[17]==0 && c[18]==0 && c[19]==0 && c[38]==2
+                        && c[34]==0x30000 && c[42]==1 && c[54]==0 && c[51]==0
+                        && p[3]&15==3 && p[3]&16==0 {
+                        self.ops.last_mut().unwrap().p[15]=super::surfaces::STRIP;
+                    }
+                }
+            }
         } else {
             // The two resolutions live in different buffers. In one
             // dispatch the GPU works on both at once, without a barrier.
             op(self.k, PASS_BOTH, ntiles * (1 + kk));
         }
     }
+}
+
+#[test]
+fn native_upload_promotes_only_when_a_consumer_needs_samples() {
+    let mut r = Recorder::new();
+    r.scaled_only = true;
+    r.defer_uploads = true;
+    r.begin(8);
+    let mut p = [0;16];
+    p[3..8].copy_from_slice(&[4096, 32, 2, PSMCT32, 128]);
+    p[14] = 32;
+    let upload = Op { kernel: Kernel::Upload, p, groups: 64 };
+    r.ops.push(upload);
+    let pages = r.residency();
+    assert_eq!(r.ops[0].p[12], 1);
+    assert!(r.promote(pages).is_empty());
+    r.begin(8);
+    r.consumers.set(3, 7);
+    let pages = r.residency();
+    assert!(r.promote(pages).is_empty());
+    // A render target touching one byte requires all lanes to be valid.
+    r.targets.set(1, 2);
+    r.ops.push(upload);
+    let pages = r.residency();
+    assert_eq!(r.ops[0].p[12], 0);
+    let ranges = r.promote(pages);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(&ranges[0].1[..2], &[2048, 2048]);
+    assert_eq!(ranges[0].2, 2048);
+    assert!(r.promote(pages).is_empty());
+    let rest = r.promote(Pages::full());
+    assert_eq!(&rest[0].1[..2], &[4096, 2048]);
+    assert!(!r.deferred_pages());
 }
 
 #[test]

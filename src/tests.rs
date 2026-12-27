@@ -3215,6 +3215,8 @@ fn gpu_renderer_seam_receives_the_gs_work() {
         }
         fn finish(&mut self) -> Option<RenderedPicture> {
             Some(RenderedPicture {
+                #[cfg(feature="host-gpu")]
+                texture:None,
                 pixels: Arc::new(vec![0x0010_2030; 8]),
                 w: 4,
                 h: 2,

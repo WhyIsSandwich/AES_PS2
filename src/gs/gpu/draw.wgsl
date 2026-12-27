@@ -36,6 +36,7 @@ var<private> g_hi: bool;
 var<private> g_k: u32;
 var<private> g_kk: u32;
 var<private> g_snapshot: bool;
+var<private> decoded: u32;
 
 fn ld(w: u32, j: u32) -> u32 {
     if g_hi {
@@ -228,6 +229,10 @@ fn clut_lookup(idx: u32) -> u32 {
 }
 
 fn fetch(bp: u32, bw: u32, x: u32, y: u32, j: u32) -> u32 {
+    // Region repeat may address texels outside the decoded rectangle.
+    if decoded != 0u && x < (1u << cw(4u)) && y < (1u << cw(5u)) {
+        return cluts[opw(14u) + decoded - 1u + (y << cw(4u)) + x];
+    }
     let psm = cw(3u);
     if g_snapshot {
         let w = addr32(bp, bw, x, y, 0u) - opw(7u);
@@ -286,7 +291,10 @@ fn texel_at(lvl: u32, x: i32, y: i32) -> u32 {
     var j = 0u;
     if g_hi {
         let k = i32(g_k);
-        if k == 4 {
+        if k == 8 {
+            tx = x >> 3u;
+            ty = y >> 3u;
+        } else if k == 4 {
             tx = x >> 2u;
             ty = y >> 2u;
         } else {
@@ -1881,6 +1889,13 @@ fn reduce(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups)
 fn expand(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let w = gid(id, nw);
     let kk = opw(15u);
+    // On-demand promotion. Adjacent lanes fill adjacent samples.
+    if opw(1u) != 0u {
+        if w < opw(1u)*kk {
+            atomicStore(&him[opw(0u)*kk+w], atomicLoad(&nat[opw(0u)+w/kk]));
+        }
+        return;
+    }
     if w >= 1048576u {
         return;
     }

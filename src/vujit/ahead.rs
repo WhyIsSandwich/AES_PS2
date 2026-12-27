@@ -157,30 +157,47 @@ impl Writes {
     }
 
     /// Adds a batch: the words the VIF wrote into the stand-in's memory.
-    fn collect(&mut self, stamp: u64, vu: &Vu, vif1: &mut crate::vif::Vif) {
+    fn collect(&mut self, stamp: u64, vu: &Vu, vif1: &mut crate::vif::Vif) -> bool {
         let first = self.spans.len();
-        for (i, bits) in vif1.written.iter_mut().enumerate() {
-            let mut left = std::mem::take(bits);
-            while left != 0 {
-                let nibble = left.trailing_zeros() as usize / 4;
-                left >>= 4 * nibble;
-                let mask = left as u8 & 15;
-                // As many quadwords as have the same words written.
-                let n = ((left ^ mask as u64 * 0x1111_1111_1111_1111).trailing_zeros() as usize / 4).min(16 - nibble);
-                left = if 4 * (nibble + n) == 64 { 0 } else { left >> (4 * n) << (4 * (nibble + n)) };
-                let q = i * 16 + nibble;
-                match self.spans[first..].last_mut() {
-                    Some(s) if s.mask == mask && s.q as usize + s.n as usize == q => s.n += n as u16,
-                    _ => self.spans.push(Span { q: q as u16, n: n as u16, mask, at: self.bytes.len() as u32 }),
+        // Most UNPACKs touch only a few of the 64 masks. Skip empty
+        // groups without clearing them or making a separate emptiness pass.
+        for (group, masks) in vif1.written.chunks_exact_mut(4).enumerate() {
+            if masks[0] | masks[1] | masks[2] | masks[3] == 0 { continue; }
+            for (offset, bits) in masks.iter_mut().enumerate() {
+                if *bits != 0 {
+                    self.collect_mask(first, vu, group * 4 + offset, std::mem::take(bits));
                 }
-                self.bytes.extend_from_slice(&vu.data[q * 16..(q + n) * 16]);
             }
         }
+        if self.spans.len() == first { return false; }
         self.marks.push((stamp, self.spans.len()));
+        true
+    }
+
+    #[inline]
+    fn collect_mask(&mut self, first: usize, vu: &Vu, i: usize, mut left: u64) {
+        while left != 0 {
+            let nibble = left.trailing_zeros() as usize / 4;
+            left >>= 4 * nibble;
+            let mask = left as u8 & 15;
+            // As many quadwords as have the same words written.
+            let n = ((left ^ mask as u64 * 0x1111_1111_1111_1111).trailing_zeros() as usize / 4).min(16 - nibble);
+            left = if 4 * (nibble + n) == 64 { 0 } else { left >> (4 * n) << (4 * (nibble + n)) };
+            let q = i * 16 + nibble;
+            match self.spans[first..].last_mut() {
+                Some(s) if s.mask == mask && s.q as usize + s.n as usize == q => s.n += n as u16,
+                _ => self.spans.push(Span { q: q as u16, n: n as u16, mask, at: self.bytes.len() as u32 }),
+            }
+            self.bytes.extend_from_slice(&vu.data[q * 16..(q + n) * 16]);
+        }
     }
 
     /// Moves everything of `other` to the end.
     fn append(&mut self, other: &mut Writes) {
+        if self.marks.is_empty() {
+            std::mem::swap(self, other);
+            return;
+        }
         let (base, at) = (self.spans.len(), self.bytes.len() as u32);
         self.marks.extend(other.marks.drain(..).map(|(stamp, end)| (stamp, base + end)));
         self.spans.extend(other.spans.drain(..).map(|s| Span { at: at + s.at, ..s }));
@@ -275,6 +292,9 @@ pub struct Ahead {
     asked: bool,
     /// The stamps of those writes; the worker decides on them in order.
     stamps: std::collections::VecDeque<u64>,
+    // Producer-owned storage. Packing masks and reading VU memory must
+    // not block the worker from consuming an earlier stamped batch.
+    outgoing: Writes,
     /// The machine's clock at its last service point.
     now: u64,
     /// Races seen.
@@ -338,7 +358,7 @@ impl Ahead {
             .spawn(move || run(&worker))
             .ok()?;
         let spare = Box::new(Job { vu: Vu::new(1), id: 0, start: Vu::new(1), next: None, touch: None, generation: 0, invalidate: true, held: false, stop: VuStop::Idle, replay: false, applied: Writes::default() });
-        Some(Self { shared, thread: Some(thread), spare: Some(spare), done: None, out: false, seen: 0, asked: false, stamps: Default::default(), now: 0, races: 0, missed: 0, habits: vec![Habit::default(); 2048].into(), entry: 0, sealed: 0, id: 0, programs: 0, invalidate: true, tail: None,
+        Some(Self { shared, thread: Some(thread), spare: Some(spare), done: None, out: false, seen: 0, asked: false, stamps: Default::default(), outgoing: Writes::default(), now: 0, races: 0, missed: 0, habits: vec![Habit::default(); 2048].into(), entry: 0, sealed: 0, id: 0, programs: 0, invalidate: true, tail: None,
             shift: 0, next: None, ended: None, between: false, early: 0,
             #[cfg(test)]
             hold: false })
@@ -442,7 +462,7 @@ impl Ahead {
     }
 
     fn send(&mut self, now: u64, vu: &Vu, vif1: &mut crate::vif::Vif) {
-        if !std::mem::take(&mut vif1.unpacked) || vif1.written.iter().all(|&b| b == 0) { return; }
+        if !std::mem::take(&mut vif1.unpacked) { return; }
         debug_assert!(!self.between);
         let now = now - self.shift;
         self.poll();
@@ -450,7 +470,7 @@ impl Ahead {
         // The program is through and everything before is answered: decide
         // here, as `answer` would.
         if !self.asked && self.ended.is_none() && let Some(job) = &mut self.done {
-            job.applied.collect(now, vu, vif1);
+            if !job.applied.collect(now, vu, vif1) { return; }
             let (_, batch) = job.applied.get(job.applied.len() - 1).unwrap();
             let touch = job.touch.as_deref().expect("VU1 access clocks");
             if !races(touch, &job.vu.data, now, batch) {
@@ -466,10 +486,10 @@ impl Ahead {
             self.asked = true;
             return;
         }
+        if !self.outgoing.collect(now, vu, vif1) { return; }
         {
-            // Counted before the worker can take it.
             let mut batches = s.batches.lock().unwrap();
-            batches.collect(now, vu, vif1);
+            batches.append(&mut self.outgoing);
             s.pending.fetch_add(1, Release);
         }
         self.stamps.push_back(now);
@@ -580,9 +600,20 @@ impl Ahead {
         self.shared.now.store(at, Relaxed);
         self.answer();
         while self.done.is_none() && self.ended.is_none() && self.seen < at {
+            let previous = self.seen;
             self.seen = self.shared.progress.load(Acquire);
-            if self.seen < at { std::hint::spin_loop(); }
             self.poll();
+            if self.seen >= at || self.done.is_some() || self.ended.is_some() { break; }
+            // Progress is published after the kicks for that interval.
+            // The first mandatory stop already decides this deadline.
+            // Recheck the end first since a successor uses another clock.
+            if self.seen > previous && self.shared.queued.load(Acquire) != 0 {
+                let kicks = self.shared.kicks.lock().unwrap();
+                if let Some(t) = crate::machine::gif::first_stop(&kicks.marks, self.seen, all) {
+                    return Some(t + 1 + self.shift);
+                }
+            }
+            std::hint::spin_loop();
         }
         self.hand_on();
         let end = match (&self.ended, &self.done) {
@@ -732,8 +763,9 @@ impl Ahead {
         (real.top, real.itop) = (vu.top, vu.itop);
         if vu.running() { real.start(vu.tpc); }
         job.applied.clear();
-        job.applied.collect(0, vu, vif1);
-        land(&mut job.vu.data, job.applied.get(0).unwrap().1);
+        if job.applied.collect(0, vu, vif1) {
+            land(&mut job.vu.data, job.applied.get(0).unwrap().1);
+        }
         self.take_home(job, vu, vif1);
     }
 
@@ -871,7 +903,10 @@ fn races(touch: &aruanps2_vu::Touch, data: &[u8], stamp: u64, batch: Batch) -> b
         let q = s.q as usize + k;
         touch.written[q] >= stamp || touch.read[q] >= stamp && {
             let new = &batch.bytes[s.at as usize + 16 * k..][..16];
-            (0..16).any(|b| s.mask >> (b / 4) & 1 != 0 && data[16 * q + b] != new[b])
+            let old = &data[16 * q..][..16];
+            old != new && (s.mask == 15 || (0..4).any(|w| {
+                s.mask >> w & 1 != 0 && old[w*4..][..4] != new[w*4..][..4]
+            }))
         }
     }))
 }

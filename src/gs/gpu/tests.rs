@@ -1650,6 +1650,7 @@ fn filters_match_their_cpu_references() {
             for odd in [false, true] {
                 for offset in [false, true] {
                     let o = PresentOpts {
+                        gpu_output: false,
                         deinterlace: m,
                         field_offset: offset,
                         smooth: n % 2 == 0,

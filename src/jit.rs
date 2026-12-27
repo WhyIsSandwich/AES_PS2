@@ -676,7 +676,7 @@ impl Cache {
                     if self.arena.driver.is_none(){self.arena.links_lost=true;}
                     continue;
                 }
-                if ran_total==0 {
+                if ran_total == 0 && budget == 0 {
                     let mut limit=*horizon-cpu.cycles;
                     if let Some(h)=&b.hle {limit=limit.min(h.block_budget(cpu));}
                     budget=cpu.block_budget(b.intc.int0(),b.dmac.int1(),limit);
@@ -929,7 +929,10 @@ impl Cache {
             if block.vu && cpu.cop0[aruanps2_ee::reg::STATUS] & aruanps2_ee::status::CU2 == 0 {
                 break 'blocks;
             }
-            if ran_total == 0 {
+            // A linked entry can decline before issuing anything. Its
+            // interrupt and HLE horizon still apply to this prefix. All
+            // interpreter/control transitions reset the cached budget.
+            if ran_total == 0 && budget == 0 {
                 let mut limit = *horizon - cpu.cycles;
                 if let Some(h) = &b.hle {
                     limit = limit.min(h.block_budget(cpu));
